@@ -79,15 +79,24 @@ export const EvidenceCardItem: React.FC<EvidenceCardItemProps> = ({
 
   return (
     <div
+      role="button"
+      tabIndex={0}
       onClick={() => onInspect(card)}
-      className={`group cursor-pointer rounded-xl border p-3.5 transition-all duration-200 flex flex-col justify-between ${
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onInspect(card);
+        }
+      }}
+      aria-label={`Inspect evidence card ${card.card_id}: ${card.claim}`}
+      className={`group cursor-pointer rounded-xl border p-3.5 transition-colors duration-150 flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#818CF8] ${
         isPrimaryCitation
-          ? 'bg-slate-900 border-teal-400/60 shadow-md shadow-teal-500/10 ring-1 ring-teal-400/20'
+          ? 'bg-[#18212E] border-[#6366F1]/70 shadow-sm ring-1 ring-[#6366F1]/30'
           : isVerified
-            ? 'bg-slate-900/90 border-slate-800 hover:border-teal-500/50'
+            ? 'bg-[#18212E] border-[#2A3649] hover:border-[#818CF8]/60'
             : isDropped
-              ? 'bg-slate-950/75 border-rose-900/50 hover:border-rose-500/50 opacity-85'
-              : 'bg-slate-900 border-slate-800'
+              ? 'bg-[#10151E]/90 border-rose-900/60 hover:border-rose-500/60'
+              : 'bg-[#18212E] border-[#2A3649]'
       }`}
     >
       <div>

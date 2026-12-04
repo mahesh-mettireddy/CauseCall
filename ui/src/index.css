@@ -2,12 +2,54 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --cc-canvas: #10151E;
+  --cc-surface: #18212E;
+  --cc-surface-alt: #121A26;
+  --cc-border: #2A3649;
+  --cc-accent: #6366F1;
+  --cc-accent-fg: #818CF8;
+  --cc-success: #22C55E;
+  --cc-warning: #F59E0B;
+  --cc-danger: #EF4444;
+  --cc-text: #F1F5F9;
+  --cc-text-muted: #94A3B8;
+}
+
+html.light {
+  --cc-canvas: #F8FAFC;
+  --cc-surface: #FFFFFF;
+  --cc-surface-alt: #F1F5F9;
+  --cc-border: #CBD5E1;
+  --cc-accent: #4F46E5;
+  --cc-accent-fg: #4338CA;
+  --cc-success: #16A34A;
+  --cc-warning: #D97706;
+  --cc-danger: #DC2626;
+  --cc-text: #0F172A;
+  --cc-text-muted: #475569;
+}
+
 @layer base {
-  body {
-    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  html, body {
+    background-color: var(--cc-canvas);
+    color: var(--cc-text);
+    font-family: 'Inter', 'Geist', system-ui, -apple-system, sans-serif;
+    overflow-x: clip;
   }
-  code, pre {
-    font-family: 'JetBrains Mono', monospace;
+
+  code, pre, kbd {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #818CF8;
+    outline-offset: 2px;
   }
 }
 
@@ -17,7 +59,7 @@
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #10151E;
 }
 ::-webkit-scrollbar-thumb {
   background: #334155;
@@ -25,4 +67,13 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
