@@ -1,25 +1,31 @@
-# TransfersDemoApp — Target Banking Microservice for TriagePilot
+# TransfersDemoApp — Isolated Sandbox Microservice for CauseCall
 
-> *"Live & Fixture Target Microservice for 4-Way Evidentiary Cross-Examination."*
+Standalone FastAPI microservice (`uvicorn app.main:app --host 0.0.0.0 --port 8081`) with persistent SQLite synthetic ledger (`SANDBOX_SQLITE_PATH`), structured PII-redacted JSONL runtime logs (`SANDBOX_LOGS_PATH`), deterministic injected clock (`early_morning_ist`, `midday_ist`, `after_cutoff_ist`, `custom`), and reviewed immutable `artifacts/bad` and `artifacts/fixed` bundles.
 
-- **Parent Project:** [`README.md`](../README.md)
-- **Full Technical Specification:** [`ARCHITECTURE_AND_SPEC.md`](../ARCHITECTURE_AND_SPEC.md)
+Zero imports from `causecall` or `engine`. Zero real funds or real customer accounts.
 
----
+## Domain & Artifact Modules
 
-## 📌 Domain Modules (`app/`)
+- `artifacts/bad/` vs `artifacts/fixed/`:
+  - `cutoff.py`: UTC hour `>= 16` defect vs `Asia/Kolkata` (`16:00 IST`) cutoff per `DOC-CUTOFF-01`
+  - `daily_limit.py`: `>= 100000.00` boundary defect vs `> 100000.00` per `DOC-LIMITS-01`
+  - `calculator.py`: binary float rounding vs `Decimal` `ROUND_HALF_UP` per `DOC-FEES-01`
+  - `idempotency.py`: case-sensitive header lookup vs case-insensitive locked check per `DOC-IDEMPOTENCY-01`
+  - `sms.py`: single attempt vs 3-attempt retry per `DOC-SMS-01`
+- `app/`: legacy endpoints (`POST /api/transfers`, `GET /api/transfers/{id}`, etc.) preserved alongside new sandbox endpoints (`GET /healthz`, `GET /health`, `GET /api/revision`, `POST /api/sandbox/transactions`, `GET /api/sandbox/transactions/{id}`, `GET /api/logs`, `POST /api/regression/run`, `POST /api/artifacts/stage`).
 
-- [`app/transfers/`](app/transfers/): Core payment orchestration (`service.py`), same-day cutoff windows (`cutoff.py` — `S01`), and idempotency handling (`idempotency.py` — `S03`).
-- [`app/fees/`](app/fees/): Tiered percentage fee calculation and rounding logic (`calculator.py` — `S02`).
-- [`app/notifications/`](app/notifications/): Downstream SMS notification gateway dispatch (`sms.py` — `S04`).
-- [`app/limits/`](app/limits/): Retail daily aggregate and per-transfer volume limits (`daily_limit.py` — `S06`).
-- [`app/settlement/`](app/settlement/): NEFT batch settlement processing (`batch.py` — `S09`).
-- [`app/beneficiary/`](app/beneficiary/): Domestic and international beneficiary validation (`manager.py` — `S10`).
+## Environment Variables
 
----
+- `PORT` (default `8081`)
+- `SANDBOX_DEFAULT_ARTIFACT` (`bad` | `fixed`, default `bad`)
+- `SANDBOX_SQLITE_PATH` (default `transfers-demo-app/data/sandbox_ledger.db`)
+- `SANDBOX_LOGS_PATH` (default `transfers-demo-app/data/sandbox_logs.jsonl`)
+- `SANDBOX_SHARED_SECRET` (optional `X-Sandbox-Secret` required by `POST /api/artifacts/stage`)
 
-## 🚀 Running Standalone Locally
+## Standalone Test & Container Run
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+cd transfers-demo-app
+pytest -q tests/test_sandbox_service.py
+uvicorn app.main:app --host 0.0.0.0 --port 8081
 ```

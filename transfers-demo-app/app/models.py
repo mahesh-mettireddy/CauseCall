@@ -1,9 +1,9 @@
-"""
-Pydantic Data Models for Transfers Microservice
-"""
-from datetime import datetime
+"""Pydantic Data Models for Transfers Microservice."""
+
+from __future__ import annotations
+
 from enum import Enum
-from typing import Optional, List
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -98,3 +98,71 @@ class SettlementBatch(BaseModel):
     transfer_count: int
     total_amount: float
     scheduled_settlement: str
+
+
+# ---------------------------------------------------------------------------
+# Isolated Sandbox HTTP Contracts (mirrors causecall.contracts locally)
+# ---------------------------------------------------------------------------
+
+class SandboxTransferRequest(BaseModel):
+    amount_minor: int = Field(..., gt=0, le=1_000_000_000)
+    transfer_type: Literal["same_day", "standard", "neft", "rtgs"] = "same_day"
+    tier: Literal["standard", "express"] = "standard"
+    clock_case: Literal["early_morning_ist", "midday_ist", "after_cutoff_ist", "custom"] = "early_morning_ist"
+    clock_override_utc: Optional[str] = Field(default=None, max_length=64)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
+    sender_account: str = Field(default="123456789012", max_length=32)
+    beneficiary_account: str = Field(default="987654321098", max_length=32)
+    artifact_id: Optional[Literal["bad", "fixed"]] = None
+    tenant_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class SandboxTransactionResult(BaseModel):
+    ok: bool
+    status: str
+    http_status: int
+    transfer_id: str
+    trace_id: str
+    amount_minor: int
+    fee_minor: int = 0
+    currency: str = "INR"
+    transfer_type: str
+    tier: str = "standard"
+    artifact_id: str
+    runtime_sha: str
+    evaluated_clock_utc: str
+    evaluated_clock_ist: str
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    culprit_file: Optional[str] = None
+    culprit_line: Optional[int] = None
+    log_ids: list[str] = Field(default_factory=list)
+    incident_id: Optional[str] = None
+    deduplicated: bool = False
+
+
+class SandboxRegressionRequest(BaseModel):
+    incident_id: Optional[str] = None
+    operation_id: Optional[str] = None
+    artifact_id: Literal["bad", "fixed"] = "fixed"
+    baseline_input: SandboxTransferRequest
+    fresh_idempotency_key: str = Field(..., min_length=4, max_length=128)
+
+
+class SandboxRegressionResult(BaseModel):
+    passed: bool
+    artifact_id: str
+    runtime_sha: str
+    pytest_passed: bool
+    pytest_summary: str
+    before_outcome: dict[str, Any]
+    after_outcome: dict[str, Any]
+    same_input_verified: bool
+    trace_id: str
+    ledger_record: dict[str, Any]
+    verified_at: str
+
+
+class ArtifactStageRequest(BaseModel):
+    artifact_id: Literal["bad", "fixed"]
+    operation_id: str = Field(..., min_length=1, max_length=128)
