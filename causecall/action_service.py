@@ -1,0 +1,1143 @@
+"""Canonical action proposal, single-use challenge approval, execution ledger, and closure gate."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib
+import logging
+import os
+import re
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
+
+from causecall.contracts import (
+    ActionKind,
+    ArtifactKind,
+    DemoSessionInfo,
+    EffectStatus,
+    EventType,
+    IncidentRecord,
+    IncidentStatus,
+    OperationRecord,
+    OperationStatus,
+    ProposalCreateRequest,
+    ProposalDecisionRequest,
+    ProposalRecord,
+    ReceiptRecord,
+    SandboxRegressionRequest,
+    SandboxRegressionResult,
+    SandboxTransferRequest,
+    TypedArtifact,
+    VerifyCloseRequest,
+    canonical_json_dumps,
+    compute_canonical_action_hash,
+)
+from causecall.integrations.providers import (
+    BlockedUnconfiguredError,
+    GitHubProvider,
+    JiraProvider,
+    ProviderError,
+    ProviderResult,
+    ProviderUncertainError,
+    get_allowed_github_repos,
+    get_allowed_jira_projects,
+)
+from causecall.knowledge import index_verified_summary
+from causecall.ports import SandboxClient, StateStore
+from causecall.store import (
+    StoreConflictError,
+    StoreNotFoundError,
+    StoreValidationError,
+    build_readback_text,
+    compute_challenge_hash,
+    effects_for_action_kind,
+    validate_confirmation_phrase,
+)
+from engine.pii_guard import get_pii_guard
+from engine.schemas import PolicyAction
+
+logger = logging.getLogger("causecall.action_service")
+
+# Reviewed, AST-safe remediation source files for allowlisted PR creation.
+_REVIEWED_FIXED_FILES: dict[str, str] = {
+    "transfers-demo-app/app/transfers/cutoff.py": '''"""Cutoff Window Evaluation for Same-Day Domestic Transfers (RTGS / NEFT)."""
+from datetime import datetime, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class CutoffExceededException(Exception):
+    """Raised when transfer is submitted after daily cutoff."""
+
+
+def validate_transfer_cutoff(request_timestamp: Optional[datetime] = None) -> bool:
+    current_time = request_timestamp or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    ist_time = current_time.astimezone(IST)
+    if ist_time.hour >= 16:
+        raise CutoffExceededException(
+            f"Transfer rejected: cutoff time 16:00 IST exceeded (evaluated IST hour: {ist_time.hour})"
+        )
+    return True
+
+
+def is_cutoff_passed(request_time: Optional[datetime] = None) -> bool:
+    try:
+        return not validate_transfer_cutoff(request_time)
+    except CutoffExceededException:
+        return True
+''',
+    "transfers-demo-app/app/limits/daily_limit.py": '''"""Daily Transaction Volume and Risk Limit Policy Enforcer."""
+
+DAILY_TRANSFER_LIMIT = 100000.00
+
+
+class DailyLimitExceededException(Exception):
+    """Raised when transfer violates maximum permissible daily cap."""
+
+
+def check_daily_limit(transfer_amount: float, current_daily_total: float = 0.0) -> bool:
+    projected_total = current_daily_total + transfer_amount
+    if transfer_amount > DAILY_TRANSFER_LIMIT:
+        raise DailyLimitExceededException(
+            f"Daily limit of ₹{DAILY_TRANSFER_LIMIT:,.2f} exceeded for request of ₹{transfer_amount:,.2f}"
+        )
+    if projected_total > DAILY_TRANSFER_LIMIT:
+        raise DailyLimitExceededException(
+            f"Daily cumulative limit of ₹{DAILY_TRANSFER_LIMIT:,.2f} exceeded. Projected total: ₹{projected_total:,.2f}"
+        )
+    return True
+
+
+def get_remaining_daily_limit(current_daily_total: float) -> float:
+    return max(0.0, DAILY_TRANSFER_LIMIT - current_daily_total)
+''',
+    "transfers-demo-app/app/fees/calculator.py": '''"""Fee Calculation Engine for Domestic and Cross-Border Transfers."""
+from decimal import Decimal, ROUND_HALF_UP
+
+
+def calculate_transfer_fee(amount: float, tier: str = "standard") -> float:
+    rate = Decimal("0.02") if tier == "express" else Decimal("0.0125")
+    amt = Decimal(str(amount))
+    fee = (amt * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(fee)
+
+
+def get_fee_breakdown(amount: float, tier: str = "standard") -> dict:
+    base_fee = calculate_transfer_fee(amount, tier)
+    gst = float((Decimal(str(base_fee)) * Decimal("0.18")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    total = float((Decimal(str(base_fee)) + Decimal(str(gst))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return {
+        "amount": amount,
+        "tier": tier,
+        "base_fee": base_fee,
+        "gst_18_percent": gst,
+        "total_fee": total,
+    }
+''',
+}
+
+
+class ActionGateError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_now_iso() -> str:
+    return _utc_now().isoformat().replace("+00:00", "Z")
+
+
+def resolve_default_sandbox_client() -> Optional[SandboxClient]:
+    """Lazily resolve Workstream A's SandboxClient if available in causecall.sandbox_client."""
+    try:
+        mod = importlib.import_module("causecall.sandbox_client")
+        factory = getattr(mod, "get_sandbox_client", None)
+        if callable(factory):
+            return factory()
+        cls = getattr(mod, "HttpSandboxClient", None)
+        if cls is not None:
+            return cls()
+    except ImportError:
+        return None
+    except Exception as exc:
+        logger.warning("Failed initializing sandbox_client: %s", exc)
+    return None
+
+
+class ActionService:
+    """Authoritative governance controller for proposals, CAS approval, execution, and closure."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore,
+        sandbox_client: Optional[SandboxClient] = None,
+        github_provider: Optional[GitHubProvider] = None,
+        jira_provider: Optional[JiraProvider] = None,
+        proposal_ttl_seconds: int = 900,
+        event_publisher: Optional[Callable[[str, Any], None]] = None,
+    ) -> None:
+        self._store = store
+        self._sandbox_client = sandbox_client
+        self._github = github_provider or GitHubProvider()
+        self._jira = jira_provider or JiraProvider()
+        self._ttl_seconds = max(30, proposal_ttl_seconds)
+        self._event_publisher = event_publisher
+        self._exec_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_sandbox(self) -> SandboxClient:
+        client = self._sandbox_client or resolve_default_sandbox_client()
+        if client is None:
+            raise ActionGateError(503, "SandboxClient is not configured or unavailable")
+        return client
+
+    def _emit(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        event_type: EventType,
+        revision: int,
+        payload: dict[str, Any],
+        turn_id: Optional[str] = None,
+    ) -> None:
+        env = self._store.append_event(
+            tenant_id,
+            incident_id,
+            event_type.value,
+            revision,
+            payload,
+            turn_id=turn_id,
+        )
+        if self._event_publisher is not None:
+            try:
+                self._event_publisher(f"{tenant_id}:{incident_id}", env)
+            except Exception:
+                pass
+
+    def _audit(self, tenant_id: str, incident_id: str, step: str, payload: dict[str, Any]) -> None:
+        if hasattr(self._store, "append_audit_entry"):
+            self._store.append_audit_entry(tenant_id, incident_id, step, payload)  # type: ignore[attr-defined]
+
+    def _select_reviewed_file_changes(self, incident: IncidentRecord) -> dict[str, str]:
+        changes: dict[str, str] = {}
+        for fpath in incident.culprit_files:
+            norm = fpath.strip().replace("\\", "/")
+            candidate = norm if norm.startswith("transfers-demo-app/") else f"transfers-demo-app/{norm}"
+            if candidate in _REVIEWED_FIXED_FILES:
+                changes[candidate] = _REVIEWED_FIXED_FILES[candidate]
+        if not changes:
+            changes["transfers-demo-app/app/transfers/cutoff.py"] = _REVIEWED_FIXED_FILES[
+                "transfers-demo-app/app/transfers/cutoff.py"
+            ]
+        return changes
+
+    def propose(
+        self,
+        *,
+        session: DemoSessionInfo,
+        incident_id: str,
+        req: ProposalCreateRequest,
+        turn_id: Optional[str] = None,
+    ) -> ProposalRecord:
+        """Create a canonical, challenge-bound, TTL-bounded action proposal (never executes)."""
+        incident = self._store.get_incident(session.tenant_id, incident_id)
+        if incident is None:
+            raise StoreNotFoundError(f"Incident {incident_id} not found")
+
+        if incident.revision != req.expected_incident_revision:
+            raise StoreConflictError(
+                f"Incident revision mismatch: expected {req.expected_incident_revision}, actual {incident.revision}"
+            )
+
+        if incident.policy_action in {PolicyAction.ABSTAIN, PolicyAction.ESCALATE_SECURITY}:
+            raise ActionGateError(
+                409,
+                f"Cannot propose mutating action while policy action is {incident.policy_action.value}",
+            )
+        if not incident.verified_report_ref or incident.status in {
+            IncidentStatus.DETECTED,
+            IncidentStatus.INVESTIGATING,
+            IncidentStatus.NEEDS_EVIDENCE,
+        }:
+            raise ActionGateError(
+                409,
+                f"Incident {incident_id} does not have a verified root cause (status={incident.status.value})",
+            )
+
+        target_repo = req.target_repo.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target_repo):
+            raise StoreValidationError(f"Invalid target_repo '{target_repo}'")
+        allowed_repos = get_allowed_github_repos()
+        if allowed_repos and target_repo not in allowed_repos:
+            raise ActionGateError(403, f"Repository '{target_repo}' is not in configured allowlist")
+
+        target_jira = req.target_jira_project.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_]{1,32}", target_jira):
+            raise StoreValidationError(f"Invalid target_jira_project '{target_jira}'")
+        allowed_jira = get_allowed_jira_projects()
+        if allowed_jira and target_jira not in allowed_jira:
+            raise ActionGateError(403, f"Jira project '{target_jira}' is not in configured allowlist")
+
+        guard = get_pii_guard()
+        clean_title = guard.scrub(req.title.strip(), max_chars=200).scrubbed_text
+        clean_desc = guard.scrub(req.description.strip(), max_chars=2000).scrubbed_text
+        clean_assignee = guard.scrub(req.assignee.strip(), max_chars=128).scrubbed_text
+        clean_team = guard.scrub(req.owner_team.strip(), max_chars=64).scrubbed_text
+
+        existing_proposals = self._store.list_proposals(session.tenant_id, incident_id)
+        if any(p.status == "pending" for p in existing_proposals):
+            superseded_count = self._store.supersede_pending_proposals(
+                session.tenant_id, incident_id, "replaced_by_new_proposal"
+            )
+            if superseded_count > 0:
+                self._emit(
+                    session.tenant_id,
+                    incident_id,
+                    EventType.PROPOSAL_INVALIDATED,
+                    incident.revision,
+                    {"reason": "Replaced by new proposal", "count": superseded_count},
+                    turn_id=turn_id,
+                )
+
+        updated_incident = self._store.update_incident_cas(
+            session.tenant_id,
+            incident_id,
+            req.expected_incident_revision,
+            {
+                "status": IncidentStatus.AWAITING_APPROVAL.value,
+                "severity": req.severity.value,
+                "owner_team": clean_team,
+                "owner_assignee": clean_assignee,
+            },
+        )
+
+        action_revision = max((p.action_revision for p in existing_proposals), default=0) + 1
+        effects = list(effects_for_action_kind(req.action_kind).keys())
+        canonical_payload = {
+            "action_kind": req.action_kind.value,
+            "assignee": clean_assignee,
+            "culprit_files": list(incident.culprit_files),
+            "description": clean_desc,
+            "effects": effects,
+            "fixed_artifact_id": req.fixed_artifact_id,
+            "incident_id": incident_id,
+            "owner_team": clean_team,
+            "severity": req.severity.value,
+            "target_jira_project": target_jira,
+            "target_repo": target_repo,
+            "title": clean_title,
+        }
+        now = _utc_now()
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        expires_at = (now + timedelta(seconds=self._ttl_seconds)).isoformat().replace("+00:00", "Z")
+        evidence_ref = incident.verified_report_ref or f"rev:{updated_incident.revision}"
+
+        canonical_hash = compute_canonical_action_hash(
+            tenant_id=session.tenant_id,
+            actor_id=session.actor_id,
+            session_id=session.session_id,
+            incident_id=incident_id,
+            incident_revision=updated_incident.revision,
+            action_revision=action_revision,
+            evidence_ref=evidence_ref,
+            action_kind=req.action_kind.value,
+            canonical_payload=canonical_payload,
+            expires_at=expires_at,
+        )
+        challenge_id = f"CHG-{secrets.token_hex(6)}"
+        challenge_hash = compute_challenge_hash(challenge_id, canonical_hash, session.session_id)
+        readback_text = build_readback_text(canonical_payload, action_revision, challenge_id, incident_id)
+
+        proposal = ProposalRecord(
+            proposal_id=f"PROP-{uuid.uuid4().hex[:10]}",
+            incident_id=incident_id,
+            tenant_id=session.tenant_id,
+            actor_id=session.actor_id,
+            session_id=session.session_id,
+            incident_revision=updated_incident.revision,
+            action_revision=action_revision,
+            evidence_ref=evidence_ref,
+            action_kind=req.action_kind,
+            canonical_payload=canonical_payload,
+            canonical_hash=canonical_hash,
+            challenge_id=challenge_id,
+            challenge_hash=challenge_hash,
+            readback_text=readback_text,
+            expires_at=expires_at,
+            status="pending",
+            created_at=now_iso,
+        )
+        self._store.create_proposal(proposal)
+
+        preview_art = TypedArtifact(
+            artifact_id=f"art-prop-{proposal.proposal_id}",
+            kind=ArtifactKind.ACTION_PREVIEW,
+            title=f"Action Proposal rev {action_revision}: {clean_title[:80]}",
+            summary=readback_text,
+            data={
+                "proposal_id": proposal.proposal_id,
+                "action_revision": action_revision,
+                "incident_revision": updated_incident.revision,
+                "challenge_id": challenge_id,
+                "canonical_hash": canonical_hash,
+                "expires_at": expires_at,
+                "canonical_payload": canonical_payload,
+            },
+            verification_level="CHALLENGE_BOUND",
+            provenance_key=f"proposal:{proposal.proposal_id}",
+            revision=updated_incident.revision,
+            created_at=now_iso,
+        )
+        self._store.save_artifacts(session.tenant_id, incident_id, [preview_art])
+
+        self._emit(
+            session.tenant_id,
+            incident_id,
+            EventType.PROPOSAL_READY,
+            updated_incident.revision,
+            proposal.model_dump(mode="json"),
+            turn_id=turn_id,
+        )
+        self._audit(
+            session.tenant_id,
+            incident_id,
+            "proposal_created",
+            {
+                "proposal_id": proposal.proposal_id,
+                "action_revision": action_revision,
+                "canonical_hash": canonical_hash,
+                "challenge_id": challenge_id,
+                "effects": effects,
+            },
+        )
+        return proposal
+
+    def decide(
+        self,
+        *,
+        session: DemoSessionInfo,
+        proposal_id: str,
+        decision: ProposalDecisionRequest,
+    ) -> tuple[ProposalRecord, Optional[OperationRecord]]:
+        """Atomically process approve / edit / reject through StateStore CAS."""
+        if decision.decision == "approve":
+            validate_confirmation_phrase(decision.confirmation_phrase)
+
+        now_iso = _utc_now_iso()
+        proposal_out, operation = self._store.process_proposal_decision_cas(
+            tenant_id=session.tenant_id,
+            actor_id=session.actor_id,
+            session_id=session.session_id,
+            proposal_id=proposal_id,
+            decision=decision,
+            now_iso=now_iso,
+        )
+        incident = self._store.get_incident(session.tenant_id, proposal_out.incident_id)
+        rev = incident.revision if incident else proposal_out.incident_revision
+
+        self._emit(
+            session.tenant_id,
+            proposal_out.incident_id,
+            EventType.DECISION_RECORDED,
+            rev,
+            {
+                "proposal_id": proposal_id,
+                "decision": decision.decision,
+                "actor_id": session.actor_id,
+                "resulting_proposal_id": proposal_out.proposal_id,
+                "resulting_action_revision": proposal_out.action_revision,
+            },
+        )
+
+        if decision.decision == "edit":
+            self._emit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                EventType.PROPOSAL_INVALIDATED,
+                rev,
+                {"proposal_id": proposal_id, "reason": "edited", "superseded_by": proposal_out.proposal_id},
+            )
+            preview = TypedArtifact(
+                artifact_id=f"art-prop-{proposal_out.proposal_id}",
+                kind=ArtifactKind.ACTION_PREVIEW,
+                title=f"Action Proposal rev {proposal_out.action_revision}: {proposal_out.canonical_payload.get('title', '')[:80]}",
+                summary=proposal_out.readback_text,
+                data={
+                    "proposal_id": proposal_out.proposal_id,
+                    "action_revision": proposal_out.action_revision,
+                    "incident_revision": proposal_out.incident_revision,
+                    "challenge_id": proposal_out.challenge_id,
+                    "canonical_hash": proposal_out.canonical_hash,
+                    "expires_at": proposal_out.expires_at,
+                    "canonical_payload": proposal_out.canonical_payload,
+                },
+                verification_level="CHALLENGE_BOUND",
+                provenance_key=f"proposal:{proposal_out.proposal_id}",
+                revision=rev,
+                created_at=now_iso,
+            )
+            self._store.save_artifacts(session.tenant_id, proposal_out.incident_id, [preview])
+            self._emit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                EventType.PROPOSAL_READY,
+                rev,
+                proposal_out.model_dump(mode="json"),
+            )
+            self._audit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                "proposal_edited",
+                {
+                    "old_proposal_id": proposal_id,
+                    "new_proposal_id": proposal_out.proposal_id,
+                    "new_action_revision": proposal_out.action_revision,
+                    "new_hash": proposal_out.canonical_hash,
+                },
+            )
+        elif decision.decision == "reject":
+            self._emit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                EventType.PROPOSAL_INVALIDATED,
+                rev,
+                {"proposal_id": proposal_id, "reason": decision.reason or "rejected"},
+            )
+            self._audit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                "proposal_rejected",
+                {"proposal_id": proposal_id, "reason": decision.reason},
+            )
+        elif operation is not None:
+            self._emit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                EventType.OPERATION_RESERVED,
+                rev,
+                operation.model_dump(mode="json"),
+            )
+            self._audit(
+                session.tenant_id,
+                proposal_out.incident_id,
+                "operation_reserved",
+                {
+                    "operation_id": operation.operation_id,
+                    "proposal_id": proposal_id,
+                    "approval_id": operation.approval_id,
+                    "request_marker": operation.request_marker,
+                },
+            )
+
+        return proposal_out, operation
+
+    async def _reconcile_effect(
+        self,
+        effect_key: str,
+        proposal: ProposalRecord,
+        operation: OperationRecord,
+        effect_marker: str,
+    ) -> Optional[ProviderResult]:
+        payload = proposal.canonical_payload
+        if effect_key == "github_issue":
+            return await self._github.find_issue_by_marker(str(payload["target_repo"]), effect_marker)
+        if effect_key == "jira_ticket":
+            return await self._jira.find_issue_by_marker(str(payload["target_jira_project"]), effect_marker)
+        if effect_key == "github_pr":
+            return await self._github.find_pr_by_marker(str(payload["target_repo"]), effect_marker)
+        if effect_key == "sandbox_stage":
+            sandbox = self._get_sandbox()
+            rev_info = await sandbox.get_revision("fixed")
+            if rev_info.get("staged_operation_id") == operation.operation_id:
+                return ProviderResult(
+                    provider="sandbox_stage",
+                    external_id=str(rev_info.get("runtime_sha") or "fixed"),
+                    external_url="/api/sandbox/artifacts",
+                    verified_via_get=True,
+                    raw=rev_info,
+                )
+            return None
+        return None
+
+    async def _execute_single_effect(
+        self,
+        effect_key: str,
+        incident: IncidentRecord,
+        proposal: ProposalRecord,
+        operation: OperationRecord,
+        effect_marker: str,
+    ) -> ProviderResult:
+        payload = proposal.canonical_payload
+        title = str(payload.get("title") or incident.title)
+        desc = str(payload.get("description") or incident.description)
+        severity = str(payload.get("severity") or incident.severity.value)
+        assignee = str(payload.get("assignee") or incident.owner_assignee or "oncall")
+        labels = ["causecall", severity.lower(), incident.incident_id.lower()]
+
+        if effect_key == "github_issue":
+            body = (
+                f"{desc}\n\n"
+                f"- Incident: {incident.incident_id}\n"
+                f"- Trace: {incident.trace_id}\n"
+                f"- Deployed SHA: {incident.bad_sha}\n"
+                f"- Severity: {severity}\n"
+                f"- Evidence Ref: {proposal.evidence_ref}"
+            )
+            return await self._github.create_issue(
+                repo=str(payload["target_repo"]),
+                title=f"[{severity}] {title}",
+                body=body,
+                labels=labels,
+                request_marker=effect_marker,
+            )
+
+        if effect_key == "jira_ticket":
+            body = (
+                f"{desc}\n\n"
+                f"Incident: {incident.incident_id} | Trace: {incident.trace_id} | "
+                f"Bad SHA: {incident.bad_sha} | Evidence Ref: {proposal.evidence_ref}"
+            )
+            return await self._jira.create_issue(
+                project=str(payload["target_jira_project"]),
+                summary=f"[{severity}] {title}",
+                description=body,
+                priority=severity,
+                labels=labels,
+                assignee=assignee,
+                request_marker=effect_marker,
+            )
+
+        if effect_key == "github_pr":
+            file_changes = self._select_reviewed_file_changes(incident)
+            branch_name = f"causecall/fix-{incident.incident_id.lower()}-op-{operation.operation_id.lower()[-6:]}"
+            body = (
+                f"Automated remediation PR for verified incident {incident.incident_id}.\n\n"
+                f"{desc}\n\n"
+                f"- Bad SHA: {incident.bad_sha}\n"
+                f"- Evidence Ref: {proposal.evidence_ref}\n"
+                f"- Note: Opening this PR does NOT resolve the incident; fixed artifact staging and regression proof are required."
+            )
+            return await self._github.create_remediation_pr(
+                repo=str(payload["target_repo"]),
+                branch_name=branch_name,
+                title=f"fix({incident.incident_id}): {title}",
+                body=body,
+                file_changes=file_changes,
+                commit_message=f"fix: remediate {incident.incident_id} ({', '.join(file_changes.keys())})",
+                request_marker=effect_marker,
+            )
+
+        if effect_key == "sandbox_stage":
+            sandbox = self._get_sandbox()
+            stage_res = await sandbox.stage_artifact(
+                str(payload.get("fixed_artifact_id") or "fixed"),
+                operation.operation_id,
+            )
+            return ProviderResult(
+                provider="sandbox_stage",
+                external_id=str(stage_res.get("runtime_sha") or stage_res.get("artifact_id") or "fixed"),
+                external_url="/api/sandbox/artifacts",
+                verified_via_get=True,
+                raw=stage_res,
+            )
+
+        raise ProviderError("UNSUPPORTED_EFFECT", f"Unknown effect '{effect_key}'")
+
+    def _record_receipt_artifact(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        revision: int,
+        receipt: ReceiptRecord,
+    ) -> None:
+        art = TypedArtifact(
+            artifact_id=f"art-rcpt-{receipt.receipt_id}",
+            kind=ArtifactKind.EXTERNAL_RECEIPT,
+            title=f"{receipt.provider}: {receipt.status.value} ({receipt.external_id or 'pending'})",
+            summary=receipt.error or f"Verified via GET={receipt.verified_via_get} URL={receipt.external_url}",
+            data=receipt.model_dump(mode="json"),
+            verification_level="VERIFIED_VIA_GET" if receipt.verified_via_get else receipt.status.value,
+            provenance_key=f"receipt:{receipt.effect_key}:{receipt.request_marker}",
+            revision=revision,
+            created_at=receipt.observed_at,
+        )
+        self._store.save_artifacts(tenant_id, incident_id, [art])
+
+    async def execute_operation(self, tenant_id: str, operation_id: str) -> OperationRecord:
+        """Execute reserved operation OUTSIDE any DB transaction, preserving partial effects and reconciling UNKNOWN."""
+        lock_key = f"{tenant_id}:{operation_id}"
+        lock = self._exec_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            operation = self._store.get_operation(tenant_id, operation_id)
+            if operation is None:
+                raise StoreNotFoundError(f"Operation {operation_id} not found")
+            proposal = self._store.get_proposal(tenant_id, operation.proposal_id)
+            if proposal is None or proposal.status != "approved":
+                raise ActionGateError(409, f"Operation {operation_id} requires an approved proposal")
+            incident = self._store.get_incident(tenant_id, operation.incident_id)
+            if incident is None:
+                raise StoreNotFoundError(f"Incident {operation.incident_id} not found")
+
+            operation = operation.model_copy(
+                update={
+                    "status": OperationStatus.EXECUTING,
+                    "attempts": operation.attempts + 1,
+                    "updated_at": _utc_now_iso(),
+                }
+            )
+            self._store.update_operation(tenant_id, operation)
+
+            receipts = list(operation.receipts)
+            effects = dict(operation.effects)
+            last_error: Optional[str] = operation.last_error
+
+            for effect_key in list(effects.keys()):
+                cur_status = effects[effect_key]
+                if cur_status == EffectStatus.VERIFIED:
+                    continue
+
+                effect_marker = f"{operation.request_marker}:{effect_key}"
+                payload_digest = hashlib.sha256(
+                    canonical_json_dumps(
+                        {"effect": effect_key, "canonical_hash": proposal.canonical_hash}
+                    ).encode("utf-8")
+                ).hexdigest()
+
+                # Reconcile UNKNOWN / IN_FLIGHT by marker lookup BEFORE any POST
+                if cur_status in {EffectStatus.UNKNOWN, EffectStatus.IN_FLIGHT}:
+                    try:
+                        found = await self._reconcile_effect(effect_key, proposal, operation, effect_marker)
+                        if found is not None:
+                            rcpt = ReceiptRecord(
+                                receipt_id=f"rcpt-{uuid.uuid4().hex[:10]}",
+                                effect_key=effect_key,
+                                provider=found.provider,  # type: ignore[arg-type]
+                                external_id=found.external_id,
+                                external_url=found.external_url,
+                                payload_digest=payload_digest,
+                                request_marker=effect_marker,
+                                observed_at=_utc_now_iso(),
+                                verified_via_get=found.verified_via_get,
+                                status=EffectStatus.VERIFIED,
+                            )
+                            receipts.append(rcpt)
+                            effects[effect_key] = EffectStatus.VERIFIED
+                            operation = operation.model_copy(
+                                update={"effects": effects, "receipts": receipts, "updated_at": _utc_now_iso()}
+                            )
+                            self._store.update_operation(tenant_id, operation)
+                            self._record_receipt_artifact(tenant_id, incident.incident_id, incident.revision, rcpt)
+                            self._emit(
+                                tenant_id,
+                                incident.incident_id,
+                                EventType.EFFECT_VERIFIED,
+                                incident.revision,
+                                rcpt.model_dump(mode="json"),
+                            )
+                            self._audit(
+                                tenant_id,
+                                incident.incident_id,
+                                "effect_reconciled_verified",
+                                {"operation_id": operation_id, "effect_key": effect_key, "external_id": rcpt.external_id},
+                            )
+                            continue
+                    except (ProviderUncertainError, ProviderError) as exc:
+                        last_error = str(exc)
+                        effects[effect_key] = EffectStatus.UNKNOWN
+                        rcpt = ReceiptRecord(
+                            receipt_id=f"rcpt-{uuid.uuid4().hex[:10]}",
+                            effect_key=effect_key,
+                            provider=effect_key,  # type: ignore[arg-type]
+                            external_id="unknown",
+                            external_url="",
+                            payload_digest=payload_digest,
+                            request_marker=effect_marker,
+                            observed_at=_utc_now_iso(),
+                            verified_via_get=False,
+                            status=EffectStatus.UNKNOWN,
+                            error=last_error,
+                        )
+                        receipts.append(rcpt)
+                        operation = operation.model_copy(
+                            update={"effects": effects, "receipts": receipts, "last_error": last_error, "updated_at": _utc_now_iso()}
+                        )
+                        self._store.update_operation(tenant_id, operation)
+                        self._record_receipt_artifact(tenant_id, incident.incident_id, incident.revision, rcpt)
+                        self._emit(
+                            tenant_id,
+                            incident.incident_id,
+                            EventType.EFFECT_UNKNOWN,
+                            incident.revision,
+                            rcpt.model_dump(mode="json"),
+                        )
+                        continue
+
+                # Write-ahead IN_FLIGHT mark before external call
+                effects[effect_key] = EffectStatus.IN_FLIGHT
+                operation = operation.model_copy(update={"effects": effects, "updated_at": _utc_now_iso()})
+                self._store.update_operation(tenant_id, operation)
+                self._emit(
+                    tenant_id,
+                    incident.incident_id,
+                    EventType.EFFECT_PENDING,
+                    incident.revision,
+                    {"operation_id": operation_id, "effect_key": effect_key, "request_marker": effect_marker},
+                )
+
+                try:
+                    res = await self._execute_single_effect(effect_key, incident, proposal, operation, effect_marker)
+                    rcpt = ReceiptRecord(
+                        receipt_id=f"rcpt-{uuid.uuid4().hex[:10]}",
+                        effect_key=effect_key,
+                        provider=res.provider,  # type: ignore[arg-type]
+                        external_id=res.external_id,
+                        external_url=res.external_url,
+                        payload_digest=payload_digest,
+                        request_marker=effect_marker,
+                        observed_at=_utc_now_iso(),
+                        verified_via_get=res.verified_via_get,
+                        status=EffectStatus.VERIFIED,
+                    )
+                    receipts.append(rcpt)
+                    effects[effect_key] = EffectStatus.VERIFIED
+                    operation = operation.model_copy(
+                        update={"effects": effects, "receipts": receipts, "updated_at": _utc_now_iso()}
+                    )
+                    self._store.update_operation(tenant_id, operation)
+                    self._record_receipt_artifact(tenant_id, incident.incident_id, incident.revision, rcpt)
+                    self._emit(
+                        tenant_id,
+                        incident.incident_id,
+                        EventType.EFFECT_VERIFIED,
+                        incident.revision,
+                        rcpt.model_dump(mode="json"),
+                    )
+                    self._audit(
+                        tenant_id,
+                        incident.incident_id,
+                        "effect_verified",
+                        {"operation_id": operation_id, "effect_key": effect_key, "external_id": res.external_id},
+                    )
+                except ProviderUncertainError as exc:
+                    last_error = str(exc)
+                    effects[effect_key] = EffectStatus.UNKNOWN
+                    rcpt = ReceiptRecord(
+                        receipt_id=f"rcpt-{uuid.uuid4().hex[:10]}",
+                        effect_key=effect_key,
+                        provider=effect_key,  # type: ignore[arg-type]
+                        external_id="unknown",
+                        external_url="",
+                        payload_digest=payload_digest,
+                        request_marker=effect_marker,
+                        observed_at=_utc_now_iso(),
+                        verified_via_get=False,
+                        status=EffectStatus.UNKNOWN,
+                        error=last_error,
+                    )
+                    receipts.append(rcpt)
+                    operation = operation.model_copy(
+                        update={"effects": effects, "receipts": receipts, "last_error": last_error, "updated_at": _utc_now_iso()}
+                    )
+                    self._store.update_operation(tenant_id, operation)
+                    self._record_receipt_artifact(tenant_id, incident.incident_id, incident.revision, rcpt)
+                    self._emit(
+                        tenant_id,
+                        incident.incident_id,
+                        EventType.EFFECT_UNKNOWN,
+                        incident.revision,
+                        rcpt.model_dump(mode="json"),
+                    )
+                    self._audit(
+                        tenant_id,
+                        incident.incident_id,
+                        "effect_unknown",
+                        {"operation_id": operation_id, "effect_key": effect_key, "error": last_error},
+                    )
+                except (BlockedUnconfiguredError, ProviderError, ActionGateError, Exception) as exc:
+                    last_error = str(getattr(exc, "detail", None) or str(exc))
+                    effects[effect_key] = EffectStatus.FAILED
+                    rcpt = ReceiptRecord(
+                        receipt_id=f"rcpt-{uuid.uuid4().hex[:10]}",
+                        effect_key=effect_key,
+                        provider=effect_key,  # type: ignore[arg-type]
+                        external_id="",
+                        external_url="",
+                        payload_digest=payload_digest,
+                        request_marker=effect_marker,
+                        observed_at=_utc_now_iso(),
+                        verified_via_get=False,
+                        status=EffectStatus.FAILED,
+                        error=last_error,
+                    )
+                    receipts.append(rcpt)
+                    operation = operation.model_copy(
+                        update={"effects": effects, "receipts": receipts, "last_error": last_error, "updated_at": _utc_now_iso()}
+                    )
+                    self._store.update_operation(tenant_id, operation)
+                    self._record_receipt_artifact(tenant_id, incident.incident_id, incident.revision, rcpt)
+                    self._emit(
+                        tenant_id,
+                        incident.incident_id,
+                        EventType.EFFECT_FAILED,
+                        incident.revision,
+                        rcpt.model_dump(mode="json"),
+                    )
+                    self._audit(
+                        tenant_id,
+                        incident.incident_id,
+                        "effect_failed",
+                        {"operation_id": operation_id, "effect_key": effect_key, "error": last_error},
+                    )
+
+            statuses = set(effects.values())
+            if statuses == {EffectStatus.VERIFIED}:
+                op_status = OperationStatus.COMPLETED
+            elif EffectStatus.VERIFIED in statuses:
+                op_status = OperationStatus.PARTIAL
+            elif EffectStatus.UNKNOWN in statuses:
+                op_status = OperationStatus.UNKNOWN
+            else:
+                op_status = OperationStatus.FAILED
+
+            operation = operation.model_copy(
+                update={
+                    "status": op_status,
+                    "effects": effects,
+                    "receipts": receipts,
+                    "last_error": last_error,
+                    "updated_at": _utc_now_iso(),
+                }
+            )
+            self._store.update_operation(tenant_id, operation)
+
+            # Update incident state (NEVER mark RESOLVED here!)
+            latest_inc = self._store.get_incident(tenant_id, incident.incident_id)
+            if latest_inc and latest_inc.status != IncidentStatus.RESOLVED:
+                if op_status == OperationStatus.COMPLETED and effects.get("sandbox_stage") == EffectStatus.VERIFIED:
+                    next_status = IncidentStatus.REMEDIATION_STAGED
+                    updates: dict[str, Any] = {
+                        "status": next_status.value,
+                        "active_artifact_id": "fixed",
+                    }
+                elif op_status == OperationStatus.FAILED:
+                    updates = {"status": IncidentStatus.FAILED.value}
+                else:
+                    updates = {"status": IncidentStatus.EXECUTING.value}
+                self._store.update_incident_cas(
+                    tenant_id,
+                    latest_inc.incident_id,
+                    latest_inc.revision,
+                    updates,
+                )
+
+            return operation
+
+    async def verify_and_close_incident(
+        self,
+        *,
+        session: DemoSessionInfo,
+        incident_id: str,
+        req: VerifyCloseRequest,
+    ) -> tuple[IncidentRecord, SandboxRegressionResult]:
+        """Run same-input regression on approved fixed artifact and close ONLY if all gates pass."""
+        incident = self._store.get_incident(session.tenant_id, incident_id)
+        if incident is None:
+            raise StoreNotFoundError(f"Incident {incident_id} not found")
+        if req.expected_incident_revision is not None and req.expected_incident_revision != incident.revision:
+            raise StoreConflictError(
+                f"Incident revision mismatch: expected {req.expected_incident_revision}, got {incident.revision}"
+            )
+
+        operation = self._store.get_operation(session.tenant_id, req.operation_id)
+        if operation is None or operation.incident_id != incident_id:
+            raise StoreNotFoundError(f"Operation {req.operation_id} not found for incident {incident_id}")
+
+        proposal = self._store.get_proposal(session.tenant_id, operation.proposal_id)
+        if proposal is None or proposal.status != "approved":
+            raise ActionGateError(409, "Verification requires an approved proposal and operation")
+
+        # Require all effects on the operation to be verified and completed
+        if operation.status != OperationStatus.COMPLETED or any(
+            st != EffectStatus.VERIFIED for st in operation.effects.values()
+        ):
+            raise ActionGateError(
+                409,
+                f"Closure blocked: operation {operation.operation_id} status is {operation.status.value} with unverified effects",
+            )
+
+        # Verify that fixed artifact staging was approved & verified (PR opened alone CANNOT close!)
+        all_ops = self._store.list_operations(session.tenant_id, incident_id)
+        has_verified_stage = any(
+            op.status == OperationStatus.COMPLETED and op.effects.get("sandbox_stage") == EffectStatus.VERIFIED
+            for op in all_ops
+        )
+        if not has_verified_stage:
+            raise ActionGateError(
+                409,
+                "Closure blocked: PR opened or ticket created alone cannot resolve incident; "
+                "approved fixed sandbox artifact staging is required before closure",
+            )
+
+        # Determine and validate same business input
+        last_tx = incident.last_transaction or {}
+        if req.baseline_input is not None:
+            baseline_input = req.baseline_input.model_copy(update={"tenant_id": session.tenant_id})
+            if last_tx:
+                for field in ("amount_minor", "transfer_type", "tier", "clock_case"):
+                    if last_tx.get(field) is not None and getattr(baseline_input, field) != last_tx.get(field):
+                        raise ActionGateError(
+                            400,
+                            f"Verification baseline_input.{field} does not match incident baseline transaction",
+                        )
+        elif last_tx:
+            baseline_input = SandboxTransferRequest(
+                amount_minor=int(last_tx.get("amount_minor") or 4500000),
+                transfer_type=str(last_tx.get("transfer_type") or "same_day"),  # type: ignore[arg-type]
+                tier=str(last_tx.get("tier") or "standard"),  # type: ignore[arg-type]
+                clock_case=str(last_tx.get("clock_case") or "early_morning_ist"),  # type: ignore[arg-type]
+                clock_override_utc=last_tx.get("clock_override_utc"),
+                tenant_id=session.tenant_id,
+            )
+        else:
+            raise ActionGateError(400, "baseline_input is required when incident has no recorded baseline transaction")
+
+        fresh_key = (req.fresh_idempotency_key or f"retest-{uuid.uuid4().hex[:10]}").strip()
+        if last_tx.get("idempotency_key") and fresh_key == last_tx.get("idempotency_key"):
+            raise ActionGateError(400, "fresh_idempotency_key must differ from baseline transaction idempotency key")
+
+        verifying_inc = self._store.update_incident_cas(
+            session.tenant_id,
+            incident_id,
+            incident.revision,
+            {"status": IncidentStatus.VERIFYING.value},
+        )
+        self._emit(
+            session.tenant_id,
+            incident_id,
+            EventType.REGRESSION_STARTED,
+            verifying_inc.revision,
+            {"operation_id": operation.operation_id, "artifact_id": "fixed", "fresh_idempotency_key": fresh_key},
+        )
+
+        sandbox = self._get_sandbox()
+        reg_result = await sandbox.run_regression(
+            SandboxRegressionRequest(
+                incident_id=incident_id,
+                operation_id=operation.operation_id,
+                artifact_id="fixed",
+                baseline_input=baseline_input,
+                fresh_idempotency_key=fresh_key,
+            )
+        )
+        self._store.save_verification(session.tenant_id, incident_id, reg_result)
+
+        reg_artifact = TypedArtifact(
+            artifact_id=f"art-reg-{uuid.uuid4().hex[:8]}",
+            kind=ArtifactKind.REGRESSION_RESULT,
+            title=f"Regression {'PASSED' if reg_result.passed else 'FAILED'} ({reg_result.artifact_id} @ {reg_result.runtime_sha[:8]})",
+            summary=reg_result.pytest_summary,
+            data=reg_result.model_dump(mode="json"),
+            verification_level="CAUSE_REPRODUCED" if reg_result.passed else "FAILED",
+            provenance_key=f"regression:{reg_result.trace_id}",
+            revision=verifying_inc.revision,
+            created_at=reg_result.verified_at,
+        )
+        self._store.save_artifacts(session.tenant_id, incident_id, [reg_artifact])
+        self._emit(
+            session.tenant_id,
+            incident_id,
+            EventType.REGRESSION_COMPLETED,
+            verifying_inc.revision,
+            reg_result.model_dump(mode="json"),
+        )
+
+        proof_passed = (
+            bool(reg_result.passed)
+            and bool(reg_result.pytest_passed)
+            and bool(reg_result.same_input_verified)
+            and reg_result.artifact_id == "fixed"
+            and bool((reg_result.after_outcome or {}).get("ok"))
+        )
+        if not proof_passed:
+            self._store.update_incident_cas(
+                session.tenant_id,
+                incident_id,
+                verifying_inc.revision,
+                {"status": IncidentStatus.FAILED.value},
+            )
+            self._audit(
+                session.tenant_id,
+                incident_id,
+                "closure_blocked_regression_failed",
+                {
+                    "operation_id": operation.operation_id,
+                    "passed": reg_result.passed,
+                    "pytest_passed": reg_result.pytest_passed,
+                    "same_input_verified": reg_result.same_input_verified,
+                    "summary": reg_result.pytest_summary,
+                },
+            )
+            raise ActionGateError(
+                409,
+                f"Closure blocked: fixed sandbox regression did not pass ({reg_result.pytest_summary})",
+            )
+
+        resolved_at = _utc_now_iso()
+        resolved_inc = self._store.update_incident_cas(
+            session.tenant_id,
+            incident_id,
+            verifying_inc.revision,
+            {
+                "status": IncidentStatus.RESOLVED.value,
+                "fixed_sha": reg_result.runtime_sha,
+                "active_artifact_id": "fixed",
+                "resolved_at": resolved_at,
+            },
+        )
+        self._emit(
+            session.tenant_id,
+            incident_id,
+            EventType.INCIDENT_RESOLVED,
+            resolved_inc.revision,
+            {
+                "incident_id": incident_id,
+                "fixed_sha": reg_result.runtime_sha,
+                "trace_id": reg_result.trace_id,
+                "operation_id": operation.operation_id,
+                "resolved_at": resolved_at,
+            },
+        )
+        self._audit(
+            session.tenant_id,
+            incident_id,
+            "incident_resolved",
+            {
+                "operation_id": operation.operation_id,
+                "fixed_sha": reg_result.runtime_sha,
+                "trace_id": reg_result.trace_id,
+                "pytest_summary": reg_result.pytest_summary,
+            },
+        )
+        index_verified_summary(
+            self._store,
+            tenant_id=session.tenant_id,
+            incident_id=incident_id,
+            source_revision=reg_result.runtime_sha,
+            signature=resolved_inc.signature,
+            summary_text=f"{resolved_inc.title}: {resolved_inc.description} (verified on {reg_result.runtime_sha[:8]})",
+            culprit_files=resolved_inc.culprit_files,
+            verified_at=resolved_at,
+        )
+        return resolved_inc, reg_result
