@@ -1,7 +1,7 @@
 # ==============================================================================
-# Multi-Stage Dockerfile for TriagePilot (Google Cloud Run Ready)
-# Stage 1: Build React 18 / Tailwind Cockpit UI
-# Stage 2: Python 3.11 Slim Backend & Unified Static Serving
+# Multi-Stage Dockerfile for CauseCall (Google Cloud Run & Local Compose Ready)
+# Stage 1: Build React 18 / Tailwind UI
+# Stage 2: Python 3.11 Slim Non-Root Backend & Unified Static Serving
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -11,11 +11,9 @@ FROM node:20-alpine AS ui-builder
 
 WORKDIR /build/ui
 
-# Install dependencies with caching
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
 
-# Copy UI source code and build production assets
 COPY ui/ ./
 RUN npm run build
 
@@ -24,50 +22,57 @@ RUN npm run build
 # ------------------------------------------------------------------------------
 FROM python:3.11-slim AS production
 
-# Set production environment variables
+ARG CAUSECALL_GIT_SHA=unknown
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8080
+    PORT=8080 \
+    CAUSECALL_GIT_SHA=${CAUSECALL_GIT_SHA}
 
-# Install system dependencies (git required for GitPort / clientrepo inspection, curl for healthchecks)
+LABEL org.opencontainers.image.title="CauseCall" \
+      org.opencontainers.image.description="Voice-native incident engineer and verifiable evidentiary bridge" \
+      org.opencontainers.image.revision="${CAUSECALL_GIT_SHA}"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+RUN groupadd -r causecall && useradd -r -g causecall -m -d /home/causecall -s /sbin/nologin causecall
+
 WORKDIR /app
 
-# Install Python dependencies
-COPY requirements.txt .
+COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy backend code, profiles, fixtures, live target service, and scenario data
-COPY engine/ /app/engine/
 COPY api/ /app/api/
+COPY causecall/ /app/causecall/
+COPY engine/ /app/engine/
 COPY eval/ /app/eval/
 COPY profiles/ /app/profiles/
 COPY data/ /app/data/
 COPY scripts/ /app/scripts/
-COPY transfers-demo-app/ /app/transfers-demo-app/
+COPY LICENSE NOTICE /app/
+COPY --from=ui-builder /build/ui/dist /app/ui/dist
 
-# Restore clientrepo .git history from bundle (since .dockerignore/.gcloudignore strip nested .git dirs)
+# Restore data/clientrepo/.git from bundle if stripped by .dockerignore/.gcloudignore
 RUN if [ ! -d /app/data/clientrepo/.git ] && [ -f /app/data/clientrepo.bundle ]; then \
         git clone /app/data/clientrepo.bundle /tmp/clientrepo && \
         mv /tmp/clientrepo/.git /app/data/clientrepo/.git && \
         rm -rf /tmp/clientrepo && \
         git -C /app/data/clientrepo reset --hard HEAD; \
-    fi && git config --system --add safe.directory '*'
+    fi && \
+    git config --system --add safe.directory '*' && \
+    mkdir -p /app/data/causecall /app/data/live && \
+    chown -R causecall:causecall /app
 
-# Copy built React Cockpit from Stage 1 into /app/ui/dist
-COPY --from=ui-builder /build/ui/dist /app/ui/dist
+USER causecall
 
-# Expose Cloud Run HTTP port
 EXPOSE 8080
 
-# Health check probe
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:${PORT}/readyz || exit 1
+# Probe /healthz only so the shell stays alive even when optional providers are degraded
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${PORT}/healthz || exit 1
 
-# Start FastAPI application via Uvicorn
 CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port ${PORT}"]
