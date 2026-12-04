@@ -1,0 +1,42 @@
+# Git & IDE
+.git
+.gitignore
+.gemini
+.idea
+.vscode
+
+# Node & Frontend
+ui/node_modules
+ui/dist
+ui/.vite
+
+# Python & Caching
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+
+# Testing & Coverage
+.pytest_cache
+.coverage
+htmlcov/
+
+# Logs, Runtime Audit & Brain
+*.log
+brain/
+data/live/
+audit_chain.json
+*.pptx
+*.pdf
+*.mp4
+*.mov
+*.mkv
+*.zip
+scratch/
+Presenter_Kit/
+DEMO_WALKTHROUGH.md
+READINESS.md

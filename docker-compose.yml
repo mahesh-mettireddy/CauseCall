@@ -1,0 +1,33 @@
+version: "3.9"
+
+services:
+  triagepilot:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - TRIAGEPILOT_EXECUTION_MODE=development
+    volumes:
+      - ./data/live:/app/data/live
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # Optional: Earendil Pi sidecar
+  # Run with: docker compose --profile pi up
+  pi-sidecar:
+    profiles: ["pi"]
+    # Replace with the official Earendil Pi image when available.
+    # For local development: docker run earendil/pi --mode rpc
+    image: earendil/pi:latest
+    command: ["--mode", "rpc"]
+    restart: unless-stopped
+    environment:
+      - PI_RPC_PORT=7700
+    # TriagePilot connects via PI_BINARY_PATH or localhost RPC.
+    # Set PI_HARNESS_ENABLED=true in the triagepilot service when using this profile.

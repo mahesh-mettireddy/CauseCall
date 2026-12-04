@@ -1,0 +1,31 @@
+# Local → GitHub → Google Cloud deployment and rollback
+## Preflight and operator inputs
+Use dedicated eligible GCP project/billing credit for CauseCall only. Confirm gcloud active account/project, ADC for local development, available region/model supporting native Live, Gemini Enterprise app/admin rights and billing eligibility, Firestore database, GitHub sandbox repository/fine-grained token or app, Jira sandbox URL/project and scoped credential. Operator enters secrets in environment/Secret Manager, never chat or tracked files. Consolidate missing inputs; don't change unrelated infrastructure. Google credits restriction source in SOURCES.md. $5–15 target, not quote or hard cap.
+
+## Local
+1. Follow SOURCE_REUSE.md; clone pinned source into temporary folder and initialize independent `causecall` Git repository with docs. Validate licences and source hash. Do not overwrite existing unrelated folder/remote.
+2. Resolve Python/Node dependencies and lock. `python -m venv .venv` then activate appropriate OS; install pinned dependencies; UI `npm ci && npm run build`. `.env.example` contains names/defaults only. Suggested env: `CAUSECALL_MODE=local|live`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GEMINI_LIVE_MODEL`, `GEMINI_TEXT_MODEL`, `SANDBOX_URL`, `GITHUB_REPO`, `JIRA_BASE_URL`, `JIRA_PROJECT`, `STATE_BACKEND=sqlite|firestore`, `VOICE_ENABLED`, `DEMO_QUOTA`, `ALLOWED_ORIGINS`. Adapt actual existing env names; avoid duplicate confusing settings.
+3. `docker compose up --build -d`; target ports main 8080/sandbox 8081; check `/healthz`, `/readyz`, logs, UI shell. Local SQLite volumes persist; sandbox isolated. Explicit test fixtures mode not live. Run EVALUATION suite, voice and actual integrations if configured; capture evidence. Check git diff and secret scans.
+4. Create independent GitHub repo `mahesh-mettireddy/causecall` only if authorized and available; check `gh auth status`, `gh repo view` and existing remotes. Push tested branch/main using normal Git (no force push, no unrelated repo mutation). If repo already exists inspect contents; never overwrite unrelated history. Preserve licence, source attribution, README, build instructions, evidence and docs; no private tokens or raw logs. Operator approval for public publish if not already provided; user requested new project and push, but protect private assets. Run CI; tag tested SHA, record it.
+
+## Cloud deployment
+Use existing deployment scripts as reference and verify flags via installed `gcloud` help. Below is a template, not executed commands. Enable required APIs in selected project only: Cloud Run, Artifact Registry, Cloud Build, Vertex/AI Platform, Firestore, Secret Manager, Discovery Engine as needed. Check existing Firestore location before creating; create Native mode only if missing and authorized. Dedicated service accounts for main/sandbox with minimal roles. Main can invoke private sandbox; sandbox cannot access external write credentials. Main uses ADC for Gemini Vertex and Firestore. Store external secrets in Secret Manager and grant accessor only to main. Never put tokens in command line history or build args.
+
+```
+gcloud auth list
+gcloud config get-value project
+gcloud projects describe PROJECT_ID
+# after operator confirms project and permissions:
+gcloud run deploy causecall-sandbox --source transfers-demo-app --project PROJECT_ID --region REGION --no-allow-unauthenticated --memory 512Mi --min-instances 0 --max-instances 1 --service-account SANDBOX_SA
+# obtain sandbox URL, grant main SA run.invoker on sandbox; use audience ID token
+# deploy main only after image, env, secrets, IAM reviewed
+# public ingress is for UI shell; app auth gates all data and costly/mutating APIs
+gcloud run deploy causecall --source . --project PROJECT_ID --region REGION --allow-unauthenticated --memory 2Gi --cpu 1 --min-instances 0 --max-instances 2 --concurrency 5 --timeout 900 --service-account MAIN_SA
+```
+Use actual service names, region and configured secrets/env via reviewed script; flags shown require adaptation. If org prevents public ingress, choose approved reviewer-accessible path, don't weaken org policies. Add immutable build SHA label/environment and verify sandbox bad/fixed artifacts correspond to reviewed SHA. Cloud Run filesystem ephemeral, WebSockets time-limited, reconnect with durable state. Do not mount SQLite as hosted authority. Separate health and readiness; shell opens despite dependency failure. Test cold start, warm service, real voice and 1–5 concurrent users; profile RAM. Warm one instance only for evaluation if justified by cost, revert when done. If private sandbox IAM unavailable, do not expose unrestricted mutation endpoints; mark blocker.
+
+## Gemini Enterprise
+Use https://docs.cloud.google.com/gemini/enterprise/docs/register-and-manage-an-a2a-agent and https://docs.cloud.google.com/run/docs/deploy-a2a-agents . Verify actual A2A version/AgentCard/message protocol from current docs, configure Enterprise app as authorized admin, register deployed custom agent, grant relevant Discovery Engine service agent Cloud Run Invoker for private default run.app URL per docs. Scope A2A to read-only investigation unless authenticated approval path exists. Invoke from actual Enterprise UI and capture redacted evidence. Registration may need licence/admin access; Live API alone not sufficient. Never buy additional licences without explicit operator approval.
+
+## Cost and rollback
+Project billing alerts at proposed $5/$10/$15 (or equivalent), app quotas/session duration/model call limits, max instances and manual stop switch. Alerts alone do not cap spend; verify eligible spend cap if available. Do not spend beyond approved ceiling or divert hackathon credits to Scaler. Monitor actual billing and resource usage; remove unneeded artifacts/instances carefully after judging. Roll back main to last tested revision with `gcloud run services update-traffic causecall --to-revisions REVISION=100 --region REGION --project PROJECT_ID` after verifying revision; sandbox rollback must match state/incident revision, no destructive data reset. Disable mutations on incompatible state; preserve evidence. Record live URL, commit, revision, health, IAM and test results. If cannot deploy or pass external test, mark NO-GO rather than claim completion.
