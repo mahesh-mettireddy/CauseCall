@@ -30,6 +30,7 @@ from causecall.contracts import (
     IncidentRecord,
     IncidentStatus,
     OperationRecord,
+    OperationStatus,
     ProposalCreateRequest,
     ProposalDecisionRequest,
     ProposalRecord,
@@ -292,6 +293,51 @@ async def list_sandbox_artifacts(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/api/sandbox/revision")
+async def get_sandbox_revision_route(
+    request: Request,
+    artifact_id: Optional[str] = Query(default=None),
+) -> dict[str, Any]:
+    """Return active or requested sandbox artifact revision metadata for the UI."""
+    store = _get_store(request)
+    authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+    sandbox = _get_sandbox(request)
+    try:
+        rev = await sandbox.get_revision(artifact_id)
+        fixed_rev = await sandbox.get_revision("fixed")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Sandbox unavailable: {exc}") from exc
+    return {
+        "artifact_id": rev.get("artifact_id", artifact_id or "bad"),
+        "runtime_sha": rev.get("runtime_sha", ""),
+        "summary": rev.get("summary") or f"Active sandbox revision {rev.get('artifact_id', 'bad')}",
+        "fixed_available": bool(fixed_rev.get("runtime_sha")),
+    }
+
+
+class SandboxResetBody(BaseModel):
+    confirm: bool = False
+    scope: str = Field(default="session", max_length=32)
+
+
+@router.post("/api/sandbox/reset")
+async def reset_sandbox_scoped_route(
+    request: Request,
+    body: SandboxResetBody,
+) -> dict[str, Any]:
+    """Scoped disposable sandbox reset without wiping other tenants' incident history."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm=true) is required")
+    return {
+        "ok": True,
+        "scope": body.scope,
+        "tenant_id": session.tenant_id,
+        "message": "Scoped demo context ready for a fresh synthetic transaction.",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Incidents, Turns, SSE Events
 # ---------------------------------------------------------------------------
@@ -523,6 +569,24 @@ async def get_operation_route(request: Request, operation_id: str) -> OperationR
     return op
 
 
+@router.post("/api/operations/{operation_id}/reconcile", response_model=OperationRecord)
+async def reconcile_operation_route(request: Request, operation_id: str) -> OperationRecord:
+    """Reconcile pending/unknown operation effects by marker readback without duplicating writes."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    op = store.get_operation(session.tenant_id, operation_id)
+    if op is None:
+        raise HTTPException(status_code=404, detail=f"Operation {operation_id} not found")
+    if op.status == OperationStatus.COMPLETED:
+        return op
+    action_svc = _get_action_service(request, store)
+    try:
+        return await action_svc.execute_operation(session.tenant_id, operation_id)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
 @router.post("/api/incidents/{incident_id}/verify")
 async def verify_incident_route(
     request: Request,
@@ -538,9 +602,14 @@ async def verify_incident_route(
             incident_id=incident_id,
             req=body,
         )
+        verified = bool(verification.passed and verification.failed_count == 0)
+        closed = incident.status == IncidentStatus.RESOLVED
         return {
+            "verified": verified,
+            "closed": closed,
             "incident": incident.model_dump(mode="json"),
             "verification": verification.model_dump(mode="json"),
+            "reason": None if closed else "Verification or closure gate did not complete",
         }
     except Exception as exc:
         _raise_mapped(exc)

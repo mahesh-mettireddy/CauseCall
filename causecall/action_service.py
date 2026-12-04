@@ -160,19 +160,20 @@ def _utc_now_iso() -> str:
 
 
 def resolve_default_sandbox_client() -> Optional[SandboxClient]:
-    """Lazily resolve Workstream A's SandboxClient if available in causecall.sandbox_client."""
-    try:
-        mod = importlib.import_module("causecall.sandbox_client")
-        factory = getattr(mod, "get_sandbox_client", None)
-        if callable(factory):
-            return factory()
-        cls = getattr(mod, "HttpSandboxClient", None)
-        if cls is not None:
-            return cls()
-    except ImportError:
-        return None
-    except Exception as exc:
-        logger.warning("Failed initializing sandbox_client: %s", exc)
+    """Lazily resolve Workstream A's SandboxClient if available."""
+    for module_name in ("causecall.integrations.sandbox_client", "causecall.sandbox_client"):
+        try:
+            mod = importlib.import_module(module_name)
+            factory = getattr(mod, "get_sandbox_client", None)
+            if callable(factory):
+                return factory()
+            cls = getattr(mod, "HttpSandboxClient", None)
+            if cls is not None:
+                return cls()
+        except ImportError:
+            continue
+        except Exception as exc:
+            logger.warning("Failed initializing %s: %s", module_name, exc)
     return None
 
 
