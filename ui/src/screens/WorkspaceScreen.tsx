@@ -424,6 +424,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setThread(rebuiltThread);
       if (detail.incident.verified_report_ref || (detail.artifacts || []).length > 0) {
         setSteeringMode((prev) => (prev === 'redirect' ? 'redirect' : 'ask'));
+      } else {
+        setSteeringMode('guide');
       }
     } catch (err) {
       if (err instanceof CauseCallApiError && err.status === 404) {
@@ -450,6 +452,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setIndependentVerification(null);
       setLatestMeasurements(null);
       setThread([]);
+      setSteeringMode('guide');
       setPaused(false);
       return;
     }

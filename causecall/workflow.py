@@ -848,6 +848,7 @@ class CauseCallWorkflow:
             "human_context_source": effective_source,
             "is_contradiction_turn": is_contradiction,
             "ask_only": ask_only,
+            "read_only": ask_only,
             "cancelled": self._is_cancelled(state),
             **resumed_updates,
         }
