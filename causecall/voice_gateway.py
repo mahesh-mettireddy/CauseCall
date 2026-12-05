@@ -1328,13 +1328,21 @@ class GeminiLiveSessionBridge:
         return res
 
     async def _receive_loop(self) -> None:
-        if self._live_session is None:
+        live_session = self._live_session
+        if live_session is None:
             return
         try:
-            async for message in self._live_session.receive():
-                if self._closed:
-                    break
-                await self._handle_server_message(message)
+            while not self._closed:
+                # The SDK yields one model turn per call on the same connection.
+                received_message = False
+                async for message in live_session.receive():
+                    if self._closed:
+                        return
+                    received_message = True
+                    await self._handle_server_message(message)
+                if not received_message:
+                    self._emit_unavailable("Gemini Live stream closed.")
+                    return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
