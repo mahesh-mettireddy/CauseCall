@@ -104,7 +104,7 @@ jobs:
             SANDBOX_GIT_SHA=${{ github.sha }}
 
       - name: Scan main image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: causecall-ci:main
           format: table
@@ -113,7 +113,7 @@ jobs:
           severity: CRITICAL
 
       - name: Scan sandbox image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: causecall-ci:sandbox
           format: table
