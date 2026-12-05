@@ -881,7 +881,11 @@ async def verify_incident_route(
             incident_id=incident_id,
             req=body,
         )
-        verified = bool(verification.passed and verification.failed_count == 0)
+        verified = bool(
+            verification.passed
+            and verification.pytest_passed
+            and verification.same_input_verified
+        )
         closed = incident.status == IncidentStatus.RESOLVED
         return {
             "verified": verified,

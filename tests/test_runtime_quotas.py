@@ -256,3 +256,77 @@ def test_durable_voice_leases_daily_voice_cap_and_kill_switch(
     finally:
         store.close()
         set_state_store(None)
+
+
+def test_verify_incident_route_returns_verified_closure_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/incidents/{id}/verify validates SandboxRegressionResult without failed_count AttributeError."""
+    import api.causecall_routes as routes_mod
+    from causecall.contracts import (
+        IncidentRecord,
+        IncidentStatus,
+        SandboxRegressionResult,
+        Severity,
+    )
+
+    client, store = _make_admin_client(tmp_path, monkeypatch)
+    try:
+        sess_res = client.post("/api/demo/session", json={"mode": "visitor"})
+        assert sess_res.status_code == 200
+        tok = sess_res.headers["x-causecall-session-token"]
+        csrf = sess_res.json()["csrf_token"]
+        tenant_id = sess_res.json()["tenant_id"]
+
+        resolved_inc = IncidentRecord(
+            incident_id="INC-VERIFY-ROUTE-1",
+            tenant_id=tenant_id,
+            actor_id=sess_res.json()["actor_id"],
+            trace_id="trace-verify-route-1",
+            bad_sha="badsha1234",
+            fixed_sha="fixsha5678",
+            active_artifact_id="fixed",
+            status=IncidentStatus.RESOLVED,
+            revision=4,
+            severity=Severity.P1,
+            owner_team="team-payments",
+            title="Route verification closure test",
+            description="Ensure /verify maps SandboxRegressionResult fields cleanly.",
+            signature="sig-vr-1",
+            detected_at="2026-12-05T00:00:00Z",
+            updated_at="2026-12-05T00:01:00Z",
+            resolved_at="2026-12-05T00:01:00Z",
+        )
+        reg = SandboxRegressionResult(
+            passed=True,
+            artifact_id="fixed",
+            runtime_sha="fixsha5678",
+            pytest_passed=True,
+            pytest_summary="8 passed in 1.2s",
+            before_outcome={"ok": False, "status": "REJECTED_CUTOFF"},
+            after_outcome={"ok": True, "status": "COMPLETED"},
+            same_input_verified=True,
+            trace_id="trace-reg-1",
+            ledger_record={"transfer_id": "TXN-1", "status": "COMPLETED"},
+            verified_at="2026-12-05T00:01:00Z",
+        )
+
+        class _StubActionSvc:
+            async def verify_and_close_incident(self, **_kwargs):
+                return resolved_inc, reg
+
+        monkeypatch.setattr(routes_mod, "_get_action_service", lambda _req, _store: _StubActionSvc())
+        res = client.post(
+            "/api/incidents/INC-VERIFY-ROUTE-1/verify",
+            headers={"Authorization": f"Bearer {tok}", "X-CSRF-Token": csrf},
+            json={"operation_id": "OP-verify-1", "artifact_id": "fixed"},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["verified"] is True
+        assert body["closed"] is True
+        assert body["verification"]["pytest_passed"] is True
+    finally:
+        store.close()
+        set_state_store(None)
