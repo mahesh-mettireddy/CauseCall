@@ -1,0 +1,630 @@
+"""FastAPI WebSocket router for native bidirectional CauseCall Gemini Live voice.
+
+Exposes:
+  - WS  /api/voice/live        — authenticated, origin-validated PCM 16kHz/24kHz + control stream
+  - GET /api/voice/live/status — non-secret Live availability & audio format metadata
+
+Security & reliability invariants:
+  - Strict Origin header allowlist via CAUSECALL_CORS_ORIGINS (never '*')
+  - Scoped session validation + server-resolved tenant_id + voice scope/quota check
+  - Max WebSocket frame size enforcement (64 KB default) + bounded queues
+  - Zero raw audio persistence on disk, DB, or logs
+  - PIIGuard scrubbing on all transcripts before audit/event persistence
+  - Explicit unredacted audio egress disclosure & synthetic-only notice
+  - Clean reconnect recovering persisted incident state & pending proposal without
+    rolling back committed operations on disconnect or barge-in
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Optional
+
+from starlette.websockets import WebSocketState
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+import engine.audit as audit
+from causecall.auth import authenticate_token, validate_websocket_origin
+from causecall.contracts import DemoSessionInfo, ProposalRecord, VoiceState
+from causecall.ports import StateStore
+from causecall.voice_gateway import (
+    INPUT_AUDIO_MIME,
+    OUTPUT_AUDIO_MIME,
+    OUTPUT_SAMPLE_RATE,
+    GeminiLiveSessionBridge,
+    OutboundAudioFrame,
+    VoiceToolDeps,
+    emit_proposal_readback,
+    resolve_live_provider_config,
+    scrub_payload,
+    scrub_text,
+)
+
+logger = logging.getLogger("causecall.api.voice_live")
+
+router = APIRouter(tags=["voice-live"])
+
+DEFAULT_MAX_FRAME_BYTES = 65_536
+DEFAULT_VOICE_QUOTA_SECONDS = 600
+AUDIO_EGRESS_DISCLOSURE = (
+    "Native live audio is streamed unredacted to Google Gemini Live before text "
+    "transcript PII redaction. Use synthetic test data only; no raw audio is persisted."
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _max_frame_bytes() -> int:
+    try:
+        return max(1024, int(os.getenv("CAUSECALL_MAX_VOICE_FRAME_BYTES", str(DEFAULT_MAX_FRAME_BYTES))))
+    except ValueError:
+        return DEFAULT_MAX_FRAME_BYTES
+
+
+def _default_voice_quota_seconds() -> int:
+    try:
+        return max(1, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", str(DEFAULT_VOICE_QUOTA_SECONDS))))
+    except ValueError:
+        return DEFAULT_VOICE_QUOTA_SECONDS
+
+
+# Origin helper delegated to causecall.auth.validate_websocket_origin (no wildcard, same-origin safe).
+
+
+def _resolve_state_store(app: Any) -> Optional[StateStore]:
+    store = getattr(getattr(app, "state", None), "state_store", None)
+    if store is not None:
+        return store
+    try:
+        from causecall.store import get_state_store  # type: ignore[import]
+
+        return get_state_store()
+    except Exception:
+        return None
+
+
+_ACTIVE_VOICE_SOCKETS: dict[str, WebSocket] = {}
+
+
+def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Optional[DemoSessionInfo]:
+    """Authenticate WebSocket using signed cookie/header/Bearer, with local session_id test fallback."""
+    qp = websocket.query_params
+    qp_sid = (qp.get("session_id") or "").strip()
+    cookie_token = (websocket.cookies.get("causecall_session") or "").strip()
+    cookie_sid = (websocket.cookies.get("session_id") or "").strip()
+    hdr_token = (websocket.headers.get("x-causecall-session-token") or "").strip()
+    hdr_sid = (websocket.headers.get("x-causecall-session") or "").strip()
+    auth_hdr = (websocket.headers.get("authorization") or "").strip()
+    bearer_token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+
+    signed_candidate = bearer_token or hdr_token or cookie_token
+    if signed_candidate and "." in signed_candidate and store is not None:
+        try:
+            session = authenticate_token(signed_candidate, store)
+            if qp_sid and qp_sid != session.session_id:
+                return None
+            return session
+        except Exception:
+            return None
+
+    # Local/unit-test compatibility when raw session_id is supplied without signed cookie/token
+    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
+    resolver = getattr(websocket.app.state, "voice_session_resolver", None)
+    raw_sid = qp_sid or cookie_token or cookie_sid or hdr_sid or bearer_token
+    if not raw_sid:
+        return None
+    if not is_local and not callable(resolver):
+        return None
+    if store is not None:
+        return store.get_session(raw_sid)
+    if callable(resolver):
+        return resolver(raw_sid)
+    return None
+
+
+def _is_session_expired(session: DemoSessionInfo) -> bool:
+    try:
+        exp = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) >= exp
+    except Exception:
+        return True
+
+
+def _session_has_voice_scope(session: DemoSessionInfo) -> bool:
+    scopes = {s.lower() for s in (session.scopes or [])}
+    if "*" in scopes or "voice" in scopes or "voice:live" in scopes:
+        return True
+    return session.role == "reviewer" and "readonly" not in scopes
+
+
+def _load_incident_recovery_context(
+    store: Optional[StateStore],
+    tenant_id: str,
+    incident_id: Optional[str],
+) -> tuple[bool, Optional[dict[str, Any]], Optional[ProposalRecord], Optional[str], int]:
+    """Load scoped incident, redacted summary context, and active pending proposal.
+
+    Returns (allowed, incident_meta, pending_proposal, context_text, recovered_events_count).
+    """
+    if not incident_id:
+        return True, None, None, None, 0
+    if store is None:
+        return True, {"incident_id": incident_id, "revision": 1, "status": "DETECTED"}, None, f"Incident {incident_id}", 0
+
+    inc = store.get_incident(tenant_id, incident_id)
+    if inc is None:
+        return False, None, None, None, 0
+
+    events = store.list_events(tenant_id, incident_id)
+    proposals = store.list_proposals(tenant_id, incident_id)
+
+    now = datetime.now(timezone.utc)
+    pending_prop: Optional[ProposalRecord] = None
+    for prop in reversed(proposals):
+        if prop.status == "pending":
+            try:
+                exp = datetime.fromisoformat(prop.expires_at.replace("Z", "+00:00"))
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if now < exp:
+                    pending_prop = prop
+                    break
+            except Exception:
+                continue
+
+    recent_lines: list[str] = []
+    for evt in events[-6:]:
+        clean_payload = scrub_payload(evt.payload)
+        summary_s = scrub_text(json.dumps(clean_payload, default=str), max_chars=240)[0]
+        recent_lines.append(f"- seq={evt.seq} {evt.type}: {summary_s}")
+
+    ctx_parts = [
+        f"Incident ID: {inc.incident_id} | Title: {scrub_text(inc.title)[0]}",
+        f"Status: {inc.status.value} | Revision: {inc.revision} | Severity: {inc.severity.value}",
+        f"Trace: {inc.trace_id} | Bad SHA: {inc.bad_sha} | Active Artifact: {inc.active_artifact_id}",
+    ]
+    if recent_lines:
+        ctx_parts.append("Recent redacted events:\n" + "\n".join(recent_lines))
+
+    meta = {
+        "incident_id": inc.incident_id,
+        "revision": inc.revision,
+        "status": inc.status.value,
+        "severity": inc.severity.value,
+        "trace_id": inc.trace_id,
+        "active_artifact_id": inc.active_artifact_id,
+    }
+    return True, meta, pending_prop, "\n".join(ctx_parts), len(events)
+
+
+class VoiceLiveStatusResponse(BaseModel):
+    native_live_configured: bool
+    mode: str
+    model: str
+    location: str
+    state: str
+    reason: Optional[str] = None
+    audio_input_mime: str = INPUT_AUDIO_MIME
+    audio_output_mime: str = OUTPUT_AUDIO_MIME
+    audio_output_sample_rate: int = OUTPUT_SAMPLE_RATE
+    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
+    default_voice_quota_seconds: int = DEFAULT_VOICE_QUOTA_SECONDS
+    synthetic_only: bool = True
+    disclosure: str = AUDIO_EGRESS_DISCLOSURE
+
+
+@router.get("/api/voice/live/status", response_model=VoiceLiveStatusResponse)
+async def voice_live_status(request: Request) -> VoiceLiveStatusResponse:
+    """Report non-secret Gemini Live configuration and availability status."""
+    injected = getattr(request.app.state, "voice_live_client", None) is not None
+    cfg = resolve_live_provider_config(has_injected_client=injected)
+    return VoiceLiveStatusResponse(
+        native_live_configured=cfg.configured,
+        mode=cfg.mode,
+        model=cfg.model,
+        location=cfg.location,
+        state=VoiceState.READY.value if cfg.configured else VoiceState.UNAVAILABLE.value,
+        reason=cfg.reason,
+        max_frame_bytes=_max_frame_bytes(),
+        default_voice_quota_seconds=_default_voice_quota_seconds(),
+    )
+
+
+@router.websocket("/api/voice/live")
+async def voice_live_ws(websocket: WebSocket) -> None:
+    """Bidirectional native audio + control WebSocket bridge."""
+    # 1. Strict Origin validation before accepting WebSocket
+    origin = websocket.headers.get("origin")
+    if not validate_websocket_origin(origin, websocket):
+        logger.warning("Rejected voice WS connection from disallowed/missing origin")
+        await websocket.close(code=1008)
+        return
+
+    # 2. Scoped session validation & tenant binding
+    store = _resolve_state_store(websocket.app)
+    session = _resolve_ws_session(websocket, store)
+
+    if session is None or _is_session_expired(session):
+        await websocket.close(code=1008)
+        return
+
+    if not _session_has_voice_scope(session):
+        await websocket.close(code=1008)
+        return
+
+    # Never allow client-supplied tenant_id override
+    client_tenant = (websocket.query_params.get("tenant_id") or "").strip()
+    if client_tenant and client_tenant != session.tenant_id:
+        await websocket.close(code=1008)
+        return
+
+    max_quota = min(session.quota_voice_seconds_remaining, _default_voice_quota_seconds())
+    if session.quota_voice_seconds_remaining <= 0 or max_quota <= 0:
+        await websocket.close(code=1008)
+        return
+
+    requested_incident = (websocket.query_params.get("incident_id") or "").strip() or None
+    allowed_inc, inc_meta, pending_prop, ctx_text, recovered_cnt = _load_incident_recovery_context(
+        store, session.tenant_id, requested_incident
+    )
+    if not allowed_inc:
+        await websocket.close(code=1008)
+        return
+
+    existing_ws = _ACTIVE_VOICE_SOCKETS.get(session.session_id)
+    if existing_ws is not None and existing_ws.client_state == WebSocketState.CONNECTED:
+        await websocket.close(code=1008)
+        return
+
+    _ACTIVE_VOICE_SOCKETS[session.session_id] = websocket
+    await websocket.accept()
+
+    max_bytes = _max_frame_bytes()
+    injected_client = getattr(websocket.app.state, "voice_live_client", None)
+    tool_deps = getattr(websocket.app.state, "voice_tool_deps", None)
+    if tool_deps is None:
+        sandbox_client = getattr(websocket.app.state, "sandbox_client", None)
+        tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox_client)
+    elif tool_deps.state_store is None and store is not None:
+        tool_deps.state_store = store
+
+    pending_rb = emit_proposal_readback(pending_prop) if pending_prop is not None else None
+    bridge = GeminiLiveSessionBridge(
+        session_id=session.session_id,
+        tenant_id=session.tenant_id,
+        actor_id=session.actor_id,
+        role=session.role,
+        incident_id=requested_incident,
+        incident_context=ctx_text,
+        pending_proposal=pending_rb,
+        client=injected_client,
+        tool_deps=tool_deps,
+        queue_maxsize=128,
+    )
+
+    native_active = await bridge.start()
+    session_started_mono = time.monotonic()
+    last_billed_seconds = 0
+    if store is not None:
+        try:
+            session = store.consume_session_quota(session.session_id, voice_seconds=1)
+            last_billed_seconds = 1
+        except Exception:
+            await bridge.close()
+            _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+            await websocket.close(code=1008)
+            return
+    inbound_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+
+    ready_payload: dict[str, Any] = {
+        "type": "session_ready",
+        "session_id": session.session_id,
+        "tenant_id": session.tenant_id,
+        "native_live": native_active,
+        "state": bridge.state.value,
+        "model": bridge.provider_config.model,
+        "location": bridge.provider_config.location,
+        "turn_generation": bridge.turn_generation,
+        "incident_id": inc_meta["incident_id"] if inc_meta else None,
+        "incident_revision": inc_meta["revision"] if inc_meta else None,
+        "incident_status": inc_meta["status"] if inc_meta else None,
+        "pending_proposal": pending_rb,
+        "recovered_events_count": recovered_cnt,
+        "synthetic_only": True,
+        "disclosure": AUDIO_EGRESS_DISCLOSURE,
+        "audio_input_mime": INPUT_AUDIO_MIME,
+        "audio_output_mime": OUTPUT_AUDIO_MIME,
+        "quota_voice_seconds_remaining": session.quota_voice_seconds_remaining,
+    }
+    await websocket.send_json(ready_payload)
+    if pending_rb is not None:
+        await websocket.send_json(pending_rb)
+
+    if store is not None and hasattr(store, "append_audit_entry"):
+        with contextlib.suppress(Exception):
+            store.append_audit_entry(  # type: ignore[attr-defined]
+                session.tenant_id,
+                requested_incident or session.session_id,
+                "voice_live_connected",
+                {
+                    "session_id": session.session_id,
+                    "native_live": native_active,
+                    "model": bridge.provider_config.model,
+                    "recovered_events": recovered_cnt,
+                },
+            )
+
+    def _record_redacted_transcript(role: str, text: str) -> None:
+        clean, masked = scrub_text(text, max_chars=2000)
+        if not clean:
+            return
+        if store is not None and bridge.incident_id:
+            inc = store.get_incident(session.tenant_id, bridge.incident_id)
+            if inc is not None:
+                with contextlib.suppress(Exception):
+                    store.append_event(
+                        session.tenant_id,
+                        inc.incident_id,
+                        "transcript_final",
+                        inc.revision,
+                        {
+                            "role": role,
+                            "text": clean,
+                            "pii_masked_count": masked,
+                            "modality": "voice",
+                        },
+                    )
+        if store is not None and hasattr(store, "append_audit_entry"):
+            with contextlib.suppress(Exception):
+                store.append_audit_entry(  # type: ignore[attr-defined]
+                    session.tenant_id,
+                    bridge.incident_id or session.session_id,
+                    f"voice_transcript_{role}",
+                    {
+                        "session_id": session.session_id,
+                        "role": role,
+                        "text": clean[:400],
+                        "pii_masked_count": masked,
+                    },
+                )
+        if bridge.incident_id:
+            with contextlib.suppress(Exception):
+                audit.append(
+                    bridge.incident_id,
+                    f"voice_transcript_{role}",
+                    {
+                        "role": role,
+                        "text": clean[:400],
+                        "pii_masked_count": masked,
+                    },
+                )
+
+    async def _consume_voice_quota() -> bool:
+        nonlocal last_billed_seconds
+        if _is_session_expired(session):
+            return False
+        elapsed = max(1, int(time.monotonic() - session_started_mono))
+        delta = elapsed - last_billed_seconds
+        if delta <= 0:
+            return True
+        last_billed_seconds = elapsed
+        if store is not None:
+            try:
+                updated = store.consume_session_quota(session.session_id, voice_seconds=delta)
+                if updated.quota_voice_seconds_remaining <= 0:
+                    return False
+            except Exception:
+                return False
+        elif elapsed >= max_quota:
+            return False
+        return True
+
+    async def _sender_loop() -> None:
+        while True:
+            item = await bridge.outbound_queue.get()
+            if item is None:
+                break
+            if isinstance(item, OutboundAudioFrame):
+                # Drop stale audio frames from older turn generations before sending
+                if item.turn_generation != bridge.turn_generation:
+                    continue
+                await websocket.send_bytes(item.data)
+            else:
+                if item.get("type") == "transcript_final":
+                    _record_redacted_transcript(
+                        str(item.get("role") or "assistant"),
+                        str(item.get("text") or ""),
+                    )
+                await websocket.send_json(item)
+
+    async def _audio_forward_loop() -> None:
+        while True:
+            pcm = await inbound_audio_queue.get()
+            await bridge.send_audio_pcm(pcm)
+
+    async def _quota_loop() -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            ok = await _consume_voice_quota()
+            if not ok:
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "quota_exceeded",
+                    "status": 429,
+                    "message": "Voice session quota exhausted.",
+                    "retryable": False,
+                })
+                await websocket.close(code=1008)
+                break
+
+    sender_task = asyncio.create_task(_sender_loop())
+    audio_task = asyncio.create_task(_audio_forward_loop())
+    quota_task = asyncio.create_task(_quota_loop())
+
+    try:
+        while True:
+            msg = await websocket.receive()
+            msg_type = msg.get("type")
+            if msg_type == "websocket.disconnect":
+                break
+
+            raw_bytes = msg.get("bytes")
+            if raw_bytes is not None:
+                if len(raw_bytes) > max_bytes:
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "frame_too_large",
+                        "status": 413,
+                        "message": f"Binary audio frame exceeds {max_bytes} byte limit.",
+                        "retryable": False,
+                    })
+                    await websocket.close(code=1009)
+                    break
+                if inbound_audio_queue.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        inbound_audio_queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    inbound_audio_queue.put_nowait(raw_bytes)
+                continue
+
+            raw_text = msg.get("text")
+            if raw_text is not None:
+                if len(raw_text.encode("utf-8")) > max_bytes:
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "frame_too_large",
+                        "status": 413,
+                        "message": f"JSON control frame exceeds {max_bytes} byte limit.",
+                        "retryable": False,
+                    })
+                    await websocket.close(code=1009)
+                    break
+
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "invalid_json",
+                        "status": 400,
+                        "message": "Malformed JSON frame.",
+                        "retryable": False,
+                    })
+                    continue
+
+                if not isinstance(data, dict):
+                    continue
+                ctrl_type = str(data.get("type") or "")
+
+                if ctrl_type == "ping":
+                    await websocket.send_json({"type": "pong", "ts": _utc_now()})
+                elif ctrl_type in {"barge_in", "interrupt"}:
+                    await bridge.handle_barge_in(reason="client_barge_in")
+                elif ctrl_type == "audio_end":
+                    await bridge.send_audio_end()
+                elif ctrl_type == "session_init":
+                    new_inc = str(data.get("incident_id") or "").strip() or None
+                    ok_inc, meta, prop, ctx, rec_cnt = _load_incident_recovery_context(
+                        store, session.tenant_id, new_inc
+                    )
+                    if not ok_inc:
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "forbidden_incident",
+                            "status": 403,
+                            "message": "Incident not found in session tenant scope.",
+                            "retryable": False,
+                        })
+                        continue
+                    bridge.incident_id = new_inc
+                    bridge.incident_context = ctx
+                    bridge.set_pending_proposal(prop)
+                    await websocket.send_json({
+                        "type": "session_recovered",
+                        "incident_id": new_inc,
+                        "incident_revision": meta["revision"] if meta else None,
+                        "incident_status": meta["status"] if meta else None,
+                        "recovered_events_count": rec_cnt,
+                        "pending_proposal": bridge.pending_proposal,
+                    })
+                elif ctrl_type == "text_turn":
+                    text_msg = str(data.get("text") or "").strip()
+                    if text_msg:
+                        _record_redacted_transcript("user", text_msg)
+                        if bridge.native_live:
+                            await bridge.send_text(text_msg)
+                        else:
+                            await websocket.send_json({
+                                "type": "fallback_notice",
+                                "native_live": False,
+                                "state": VoiceState.UNAVAILABLE.value,
+                                "reason": bridge.provider_config.reason or "Native Gemini Live unavailable; use REST /turns.",
+                                "model": bridge.provider_config.model,
+                                "fallback_mode": "text_and_stt",
+                            })
+                elif ctrl_type == "confirm_speech":
+                    transcript = str(data.get("transcript") or "")
+                    res = bridge.evaluate_confirmation_speech(transcript)
+                    if res.accepted and session.role == "reviewer":
+                        executor: Optional[Callable[..., Awaitable[dict[str, Any]]]] = getattr(
+                            websocket.app.state, "voice_approval_executor", None
+                        )
+                        if callable(executor) and bridge.pending_proposal:
+                            try:
+                                exec_res = await executor(
+                                    session=session,
+                                    proposal=bridge.pending_proposal,
+                                    confirmation_phrase=res.scrubbed_transcript,
+                                )
+                                await websocket.send_json({
+                                    "type": "confirmation_executed",
+                                    "proposal_id": bridge.pending_proposal.get("proposal_id"),
+                                    "result": scrub_payload(exec_res),
+                                })
+                                bridge.set_pending_proposal(None)
+                            except Exception as exc:
+                                await websocket.send_json({
+                                    "type": "error",
+                                    "code": "approval_execution_failed",
+                                    "status": 409,
+                                    "message": str(exc)[:300],
+                                    "retryable": False,
+                                })
+                    elif res.accepted and session.role != "reviewer":
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "forbidden_role",
+                            "status": 403,
+                            "message": "Guest read-only sessions cannot authorize action execution.",
+                            "retryable": False,
+                        })
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if _ACTIVE_VOICE_SOCKETS.get(session.session_id) is websocket:
+            _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+        with contextlib.suppress(Exception):
+            await _consume_voice_quota()
+        for t in (audio_task, quota_task):
+            if not t.done():
+                t.cancel()
+        await bridge.close()
+        if not sender_task.done():
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(sender_task, timeout=1.0)
+        for t in (sender_task, audio_task, quota_task):
+            if not t.done():
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t

@@ -1,8 +1,8 @@
 # Rejection regression — hard release blockers
 ## Authoritative feedback
-11 November 2026, 18:29 IST, Hack2skill Support Experience Manager (ticket 74049), Google Cloud AI Builder Cup 2026, source: https://mail.google.com/mail/u/0/#all/1a1cab0de2119a5c . Judge observations: product appeared more like command centre/monitoring dashboard, limited interaction; incident workflows largely simulated; prototype stuck on loading screen. Recommendation: functional end-to-end actual detection, analysis, prioritization, assignment and resolution. No individual score supplied; don't infer other reasons.
+11 November 2026, 18:29 IST, Hack2skill Support Experience Manager (ticket 74049), Google Cloud AI Builder Cup 2026 (private organizer email archived locally). Judge observations: product appeared more like command centre/monitoring dashboard, limited interaction; incident workflows largely simulated; prototype stuck on loading screen. Recommendation: functional end-to-end actual detection, analysis, prioritization, assignment and resolution. No individual score supplied; don't infer other reasons.
 
-4 December 2026 Gemini selection feedback: https://mail.google.com/mail/u/0/#all/1a23ffbd21731cd5 . Judges praised architecture and requested live end-to-end triage in noisy conditions, Hinglish/Tenglish interruptions, pinned Git/Jira state changes after spoken read-back, measured MTTR and latency.
+4 December 2026 Gemini selection feedback (private organizer email archived locally). Judges praised architecture and requested live end-to-end triage in noisy conditions, Hinglish/Tenglish interruptions, pinned Git/Jira state changes after spoken read-back, measured MTTR and latency.
 
 | Gate | Reject if | Required proof |
 |---|---|---|

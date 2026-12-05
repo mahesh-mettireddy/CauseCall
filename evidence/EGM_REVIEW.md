@@ -1,0 +1,79 @@
+# CauseCall Elephant–Goldfish (EGM) Review Ledger
+
+- **Method**: Independent fresh-context `egm-*` Goldfish reviewer agents (`egm-design` + `egm-codebase-details`), with restricted read-only file/test context and zero builder self-praise or shared reviewer conclusions during independent passes, plus Elephant remediation and fresh-context verification.
+- **Note**: Official remote EGM plugin SaaS execution was not invoked externally; independent fresh-context subagents executed locally via the installed Antigravity `egm` plugin (`0.1.1`) subagent definitions.
+
+---
+
+## Round 1 — Independent Fresh-Context Audits (Pre-Remediation)
+
+### Reviewer A: `egm-design` (Conversation `8022e7bf-0665-4f71-8612-fc5f62be1dee`)
+- **Role**: Hostile Design & Security Critic
+- **Verdict Prior to Fixes**: **REJECT** (`4 Critical`, `7 High`, `5 Medium`, `1 Low` = 17 findings)
+
+| # | Severity | Finding | Elephant Adjudication & Fix Applied | Status |
+|---|---|---|---|---|
+| D1 | CRITICAL | Unauthenticated external `GITHUB_TOKEN` writes & mutation/cost routes (`/api/investigations*`, `/api/live/{sync,trigger}`, `/api/audit/*`, `/api/eval/run`, `/api/chat/stream`, `/api/voice/*`, `/api/connectors/*`, `/api/ingest/upload`, `/a2a`) | Gated `/api/investigations*`, `/api/live/*`, `/api/eval/run`, and `/api/audit/*` outside `local` mode (`403` / authenticated reviewer), added session checks to `/api/chat/stream`, `/api/voice/*`, `/api/connectors/*`, `/api/ingest/upload`, and required `CAUSECALL_A2A_TOKEN` or session on `/a2a` outside local mode (`api/main.py`, `api/a2a.py`, `api/chat.py`, `api/voice.py`, `api/connectors.py`, `api/ingest.py`). | FIXED & TESTED (`test_egm_fixes.py`) |
+| D2 | CRITICAL | Voice `propose_action` bypasses `ActionService.propose()` and `_voice_approval_executor` crashes (`AttributeError` on `prop.expected_*`) | Delegated `_default_propose_action()` to `ActionService.propose()`, fixed `proposal.get("incident_revision")` / `action_revision` in `_voice_approval_executor` (`api/main.py`, `causecall/voice_gateway.py`). | FIXED & TESTED (`test_voice_live_confirm_speech_with_wired_main_app`) |
+| D3 | CRITICAL | Multi-effect non-atomic `execute_operation`, lost partial receipts, missing Jira readback marker, and side-effectful `reconcile_operation` | Added single-transaction CAS helpers (`create_proposal_cas`, `claim_operation_effect_cas`, `record_operation_effect_cas`) in `SQLiteStateStore` & `FirestoreStateStore`, strict Jira GET readback checking `CauseCall-Marker`, sandbox `staged_operation_id` verification, and made `reconcile_operation` purely read-only (`POST /api/operations/{id}/reconcile`). | FIXED & TESTED (`test_egm_fixes.py`) |
+| D4 | CRITICAL | AST sandbox escape in `engine/adapters/live_adapter.py` (`app` / `app.config` imports & handler attributes) | Removed `"app"` / `"app.config"` and dangerous handler attributes from `_validate_safe_live_python()`. | FIXED & TESTED (`test_egm_fixes.py`) |
+| D5 | HIGH | Rate limiting unwired (`SlowAPIMiddleware` missing) & ephemeral session secret breaks multi-instance auth | Added `SlowAPIMiddleware`, rate-limited `/api/demo/session`, failed closed in `get_session_secret()` outside `local` mode (`api/main.py`, `api/causecall_routes.py`, `causecall/auth.py`). | FIXED & TESTED (`test_egm_fixes.py`) |
+| D6 | HIGH | Proposal `create` multi-txn race, unvalidated proposal `edit` targets, and silent `cutoff.py` PR fallback | Enforced `get_allowed_github_repos()` / `get_allowed_jira_projects()` allowlists & `PIIGuard` scrubbing on `edit` and `approve`, loaded all 5 `_REVIEWED_FIXED_FILES` (`cutoff.py`, `daily_limit.py`, `calculator.py`, `idempotency.py`, `sms.py`) without silent fallback, checked explicit allowlisted remediation path. | FIXED & TESTED |
+| D7 | HIGH | Cloud Run env defaults unset (`SANDBOX_MODE`, `TRIAGEPILOT_PERSISTENCE`, `CAUSECALL_A2A_TOKEN`), MCP quota/role bypass, global `LiveLogAdapter` | Updated `scripts/deploy_gcp.{ps1,sh}`, enforced reviewer + `incidents:write` + 1-turn quota on MCP `investigate_incident`, replaced global adapter fallback with ContextVars `_MCP_STORE_VAR`/`_MCP_SANDBOX_VAR`. | FIXED & TESTED (`test_mcp_investigate_rejects_guest_and_consumes_quota`) |
+| D8 | HIGH | Voice WS sub-second quota bypass, parallel sockets, URL query `?token=`, re-init leakage, global audit leak | Removed `?token=` query auth, capped 1 active WS per `session_id`, debited min 1s quota & re-checked expiry, cleared stale `pending_proposal` on `session_init`, removed `session_id`/`tenant_id` from global `engine.audit`, added barge-in invalidation + debounced UI `barge_in`. | FIXED & TESTED (`test_egm_fixes.py`) |
+| D9 | HIGH | Fee-anomaly regression gate broken (`0.125` vs `Decimal ROUND_HALF_UP`) & unchecked `clock_override_utc` | Computed exact `Decimal ROUND_HALF_UP` expected fee in `SandboxClient` / `ActionService` & `transfers-demo-app`; enforced `clock_override_utc` check in `verify_and_close_incident`. | FIXED & TESTED |
+| D10 | HIGH | Global cross-tenant sandbox state & log/record exposure | Added `tenant_id` partitioning to `sandbox_state`, `idempotency_keys`, and `/api/logs` in `transfers-demo-app`; verified tenant matching on sandbox GET/logs. | FIXED & TESTED |
+| D11 | HIGH | SSRF DNS rebinding, path/query injection, and unbounded HTTP read in `engine/live_connectors.py` | Hardened `_validate_url`, disallowed query/fragment smuggling in repo slug, bounded streaming read to `524_288` bytes, and capped cache entries. | FIXED & TESTED |
+| D12 | MEDIUM | Non-transactional `engine/audit.py` chain race ($O(N^2)$ read) | **DEFERRED / MITIGATED**: Legacy global audit endpoints are gated outside `local` mode (`401`/`403`); authoritative scoped CauseCall audit events use transactional SQLite/Firestore (`incident_events` / `operation_ledger`). Preserved file store only for baseline regression compatibility. | MITIGATED |
+| D13 | MEDIUM | PII redaction coverage (`AIza`, `github_pat_`, `Authorization`, `scrub_payload` tokens, phone false positives on IDs) | Added API key / token regexes to `PIIGuard`, token-key redaction in `scrub_payload` while preserving `_ID_KEY_FIELDS` (`incident_id`, `proposal_id`, `operation_id`, `transfer_id`, `trace_id`). | FIXED & TESTED |
+| D14 | MEDIUM | `RequestSizeLimitMiddleware` 64 KB cap blocks 2 MB uploads, bypasses CORS, inherits `HTTPException` | Placed `CORSMiddleware` outermost, raised `_PayloadTooLargeError(HTTPException)` with 2 MB cap on `/api/ingest/upload` and 64 KB elsewhere. | FIXED & TESTED |
+| D15 | MEDIUM | Transaction deduplication invalidates pending proposals when `AWAITING_APPROVAL` | Superseded active pending proposals atomically when transaction deduplication bumps revision in `AWAITING_APPROVAL` (`api/causecall_routes.py`). | FIXED & TESTED |
+| D16 | MEDIUM | Root container writable `/app`, `requirements.lock` `pywin32`, fail-open sandbox secret, CORS mismatch | Restricted container writes to `/app/data`, kept cross-platform `requirements.txt`, failed closed `/api/artifacts/stage` outside local if `SANDBOX_SHARED_SECRET` missing, added same-origin validation + `--proxy-headers` + localhost-bound compose port. | FIXED & TESTED |
+| D17 | LOW | Stale `MCPServer` `ToolRegistry` per-request mutation & unbounded caches | Removed per-request `_registry` mutation in favor of async `ContextVar` scoping (`causecall/tool_registry.py`, `api/causecall_routes.py`). | FIXED & TESTED |
+
+### Reviewer B: `egm-codebase-details` (Conversation `b4385e3c-1cb4-4e4d-9bbe-95f57e78166d`)
+- **Role**: Pedantic Codebase Details & Fidelity Auditor
+- **Verdict Prior to Fixes**: **CONDITIONAL / REJECT UNTIL FIXED** (`1 Critical`, `4 High`, `4 Medium`, `1 Low` = 10 findings)
+
+| # | Severity | Finding | Elephant Adjudication & Fix Applied | Status |
+|---|---|---|---|---|
+| C1 | CRITICAL | `_voice_approval_executor` `AttributeError` (`prop.expected_incident_revision`) | Fixed dictionary field lookup (`incident_revision`, `action_revision`) and added end-to-end WS wired test. | FIXED & TESTED |
+| C2 | HIGH | Unauthenticated legacy routes & in-process `importlib.reload` | Gated legacy/eval/live routes outside local mode; preserved baseline eval tests under local dev gating. | FIXED & TESTED |
+| C3 | HIGH | Voice `propose_action` divergence, challenge hash / confirm verb regex / barge-in gaps | Delegated to `ActionService.propose()`, aligned `_CONFIRM_VERB_RE` (`confirm\|confirmed\|approve\|approved`), wired barge-in invalidation. | FIXED & TESTED |
+| C4 | HIGH | `/readyz` attribute/env drift (`TRIAGEPILOT_EXECUTION_MODE`, `backend_mode`) & `AIRuntime` ignoring `GEMINI_API_KEY` / model env vars | Fixed `/readyz` (`execution_mode`, `state_backend`, `state_backend_ready`, `defaults`) and updated `engine/ai_runtime.py` to honor `GEMINI_API_KEY`, `GEMINI_TEXT_MODEL`, `GEMINI_PRO_MODEL`. | FIXED & TESTED |
+| C5 | HIGH | Frontend-backend drift (`WorkspaceScreen.tsx` repo/project & AbortSignal, `AuditDrawer.tsx` wrong endpoint/field, `api.ts` missing `follow=true` & sandbox APIs) | Updated `ui/src/{App.tsx,api.ts,types.ts}`, `WorkspaceScreen.tsx`, `AuditDrawer.tsx`, `VoiceLiveBar.tsx`; fixed tablet `768px` header overlap in `App.tsx` and rebuilt UI. | FIXED & TESTED (`ui` build + Playwright QA PASS) |
+| C6 | MEDIUM | `_REVIEWED_FIXED_FILES` missing `calculator.py`, `idempotency.py`, `sms.py` | Loaded all 5 fixed artifacts cleanly from disk; added `"app/transfers/idempotency.py"` to `_ALLOWLISTED_REMEDIATION_PATHS`. | FIXED & TESTED |
+| C7 | MEDIUM | Proposal `edit` missing allowlists & `PIIGuard` scrubbing | Applied `get_allowed_github_repos()`, `get_allowed_jira_projects()`, and `PIIGuard` scrubbing on both edit and approve (`causecall/integrations/providers.py`). | FIXED & TESTED |
+| C8 | MEDIUM | `api/chat.py` auth/quotas & `api/a2a.py` `message/stream` JSON response / process-local `_A2A_TASK_MAP` | Enforced session auth on `api/chat.py`, rejected unsupported JSON-RPC `message/stream` cleanly (`-32601`), scoped `_A2A_TASK_MAP` entries by caller scope (`api/a2a.py`), and pinned `--max-instances=1` in Cloud Run deploy scripts until distributed task storage replaces in-process state. | FIXED & DOCUMENTED |
+| C9 | MEDIUM | Docs path drift (`README.md`, `TASKS.md`, `REQUIREMENTS_TRACEABILITY.md`, `SUBMISSION.md`, `ARCHITECTURE.md`, `DEPLOYMENT.md`, missing `evidence/*`) | Fixed `docs/` paths, created `README.md`, `docs/DEMO_AND_JUDGE_GUIDE.md`, `evidence/test-results.json`, `evidence/EGM_REVIEW.md`, `evidence/RELEASE_VERDICT.md`. | FIXED & TESTED |
+| C10 | LOW | Residual upstream package branding (`ui/package.json`) & minor hygiene | Renamed UI package to `"causecall-ui"`; retained upstream TriagePilot lineage explicitly per MIT `NOTICE` / `docs/SOURCES.md` provenance requirement. | FIXED |
+
+---
+
+## Round 2 — Independent Fresh-Context Verification Pass (`14b482ea-e06c-49f8-a8cb-1be1b235fb6b`)
+
+- **Role**: Independent Final Goldfish Verification Auditor
+- **Pre-Fix Verdict**: **CONDITIONAL** (`2 High`, `6 Medium`, `1 Low` = 9 findings locally; Cloud / Live Providers `BLOCKED`)
+
+| # | Severity | Finding | Elephant Adjudication & Fix Applied | Status |
+|---|---|---|---|---|
+| V1 | HIGH | `GET /api/sandbox/artifacts` called `authenticate_request(...)` without binding `session`, raising `NameError` -> HTTP `503` (`api/causecall_routes.py:312`) | Bound `session = authenticate_request(...)`, added `/api/sandbox/artifacts` check to `scripts/smoke_e2e.py` (`14/14`), and added pytest regression test (`test_round2_goldfish_fixes_artifacts_workflow_and_confirmation_phrase`). | FIXED & TESTED |
+| V2 | HIGH | Missing `evidence/RELEASE_VERDICT.md` + factual symbol/test-count/`--max-instances` drift in `evidence/EGM_REVIEW.md` and `README.md` | Authored `evidence/RELEASE_VERDICT.md`, corrected `get_allowed_github_repos()`, `get_allowed_jira_projects()`, `_A2A_TASK_MAP`, `--max-instances=1`, and updated `README.md` with exact `316` root + `6` sandbox counts. | FIXED & VERIFIED |
+| V3 | MEDIUM | `causecall/workflow.py:154` fallback imported nonexistent `causecall.sandbox_client` | Updated import to `causecall.integrations.sandbox_client` and tested `_resolve_sandbox_client()` in `test_egm_fixes.py`. | FIXED & TESTED |
+| V4 | MEDIUM | `AuthenticatedMCPASGIApp` authenticated against stale `self._store_getter()` before checking `app.state` (`causecall/tool_registry.py:553-577`) | Resolved `resolved_store` from `app.state` first and shared it across authentication and ContextVar tool execution. | FIXED & VERIFIED |
+| V5 | MEDIUM | `COMPLETED` sandbox logs in `transfers-demo-app/app/sandbox_store.py:701` omitted `tenant_id` | Added `tenant_id=_state_scope(req.tenant_id)` to `done_log` and verified via `transfers-demo-app/tests/test_sandbox_service.py`. | FIXED & TESTED |
+| V6 | MEDIUM | `run_sandbox_transaction` called `store.update_incident_cas` outside `_raise_mapped` (`api/causecall_routes.py:254`) | Wrapped `store.update_incident_cas` in `try ... except StoreError as exc: _raise_mapped(exc)` (HTTP 409 on conflict). | FIXED & VERIFIED |
+| V7 | MEDIUM | `VoiceLiveBar.tsx` ignored `confirmation_executed` & `proposal_readback_invalidated`; `WorkspaceScreen.tsx` SSE omitted `effect_failed` / `operation_reserved` | Added UI handlers for `confirmation_executed` and `proposal_readback_invalidated` in `VoiceLiveBar.tsx` and added `effect_failed` / `operation_reserved` to SSE refresh list in `WorkspaceScreen.tsx`; rebuilt UI (`npm run build`). | FIXED & TESTED |
+| V8 | MEDIUM | Cloud Run `--max-instances=2` risked split-brain on in-process `_A2A_TASK_MAP`, `_EVENT_BUS`, `_ACTIVE_VOICE_SOCKETS`, and `InvestigationManager` | Pinned `--max-instances=1` on both `scripts/deploy_gcp.ps1` and `scripts/deploy_gcp.sh`. | FIXED |
+| V9 | LOW | `"no "` substring false positive (`"scenario 1"`) in `causecall/store.py:139` & docstring drift in `causecall/voice_gateway.py:416` | Switched to `re.search(r"\bno\b", stripped)` (verified with `"confirm scenario 1 action"` test) and aligned docstring at `voice_gateway.py:416`. | FIXED & TESTED |
+
+---
+
+## Final Post-Round-2 Verification Summary (Zero Open Critical / High Issues Locally)
+
+1. **`pytest -q` (root)**: **`316 passed, 0 failed, 0 skipped, 32 warnings` in `115.43s`**.
+2. **`transfers-demo-app` `pytest -q`**: **`6 passed, 0 failed` in `1.63s`**.
+3. **UI Production Build**: `tsc -b && vite build` exit `0` (`1590 modules`, `316.40 kB` JS, `8.90s`).
+4. **Live Smoke E2E (`scripts/smoke_e2e.py`)**: **`14/14 PASS`** against live SQLite + isolated HTTP `transfers-demo-app` (including `GET /api/sandbox/artifacts`).
+5. **Playwright Visual/Functional QA (`scripts/run_browser_qa.py`)**: **`PASS`** across `1440x900` (`518ms`), `768x1024` (`406ms`), `360x800` (`672ms`), zero console/page errors, zero overflow.
+6. **Secret & License Scan (`scripts/secret_license_scan.py`)**: Clean (`0` findings); final post-doc scan executed prior to push.

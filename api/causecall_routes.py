@@ -1,0 +1,778 @@
+"""Canonical CauseCall REST, SSE (with Last-Event-ID replay), and MCP routes."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator, Optional
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse, ServerSentEvent
+from starlette.types import Receive, Scope, Send
+
+from api.ratelimit import limiter
+
+from causecall.action_service import ActionGateError, ActionService, resolve_default_sandbox_client
+from causecall.auth import (
+    authenticate_request,
+    create_demo_session,
+    enforce_tenant_param,
+    set_session_cookie,
+    validate_origin,
+)
+from causecall.contracts import (
+    CanonicalEventEnvelope,
+    DemoSessionCreateRequest,
+    DemoSessionInfo,
+    EventType,
+    IncidentRecord,
+    IncidentStatus,
+    OperationRecord,
+    OperationStatus,
+    ProposalCreateRequest,
+    ProposalDecisionRequest,
+    ProposalRecord,
+    SandboxTransactionResult,
+    SandboxTransferRequest,
+    TurnRequest,
+    TurnResponse,
+    VerifyCloseRequest,
+)
+from causecall.integrations.providers import GitHubProvider, JiraProvider, get_integrations_status
+from causecall.knowledge import chroma_available
+from causecall.ports import SandboxClient, StateStore
+from causecall.store import StoreError, get_state_store
+from causecall.tool_registry import ToolRegistry, get_mcp_asgi_app
+from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+from engine.pii_guard import get_pii_guard
+from engine.schemas import Severity
+
+logger = logging.getLogger("causecall.api.routes")
+
+router = APIRouter(tags=["CauseCall"])
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class _IncidentEventBus:
+    """In-process pub/sub fanout for live SSE subscribers (store remains durable source)."""
+
+    def __init__(self) -> None:
+        self._subs: dict[str, list[asyncio.Queue[Optional[CanonicalEventEnvelope]]]] = {}
+
+    def subscribe(self, key: str) -> asyncio.Queue[Optional[CanonicalEventEnvelope]]:
+        q: asyncio.Queue[Optional[CanonicalEventEnvelope]] = asyncio.Queue(maxsize=256)
+        self._subs.setdefault(key, []).append(q)
+        return q
+
+    def unsubscribe(self, key: str, q: asyncio.Queue[Optional[CanonicalEventEnvelope]]) -> None:
+        lst = self._subs.get(key)
+        if lst and q in lst:
+            lst.remove(q)
+
+    def publish(self, key: str, evt: CanonicalEventEnvelope) -> None:
+        for q in list(self._subs.get(key, [])):
+            try:
+                q.put_nowait(evt)
+            except asyncio.QueueFull:
+                pass
+
+
+_EVENT_BUS = _IncidentEventBus()
+
+
+def _get_store(request: Request) -> StateStore:
+    return getattr(request.app.state, "causecall_store", None) or get_state_store()
+
+
+def _get_sandbox(request: Request) -> SandboxClient:
+    client = getattr(request.app.state, "sandbox_client", None) or resolve_default_sandbox_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Sandbox service client is not configured or unavailable")
+    return client
+
+
+def _get_action_service(request: Request, store: StateStore) -> ActionService:
+    sandbox = getattr(request.app.state, "sandbox_client", None) or resolve_default_sandbox_client()
+    gh = getattr(request.app.state, "github_provider", None) or GitHubProvider()
+    jira = getattr(request.app.state, "jira_provider", None) or JiraProvider()
+    return ActionService(
+        store=store,
+        sandbox_client=sandbox,
+        github_provider=gh,
+        jira_provider=jira,
+        event_publisher=_EVENT_BUS.publish,
+    )
+
+
+def _get_workflow(request: Request, store: StateStore) -> CauseCallWorkflow:
+    sandbox = getattr(request.app.state, "sandbox_client", None) or resolve_default_sandbox_client()
+    action_svc = _get_action_service(request, store)
+    return CauseCallWorkflow(
+        store=store,
+        action_service=action_svc,
+        sandbox_client=sandbox,
+        event_publisher=_EVENT_BUS.publish,
+    )
+
+
+def _raise_mapped(exc: Exception) -> None:
+    if isinstance(exc, StoreError):
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if isinstance(exc, ActionGateError):
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    if isinstance(exc, HTTPException):
+        raise exc
+    raise HTTPException(status_code=500, detail=str(exc)[:300]) from exc
+
+
+class IncidentCreateBody(BaseModel):
+    title: str = Field(..., min_length=3, max_length=200)
+    description: str = Field(..., min_length=3, max_length=2000)
+    severity: Severity = Severity.P2
+    trace_id: Optional[str] = Field(default=None, max_length=128)
+    bad_sha: str = Field(default="61b344d000000000000000000000000000000000", max_length=64)
+    owner_team: str = Field(default="team-payments", max_length=64)
+
+
+class _MCPDelegateResponse(Response):
+    """Stream Starlette/FastAPI route directly into the AuthenticatedMCPASGIApp."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        super().__init__()
+        self._asgi_app = asgi_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._asgi_app(scope, receive, send)
+
+
+# ---------------------------------------------------------------------------
+# Session & Auth
+# ---------------------------------------------------------------------------
+
+def _session_rate_limit_value() -> str:
+    return "300/minute" if os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local" else "30/minute"
+
+
+@router.post("/api/demo/session", response_model=DemoSessionInfo)
+@limiter.limit(_session_rate_limit_value)
+async def create_session_route(
+    request: Request,
+    response: Response,
+    body: Optional[DemoSessionCreateRequest] = None,
+) -> DemoSessionInfo:
+    """Create a synthetic-tenant, signed-cookie + CSRF-protected demo session."""
+    validate_origin(request)
+    store = _get_store(request)
+    req_obj = body or DemoSessionCreateRequest()
+    session, token = create_demo_session(req_obj, store)
+    set_session_cookie(response, session, token, request=request)
+    return session
+
+
+@router.get("/api/demo/session", response_model=DemoSessionInfo)
+async def get_current_session_route(request: Request) -> DemoSessionInfo:
+    """Return the authenticated caller's session metadata and remaining quotas."""
+    store = _get_store(request)
+    return authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+
+
+# ---------------------------------------------------------------------------
+# Sandbox Proxy Routes
+# ---------------------------------------------------------------------------
+
+@router.post("/api/sandbox/transactions", response_model=SandboxTransactionResult)
+async def run_sandbox_transaction(
+    request: Request,
+    body: SandboxTransferRequest,
+) -> SandboxTransactionResult:
+    """Execute a live sandbox transfer; automatically open or deduplicate a scoped incident on failure."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    enforce_tenant_param(session, body.tenant_id)
+    sandbox = _get_sandbox(request)
+
+    scoped_req = body.model_copy(update={"tenant_id": session.tenant_id})
+    try:
+        tx_res = await sandbox.execute_transaction(scoped_req)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Sandbox execution failed: {exc}") from exc
+
+    # Fee calculation anomaly check matching Decimal ROUND_HALF_UP fixed arithmetic
+    fee_anomaly = False
+    if tx_res.ok and scoped_req.transfer_type in {"same_day", "standard"}:
+        from decimal import Decimal, ROUND_HALF_UP
+
+        rate = Decimal("0.02") if scoped_req.tier == "express" else Decimal("0.0125")
+        expected_fee = int((Decimal(scoped_req.amount_minor) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        if abs(tx_res.fee_minor - expected_fee) >= 1:
+            fee_anomaly = True
+
+    if not tx_res.ok or fee_anomaly:
+        signature = (
+            f"{tx_res.error_code or tx_res.status}:"
+            f"{tx_res.culprit_file or 'unknown'}:"
+            f"{scoped_req.transfer_type}:{scoped_req.clock_case}"
+        )
+        tx_snapshot = {
+            **tx_res.model_dump(mode="json"),
+            "amount_minor": scoped_req.amount_minor,
+            "transfer_type": scoped_req.transfer_type,
+            "tier": scoped_req.tier,
+            "clock_case": scoped_req.clock_case,
+            "clock_override_utc": scoped_req.clock_override_utc,
+            "idempotency_key": scoped_req.idempotency_key,
+        }
+        existing = store.find_incident_by_trace_or_signature(
+            session.tenant_id, tx_res.trace_id, signature
+        )
+        if existing is not None:
+            if existing.status == IncidentStatus.AWAITING_APPROVAL:
+                superseded = store.supersede_pending_proposals(
+                    session.tenant_id, existing.incident_id, "new_sandbox_failure_snapshot"
+                )
+                if superseded > 0:
+                    _EVENT_BUS.publish(
+                        f"{session.tenant_id}:{existing.incident_id}",
+                        store.append_event(
+                            session.tenant_id,
+                            existing.incident_id,
+                            EventType.PROPOSAL_INVALIDATED.value,
+                            existing.revision,
+                            {"reason": "Superseded by newer sandbox transaction failure", "count": superseded},
+                        ),
+                    )
+            try:
+                store.update_incident_cas(
+                    session.tenant_id,
+                    existing.incident_id,
+                    existing.revision,
+                    {
+                        "last_transaction": tx_snapshot,
+                        **(
+                            {"status": IncidentStatus.ROOT_CAUSE_VERIFIED.value}
+                            if existing.status == IncidentStatus.AWAITING_APPROVAL
+                            else {}
+                        ),
+                    },
+                )
+            except StoreError as exc:
+                _raise_mapped(exc)
+            return tx_res.model_copy(update={"incident_id": existing.incident_id, "deduplicated": True})
+
+        now_iso = _utc_now_iso()
+        guard = get_pii_guard()
+        clean_err = guard.scrub(
+            tx_res.error_message or f"Transaction {tx_res.transfer_id} failed ({tx_res.status})",
+            max_chars=500,
+        ).scrubbed_text
+        incident = IncidentRecord(
+            incident_id=f"INC-{uuid.uuid4().hex[:10]}",
+            tenant_id=session.tenant_id,
+            actor_id=session.actor_id,
+            trace_id=tx_res.trace_id,
+            transfer_id=tx_res.transfer_id,
+            bad_sha=tx_res.runtime_sha,
+            active_artifact_id=tx_res.artifact_id if tx_res.artifact_id in {"bad", "fixed"} else "bad",  # type: ignore[arg-type]
+            status=IncidentStatus.DETECTED,
+            revision=1,
+            severity=Severity.P1 if tx_res.error_code in {"CUTOFF_EXCEEDED", "DUPLICATE_DEBIT"} else Severity.P2,
+            owner_team="team-payments",
+            title=f"{tx_res.error_code or tx_res.status} on {scoped_req.transfer_type} transfer",
+            description=clean_err,
+            signature=signature,
+            culprit_files=[tx_res.culprit_file] if tx_res.culprit_file else [],
+            last_transaction=tx_snapshot,
+            detected_at=now_iso,
+            updated_at=now_iso,
+        )
+        store.create_incident(incident)
+        if hasattr(store, "append_audit_entry"):
+            store.append_audit_entry(  # type: ignore[attr-defined]
+                session.tenant_id,
+                incident.incident_id,
+                "incident_detected",
+                {"trace_id": tx_res.trace_id, "transfer_id": tx_res.transfer_id, "bad_sha": tx_res.runtime_sha},
+            )
+        return tx_res.model_copy(update={"incident_id": incident.incident_id, "deduplicated": False})
+
+    return tx_res
+
+
+@router.get("/api/sandbox/artifacts")
+async def list_sandbox_artifacts(request: Request) -> dict[str, Any]:
+    """Return bad/fixed sandbox revision metadata and provider readiness."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+    sandbox = _get_sandbox(request)
+    try:
+        health = await sandbox.health()
+        try:
+            bad_rev = await sandbox.get_revision("bad", tenant_id=session.tenant_id)
+            fixed_rev = await sandbox.get_revision("fixed", tenant_id=session.tenant_id)
+        except TypeError:
+            bad_rev = await sandbox.get_revision("bad")
+            fixed_rev = await sandbox.get_revision("fixed")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Sandbox unavailable: {exc}") from exc
+    return {
+        "health": health,
+        "artifacts": [bad_rev, fixed_rev],
+        "integrations": get_integrations_status(),
+        "knowledge_backend": "chroma+lexical" if chroma_available() else "lexical",
+    }
+
+
+@router.get("/api/sandbox/revision")
+async def get_sandbox_revision_route(
+    request: Request,
+    artifact_id: Optional[str] = Query(default=None),
+) -> dict[str, Any]:
+    """Return active or requested sandbox artifact revision metadata for the UI."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+    sandbox = _get_sandbox(request)
+    try:
+        try:
+            rev = await sandbox.get_revision(artifact_id, tenant_id=session.tenant_id)
+            fixed_rev = await sandbox.get_revision("fixed", tenant_id=session.tenant_id)
+        except TypeError:
+            rev = await sandbox.get_revision(artifact_id)
+            fixed_rev = await sandbox.get_revision("fixed")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Sandbox unavailable: {exc}") from exc
+    return {
+        "artifact_id": rev.get("artifact_id", artifact_id or "bad"),
+        "runtime_sha": rev.get("runtime_sha", ""),
+        "summary": rev.get("summary") or f"Active sandbox revision {rev.get('artifact_id', 'bad')}",
+        "fixed_available": bool(fixed_rev.get("runtime_sha")),
+    }
+
+
+class SandboxResetBody(BaseModel):
+    confirm: bool = False
+    scope: str = Field(default="session", max_length=32)
+
+
+@router.post("/api/sandbox/reset")
+async def reset_sandbox_scoped_route(
+    request: Request,
+    body: SandboxResetBody,
+) -> dict[str, Any]:
+    """Scoped disposable sandbox reset without wiping other tenants' incident history."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm=true) is required")
+    return {
+        "ok": True,
+        "scope": body.scope,
+        "tenant_id": session.tenant_id,
+        "message": "Scoped demo context ready for a fresh synthetic transaction.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Incidents, Turns, SSE Events
+# ---------------------------------------------------------------------------
+
+@router.get("/api/incidents", response_model=list[IncidentRecord])
+async def list_incidents_route(
+    request: Request,
+    status: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=200),
+) -> list[IncidentRecord]:
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    return store.list_incidents(session.tenant_id, status=status, limit=limit)
+
+
+@router.post("/api/incidents", response_model=IncidentRecord, status_code=201)
+async def create_incident_route(
+    request: Request,
+    body: IncidentCreateBody,
+) -> IncidentRecord:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    guard = get_pii_guard()
+    now_iso = _utc_now_iso()
+    clean_title = guard.scrub(body.title, max_chars=200).scrubbed_text
+    clean_desc = guard.scrub(body.description, max_chars=2000).scrubbed_text
+    inc = IncidentRecord(
+        incident_id=f"INC-{uuid.uuid4().hex[:10]}",
+        tenant_id=session.tenant_id,
+        actor_id=session.actor_id,
+        trace_id=body.trace_id or f"trace-{uuid.uuid4().hex[:10]}",
+        bad_sha=body.bad_sha,
+        status=IncidentStatus.DETECTED,
+        revision=1,
+        severity=body.severity,
+        owner_team=body.owner_team,
+        title=clean_title,
+        description=clean_desc,
+        signature=f"manual:{clean_title[:48].lower()}",
+        detected_at=now_iso,
+        updated_at=now_iso,
+    )
+    return store.create_incident(inc)
+
+
+@router.get("/api/incidents/{incident_id}")
+async def get_incident_route(request: Request, incident_id: str) -> dict[str, Any]:
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    return {
+        "incident": inc.model_dump(mode="json"),
+        "artifacts": [a.model_dump(mode="json") for a in store.list_artifacts(session.tenant_id, incident_id)],
+        "proposals": [p.model_dump(mode="json") for p in store.list_proposals(session.tenant_id, incident_id)],
+        "operations": [o.model_dump(mode="json") for o in store.list_operations(session.tenant_id, incident_id)],
+        "verifications": [v.model_dump(mode="json") for v in store.list_verifications(session.tenant_id, incident_id)],
+    }
+
+
+@router.post("/api/incidents/{incident_id}/turns", response_model=TurnResponse)
+async def post_incident_turn(
+    request: Request,
+    incident_id: str,
+    body: TurnRequest,
+    auto_propose: bool = Query(default=False),
+) -> TurnResponse:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    try:
+        store.consume_session_quota(session.session_id, turns=1)
+        workflow = _get_workflow(request, store)
+        return await workflow.run_turn(
+            session=session,
+            incident_id=incident_id,
+            req=body,
+            auto_propose=auto_propose,
+        )
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.get("/api/incidents/{incident_id}/events")
+async def stream_incident_events(
+    request: Request,
+    incident_id: str,
+    after_seq: int = Query(default=0, ge=0),
+    follow: bool = Query(default=False),
+) -> EventSourceResponse:
+    """Replay persisted CanonicalEventEnvelopes after Last-Event-ID and optionally stream live events."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    header_id = request.headers.get("last-event-id", "").strip()
+    effective_after = after_seq
+    if header_id:
+        try:
+            effective_after = max(0, int(header_id))
+        except ValueError:
+            effective_after = after_seq
+
+    bus_key = f"{session.tenant_id}:{incident_id}"
+    queue = _EVENT_BUS.subscribe(bus_key)
+    history = store.list_events(session.tenant_id, incident_id, after_seq=effective_after)
+    coordinator = get_turn_coordinator()
+    is_active = coordinator.has_active_turn(session.tenant_id, incident_id) or inc.status in {
+        IncidentStatus.INVESTIGATING,
+        IncidentStatus.EXECUTING,
+        IncidentStatus.VERIFYING,
+    }
+
+    async def _gen() -> AsyncIterator[ServerSentEvent]:
+        last_sent = effective_after
+        try:
+            for evt in history:
+                if evt.seq > last_sent:
+                    last_sent = evt.seq
+                    yield ServerSentEvent(
+                        id=str(evt.seq),
+                        event=evt.type.value,
+                        data=evt.model_dump_json(),
+                    )
+            if not follow and not is_active:
+                return
+
+            deadline = asyncio.get_running_loop().time() + 25.0
+            while asyncio.get_running_loop().time() < deadline:
+                try:
+                    live_evt = await asyncio.wait_for(queue.get(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    if not follow:
+                        break
+                    yield ServerSentEvent(comment="heartbeat")
+                    continue
+                if live_evt is None:
+                    break
+                if live_evt.seq > last_sent:
+                    last_sent = live_evt.seq
+                    yield ServerSentEvent(
+                        id=str(live_evt.seq),
+                        event=live_evt.type.value,
+                        data=live_evt.model_dump_json(),
+                    )
+                    if live_evt.type in {
+                        EventType.REPORT_READY,
+                        EventType.PROPOSAL_READY,
+                        EventType.INCIDENT_RESOLVED,
+                        EventType.TURN_CANCELLED,
+                        EventType.ERROR,
+                    } and not follow:
+                        break
+        finally:
+            _EVENT_BUS.unsubscribe(bus_key, queue)
+
+    return EventSourceResponse(
+        _gen(),
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Proposals, Decisions, Operations, Verification, Audit & Handover
+# ---------------------------------------------------------------------------
+
+@router.post("/api/incidents/{incident_id}/proposals", response_model=ProposalRecord, status_code=201)
+async def create_proposal_route(
+    request: Request,
+    incident_id: str,
+    body: ProposalCreateRequest,
+) -> ProposalRecord:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    action_svc = _get_action_service(request, store)
+    try:
+        return action_svc.propose(session=session, incident_id=incident_id, req=body)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.post("/api/proposals/{proposal_id}/decision")
+async def decide_proposal_route(
+    request: Request,
+    proposal_id: str,
+    body: ProposalDecisionRequest,
+) -> dict[str, Any]:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    if store.get_proposal(session.tenant_id, proposal_id) is None:
+        raise HTTPException(status_code=404, detail=f"Proposal {proposal_id} not found")
+    action_svc = _get_action_service(request, store)
+    try:
+        proposal_out, operation = action_svc.decide(
+            session=session,
+            proposal_id=proposal_id,
+            decision=body,
+        )
+        if operation is not None:
+            # Execute strictly OUTSIDE DB transaction
+            operation = await action_svc.execute_operation(session.tenant_id, operation.operation_id)
+        return {
+            "proposal": proposal_out.model_dump(mode="json"),
+            "operation": operation.model_dump(mode="json") if operation else None,
+        }
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.get("/api/operations/{operation_id}", response_model=OperationRecord)
+async def get_operation_route(request: Request, operation_id: str) -> OperationRecord:
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    op = store.get_operation(session.tenant_id, operation_id)
+    if op is None:
+        raise HTTPException(status_code=404, detail=f"Operation {operation_id} not found")
+    return op
+
+
+@router.post("/api/operations/{operation_id}/reconcile", response_model=OperationRecord)
+async def reconcile_operation_route(request: Request, operation_id: str) -> OperationRecord:
+    """Reconcile pending/unknown operation effects by marker readback without duplicating writes."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    op = store.get_operation(session.tenant_id, operation_id)
+    if op is None:
+        raise HTTPException(status_code=404, detail=f"Operation {operation_id} not found")
+    if op.status == OperationStatus.COMPLETED:
+        return op
+    action_svc = _get_action_service(request, store)
+    try:
+        return await action_svc.reconcile_operation(session.tenant_id, operation_id)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.post("/api/incidents/{incident_id}/verify")
+async def verify_incident_route(
+    request: Request,
+    incident_id: str,
+    body: VerifyCloseRequest,
+) -> dict[str, Any]:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    action_svc = _get_action_service(request, store)
+    try:
+        incident, verification = await action_svc.verify_and_close_incident(
+            session=session,
+            incident_id=incident_id,
+            req=body,
+        )
+        verified = bool(verification.passed and verification.failed_count == 0)
+        closed = incident.status == IncidentStatus.RESOLVED
+        return {
+            "verified": verified,
+            "closed": closed,
+            "incident": incident.model_dump(mode="json"),
+            "verification": verification.model_dump(mode="json"),
+            "reason": None if closed else "Verification or closure gate did not complete",
+        }
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.get("/api/incidents/{incident_id}/audit")
+async def get_incident_audit_route(request: Request, incident_id: str) -> dict[str, Any]:
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    entries = (
+        store.list_audit_entries(session.tenant_id, incident_id)  # type: ignore[attr-defined]
+        if hasattr(store, "list_audit_entries")
+        else []
+    )
+    chain_check = (
+        store.verify_tenant_audit_chain(session.tenant_id)  # type: ignore[attr-defined]
+        if hasattr(store, "verify_tenant_audit_chain")
+        else {"valid": True, "entries_checked": len(entries)}
+    )
+    return {
+        "tenant_id": session.tenant_id,
+        "incident_id": incident_id,
+        "chain_verification": chain_check,
+        "entries": entries,
+        "operations": [o.model_dump(mode="json") for o in store.list_operations(session.tenant_id, incident_id)],
+        "verifications": [v.model_dump(mode="json") for v in store.list_verifications(session.tenant_id, incident_id)],
+    }
+
+
+@router.get("/api/incidents/{incident_id}/handover")
+async def get_incident_handover_route(request: Request, incident_id: str) -> dict[str, Any]:
+    """Export concise redacted handover summary strictly separating proposed vs confirmed work."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    guard = get_pii_guard()
+    artifacts = store.list_artifacts(session.tenant_id, incident_id)
+    proposals = store.list_proposals(session.tenant_id, incident_id)
+    operations = store.list_operations(session.tenant_id, incident_id)
+    verifications = store.list_verifications(session.tenant_id, incident_id)
+
+    confirmed_evidence = [
+        {
+            "artifact_id": a.artifact_id,
+            "kind": a.kind.value,
+            "title": guard.scrub(a.title, max_chars=200).scrubbed_text,
+            "summary": guard.scrub(a.summary, max_chars=300).scrubbed_text,
+            "provenance_key": a.provenance_key,
+            "verification_level": a.verification_level,
+        }
+        for a in artifacts
+        if a.kind.value in {"evidence_card", "log_excerpt", "code_diff", "runbook"}
+    ]
+    proposed_actions = [
+        {
+            "proposal_id": p.proposal_id,
+            "action_revision": p.action_revision,
+            "action_kind": p.action_kind.value,
+            "status": p.status,
+            "confirmed": p.status == "approved",
+            "readback_text": guard.scrub(p.readback_text, max_chars=300).scrubbed_text,
+        }
+        for p in proposals
+    ]
+    committed_effects = [
+        {
+            "operation_id": op.operation_id,
+            "status": op.status.value,
+            "effects": {k: v.value for k, v in op.effects.items()},
+            "receipts": [r.model_dump(mode="json") for r in op.receipts],
+        }
+        for op in operations
+    ]
+
+    open_work: list[str] = []
+    if inc.status != IncidentStatus.RESOLVED:
+        open_work.append(f"Incident remains unresolved ({inc.status.value})")
+    for p in proposals:
+        if p.status == "pending":
+            open_work.append(f"Pending approval for proposal {p.proposal_id} (rev {p.action_revision})")
+    for op in operations:
+        for ek, ev in op.effects.items():
+            if ev.value != "VERIFIED":
+                open_work.append(f"Operation {op.operation_id} effect '{ek}' is {ev.value}")
+    if not any(v.passed for v in verifications):
+        open_work.append("Fixed-artifact same-input regression verification not yet passed")
+
+    return {
+        "incident_id": inc.incident_id,
+        "tenant_id": inc.tenant_id,
+        "status": inc.status.value,
+        "revision": inc.revision,
+        "severity": inc.severity.value,
+        "title": guard.scrub(inc.title, max_chars=200).scrubbed_text,
+        "summary": guard.scrub(inc.description, max_chars=500).scrubbed_text,
+        "culprit_files": inc.culprit_files,
+        "confirmed_evidence": confirmed_evidence,
+        "proposed_actions": proposed_actions,
+        "committed_effects": committed_effects,
+        "verifications": [v.model_dump(mode="json") for v in verifications],
+        "open_work": open_work,
+        "generated_at": _utc_now_iso(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Streamable HTTP MCP Endpoint (/mcp)
+# ---------------------------------------------------------------------------
+
+@router.api_route("/mcp", methods=["GET", "POST", "DELETE"])
+@router.api_route("/mcp/", methods=["GET", "POST", "DELETE"])
+async def mcp_streamable_http_endpoint(request: Request) -> Response:
+    """Delegate Streamable HTTP MCP traffic to the authenticated MCPServer ASGI app."""
+    mcp_app = get_mcp_asgi_app()
+    return _MCPDelegateResponse(mcp_app)

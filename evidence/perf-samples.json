@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "scope": "local_synthetic_latency_sample_not_production_mttr",
+  "timestamp_utc": "2026-12-05T05:09:05.877816+00:00",
+  "conditions": {
+    "host": "127.0.0.1",
+    "state_backend": "sqlite",
+    "ai_mode": "deterministic_local",
+    "sandbox_artifact": "bad",
+    "sample_count": 5
+  },
+  "metrics": {
+    "healthz_get": {
+      "n": 5,
+      "min_ms": 1.74,
+      "max_ms": 4.74,
+      "p50_ms": 2.17,
+      "p95_ms": 4.74,
+      "samples_ms": [
+        1.88,
+        4.42,
+        1.74,
+        2.17,
+        4.74
+      ]
+    },
+    "sandbox_transaction_post": {
+      "n": 5,
+      "min_ms": 634.32,
+      "max_ms": 711.41,
+      "p50_ms": 701.33,
+      "p95_ms": 711.41,
+      "samples_ms": [
+        702.78,
+        634.32,
+        639.0,
+        711.41,
+        701.33
+      ]
+    },
+    "incident_turn_post": {
+      "n": 5,
+      "min_ms": 10787.6,
+      "max_ms": 12824.06,
+      "p50_ms": 12501.26,
+      "p95_ms": 12824.06,
+      "samples_ms": [
+        11526.81,
+        10787.6,
+        12501.26,
+        12503.31,
+        12824.06
+      ]
+    }
+  },
+  "notes": "Small-N (N=5) local synthetic timing sample; not a population MTTR or production Cloud Run benchmark."
+}

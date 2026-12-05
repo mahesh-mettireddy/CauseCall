@@ -52,4 +52,4 @@ flowchart TD
 Transaction → actual runtime error and trace → incident → read tools → deterministic verification → proposal → human read-back/confirmation → operation reservation → real external effects → receipt readback → fixed sandbox regression → closed incident only with verified result. Reopen on new evidence. Network failures and model timeouts yield partial/unknown, never successful closure.
 
 ## Implementation feasibility
-8–12h assumes existing baseline builds, provider access and parallel independent work. No estimate is a promise. Design has conditional GO only; provider access, baseline, external write safety, genuine remediation and cloud judge test remain gates. See ELEPHANT_GOLDFISH.md.
+8–12h assumes existing baseline builds, provider access and parallel independent work. No estimate is a promise. Design has conditional GO only; provider access, baseline, external write safety, genuine remediation and cloud judge test remain gates. See [docs/ELEPHANT_GOLDFISH.md](docs/ELEPHANT_GOLDFISH.md).

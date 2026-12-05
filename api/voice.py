@@ -13,6 +13,7 @@ Maximum audio payload: 500 KB (base64-encoded).
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Annotated
 
@@ -21,6 +22,8 @@ from pydantic import BaseModel, Field, field_validator
 from slowapi.util import get_remote_address
 
 from api.ratelimit import limiter
+from causecall.auth import authenticate_request
+from causecall.store import get_state_store
 from engine.voice import VoiceTranscriber, VoiceSpeaker
 
 logger = logging.getLogger("triagepilot.api.voice")
@@ -140,6 +143,9 @@ async def transcribe_audio(
         body.mime_type,
         len(body.audio_b64),
     )
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=True, require_reviewer=True)
 
     try:
         transcriber = VoiceTranscriber()
@@ -184,6 +190,9 @@ async def speak_brief(request: Request, body: SpeakRequest) -> SpeakResponse:
 
     Rate limit: **10 requests per minute per IP**.
     """
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=True, require_reviewer=True)
     try:
         speaker = VoiceSpeaker()
         result = await speaker.speak(body.brief_text)

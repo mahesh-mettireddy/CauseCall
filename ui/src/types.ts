@@ -276,9 +276,11 @@ export interface SSEEvent {
 export interface AuditChainEntry {
   seq: number;
   ts: string;
-  investigation_id: string;
+  investigation_id?: string;
+  incident_id?: string;
   step: string;
-  payload_summary: Record<string, any>;
+  payload?: Record<string, any>;
+  payload_summary?: Record<string, any>;
   prev_hash: string;
   hash: string;
 }

@@ -47,14 +47,20 @@ _FAST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         r"eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*"
     ), "[JWT_REDACTED]"),
 
-    # Generic API / secret keys: sk-, pk-, rk-, ghp_, ghs_, glpat-, xoxb-, xoxp-
+    # Generic API / secret keys: Google AIza, GitHub PAT, sk-, pk-, rk-, ghp_, ghs_, glpat-, xoxb-, xoxp-
     (re.compile(
-        r"\b(?:sk|pk|rk)-[A-Za-z0-9\-_]{20,}"
-        r"|\bghp_[A-Za-z0-9]{36,}"
-        r"|\bghs_[A-Za-z0-9]{36,}"
+        r"\bAIza[0-9A-Za-z\-_]{20,}"
+        r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
+        r"|\b(?:sk|pk|rk)-[A-Za-z0-9\-_]{20,}"
+        r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
         r"|\bglpat-[A-Za-z0-9\-_]{20,}"
-        r"|\bxox[bpoa]-[A-Za-z0-9\-]{20,}"
+        r"|\bxox[bpoa]-[A-Za-z0-9\-]{10,}"
     ), "[API_KEY]"),
+
+    # HTTP Authorization Bearer/Basic headers
+    (re.compile(
+        r"(?i)\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+[A-Za-z0-9\-_.+/=]{8,}"
+    ), "Authorization: [REDACTED]"),
 
     # AWS access key
     (re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[A-Z0-9]{16}\b"), "[AWS_ACCESS_KEY]"),

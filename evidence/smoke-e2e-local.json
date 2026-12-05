@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-05T06:29:21.021606+00:00",
+  "base_url": "http://127.0.0.1:59207",
+  "run_id": "41fc9ea8",
+  "summary": {
+    "total": 14,
+    "passed": 14,
+    "failed": 0,
+    "overall": "PASS"
+  },
+  "steps": [
+    {
+      "step": "healthz",
+      "status": "PASS",
+      "duration_ms": 16,
+      "details": {
+        "http_status": 200,
+        "body": {
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "step": "readyz",
+      "status": "PASS",
+      "duration_ms": 1000,
+      "details": {
+        "http_status": 200,
+        "body": {
+          "status": "ok",
+          "git_sha": "dev",
+          "ai_mode": "fallback",
+          "ai_configured": false,
+          "execution_mode": "development",
+          "ai_ready": true,
+          "live_ready": false,
+          "voice_live": {
+            "configured": false,
+            "mode": "unavailable",
+            "model": "gemini-live-2.5-flash-native-audio",
+            "location": "us-central1",
+            "reason": "Gemini Live unconfigured: set GEMINI_API_KEY or GOOGLE_GENAI_USE_VERTEXAI=true with GOOGLE_CLOUD_PROJECT."
+          },
+          "sandbox_ready": true,
+          "sandbox_error": null,
+          "pii_presidio_active": false,
+          "persistence": "memory",
+          "state_backend": "sqlite",
+          "state_backend_ready": true,
+          "persistence_requested": "memory",
+          "persistence_ready": true,
+          "persistence_error": null,
+          "defaults": {
+            "target_repo": "mahesh-mettireddy/causecall",
+            "target_jira_project": "CAUSE"
+          },
+          "audit": "_JsonFileStore"
+        }
+      }
+    },
+    {
+      "step": "a2a_agent_card",
+      "status": "PASS",
+      "duration_ms": 6,
+      "details": {
+        "http_status": 200,
+        "name": "TriagePilot / CauseCall Autonomous Incident Analyst",
+        "protocolVersion": "0.2.1",
+        "skills_count": 3
+      }
+    },
+    {
+      "step": "unauthenticated_write_blocked",
+      "status": "PASS",
+      "duration_ms": 686,
+      "details": {
+        "http_status": 401
+      }
+    },
+    {
+      "step": "demo_session",
+      "status": "PASS",
+      "duration_ms": 7,
+      "details": {
+        "http_status": 200,
+        "role": "reviewer",
+        "scopes": [
+          "incidents:read",
+          "incidents:write",
+          "sandbox:read",
+          "sandbox:write",
+          "proposals:create",
+          "proposals:decide",
+          "operations:read",
+          "verify:run",
+          "mcp:call",
+          "voice:live"
+        ],
+        "session_id": "ses-44a5bcd6f63c2cd9"
+      }
+    },
+    {
+      "step": "sandbox_artifacts",
+      "status": "PASS",
+      "duration_ms": 2316,
+      "details": {
+        "http_status": 200,
+        "artifacts_count": 2
+      }
+    },
+    {
+      "step": "sandbox_transaction_early_morning_ist",
+      "status": "PASS",
+      "duration_ms": 755,
+      "details": {
+        "http_status": 200,
+        "sandbox_http_status": 400,
+        "tx_ok": false,
+        "transfer_id": "TXN-SBX-8A52BC64",
+        "trace_id": "trace-TXN-SBX-8A52BC64",
+        "artifact_id": "bad",
+        "runtime_sha": "f5c00263fa10c7177a59c7a06b90bfc651e18f4b",
+        "error_code": "CutoffExceededException",
+        "incident_id": "INC-169345d539"
+      }
+    },
+    {
+      "step": "incident_created_and_listed",
+      "status": "PASS",
+      "duration_ms": 8,
+      "details": {
+        "incident_id": "INC-169345d539",
+        "revision": 1,
+        "status": "DETECTED"
+      }
+    },
+    {
+      "step": "turn_and_sse_stream",
+      "status": "PASS",
+      "duration_ms": 12005,
+      "details": {
+        "turn_http_status": 200,
+        "turn_id": "turn-b3232d12b0",
+        "new_revision": 3,
+        "sse_live_count": 1,
+        "sse_replay_count": 3,
+        "event_types": [
+          "turn_started"
+        ]
+      }
+    },
+    {
+      "step": "proposal_create",
+      "status": "PASS",
+      "duration_ms": 7,
+      "details": {
+        "http_status": 201,
+        "proposal_id": "PROP-e5e9c08341",
+        "action_revision": 1,
+        "status": "pending"
+      }
+    },
+    {
+      "step": "proposal_edit_invalidation",
+      "status": "PASS",
+      "duration_ms": 20,
+      "details": {
+        "edit_http_status": 200,
+        "new_proposal_id": "PROP-f5322a89d6",
+        "new_action_revision": 2,
+        "stale_approve_status": 409
+      }
+    },
+    {
+      "step": "proposal_reject",
+      "status": "PASS",
+      "duration_ms": 7,
+      "details": {
+        "http_status": 200,
+        "proposal_status": "rejected"
+      }
+    },
+    {
+      "step": "proposal_approve_and_operation_receipts",
+      "status": "PASS",
+      "duration_ms": 1126,
+      "details": {
+        "approve_http_status": 200,
+        "operation_id": "OP-a3a4390236",
+        "operation_status": "COMPLETED",
+        "effects": {
+          "sandbox_stage": "VERIFIED"
+        },
+        "receipts_count": 1,
+        "replay_blocked_status": 409
+      }
+    },
+    {
+      "step": "mcp_initialize_and_tools_list",
+      "status": "PASS",
+      "duration_ms": 1028,
+      "details": {
+        "init_status": 200,
+        "tools_status": 200,
+        "negotiated_protocol": "2025-11-25",
+        "tool_names": [
+          "list_incidents",
+          "get_incident",
+          "query_runtime_logs",
+          "get_transaction_record",
+          "inspect_git_commit",
+          "search_runbooks",
+          "retrieve_resolution",
+          "investigate_incident",
+          "propose_action"
+        ],
+        "unauth_mcp_status": 401
+      }
+    }
+  ],
+  "evidence": {
+    "readiness": {
+      "status": "ok",
+      "git_sha": "dev",
+      "ai_mode": "fallback",
+      "ai_configured": false,
+      "execution_mode": "development",
+      "ai_ready": true,
+      "live_ready": false,
+      "voice_live": {
+        "configured": false,
+        "mode": "unavailable",
+        "model": "gemini-live-2.5-flash-native-audio",
+        "location": "us-central1",
+        "reason": "Gemini Live unconfigured: set GEMINI_API_KEY or GOOGLE_GENAI_USE_VERTEXAI=true with GOOGLE_CLOUD_PROJECT."
+      },
+      "sandbox_ready": true,
+      "sandbox_error": null,
+      "pii_presidio_active": false,
+      "persistence": "memory",
+      "state_backend": "sqlite",
+      "state_backend_ready": true,
+      "persistence_requested": "memory",
+      "persistence_ready": true,
+      "persistence_error": null,
+      "defaults": {
+        "target_repo": "mahesh-mettireddy/causecall",
+        "target_jira_project": "CAUSE"
+      },
+      "audit": "_JsonFileStore"
+    }
+  }
+}

@@ -18,6 +18,8 @@ Connects the neuro-symbolic triage pipeline to:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -30,7 +32,7 @@ import traceback
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Coroutine, Optional, TypeVar
 import urllib.request
 import urllib.error
 
@@ -153,15 +155,16 @@ def sync_live_workspace(commit_message: Optional[str] = None) -> dict[str, Any]:
     dst_app = repo_dir / "app"
 
     changed_files: list[str] = []
-    if src_app.exists():
-        for src_file in src_app.rglob("*.py"):
-            rel = src_file.relative_to(_DEMO_APP_DIR)
-            dst_file = repo_dir / rel
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            src_bytes = src_file.read_bytes()
-            if not dst_file.exists() or dst_file.read_bytes() != src_bytes:
-                dst_file.write_bytes(src_bytes)
-                changed_files.append(str(rel).replace("\\", "/"))
+    for rel_str in _ALLOWLISTED_LIVE_FILES:
+        src_file = _DEMO_APP_DIR / rel_str
+        if not src_file.exists():
+            continue
+        dst_file = repo_dir / rel_str
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        src_bytes = src_file.read_bytes()
+        if not dst_file.exists() or dst_file.read_bytes() != src_bytes:
+            dst_file.write_bytes(src_bytes)
+            changed_files.append(rel_str)
 
     try:
         import git  # type: ignore[import]
@@ -473,22 +476,221 @@ def execute_live_demo_transaction(
 # Live Concrete Port Implementations
 # ---------------------------------------------------------------------------
 
+_T = TypeVar("_T")
+
+
+def _active_sandbox_url() -> str:
+    """Return configured SANDBOX_URL when HTTP (or explicitly allowed ASGI local) sandbox is active."""
+    raw = os.environ.get("SANDBOX_URL", "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        return raw.rstrip("/")
+    if raw == "asgi://local":
+        mode = (
+            os.environ.get("CAUSECALL_EXECUTION_MODE")
+            or os.environ.get("CAUSECALL_MODE")
+            or ""
+        ).strip().lower()
+        if mode in ("local", "test", "dev", "development") or (
+            os.environ.get("SANDBOX_ALLOW_ASGI_LOCAL", "").strip().lower() in ("1", "true", "yes")
+        ):
+            return raw
+    return ""
+
+
+def _build_sandbox_client() -> Optional[Any]:
+    sandbox_url = _active_sandbox_url()
+    if not sandbox_url:
+        return None
+    from causecall.integrations.sandbox_client import HttpSandboxClient
+
+    return HttpSandboxClient(base_url=sandbox_url, timeout=5.0)
+
+
+def _run_sandbox_call(coro_factory: Callable[[], Coroutine[Any, Any, _T]]) -> Optional[_T]:
+    """Run an async SandboxClient operation from synchronous Port adapters without failing closed."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            return asyncio.run(coro_factory())
+        except Exception as exc:
+            logger.warning("Sandbox HTTP evidence fetch failed: %s", exc)
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(asyncio.run, coro_factory())
+        try:
+            return future.result(timeout=8.0)
+        except Exception as exc:
+            logger.warning("Sandbox HTTP evidence fetch failed: %s", exc)
+            return None
+
+
 class LiveGitCodeAdapter(FixtureCodeAdapter):
     """
     Live Git repository connector backed by `data/live/clientrepo` (which
-    auto-syncs any edits from `transfers-demo-app/app/`).
+    auto-syncs any edits from `transfers-demo-app/app/`) and, when `SANDBOX_URL`
+    is active, live HTTP revision attestation & source inspection.
     """
 
     def __init__(self) -> None:
         sync_live_workspace()
         self._repo_path = ensure_live_git_repo()
         self._repo = self._try_open_repo()
+        self._sandbox_revision_cache: dict[str, dict[str, Any]] = {}
 
     def refresh(self) -> dict[str, Any]:
         info = sync_live_workspace()
         self._repo_path = ensure_live_git_repo()
         self._repo = self._try_open_repo()
         return info
+
+    def get_sandbox_revision(self, artifact_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+        """Fetch and cache the active or requested revision from the HTTP sandbox service."""
+        client = _build_sandbox_client()
+        if client is None:
+            return None
+        rev = _run_sandbox_call(lambda: client.get_revision(artifact_id))
+        if isinstance(rev, dict) and rev.get("runtime_sha"):
+            self._sandbox_revision_cache[str(rev["runtime_sha"])] = rev
+            return rev
+        return None
+
+    def _sandbox_search_hits(self, query: str, limit: int) -> list[dict[str, Any]]:
+        rev = self.get_sandbox_revision(None)
+        if not isinstance(rev, dict):
+            return []
+        files_map = rev.get("files")
+        sha = str(rev.get("runtime_sha") or "")
+        if not isinstance(files_map, dict) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            return []
+
+        query_lower = query.lower().strip()
+        query_stem = query_lower[:-3].split("/")[-1] if query_lower.endswith(".py") else query_lower
+        active_artifact = str(rev.get("active_artifact_id") or rev.get("artifact_id") or "bad")
+        attested_at = str(rev.get("attested_at") or _utc_now())
+
+        ordered_paths = sorted(
+            files_map.keys(),
+            key=lambda p: (0 if query_stem and query_stem in p.lower() else 1, p),
+        )
+        hits: list[dict[str, Any]] = []
+        for rel_path in ordered_paths:
+            fmeta = files_map.get(rel_path) or {}
+            content = str(fmeta.get("content") or "")
+            if not content:
+                continue
+            path_matches = query_lower in rel_path.lower() or (query_stem and query_stem in rel_path.lower())
+            lines = content.splitlines()
+            in_docstring = False
+            file_hits: list[tuple[int, dict[str, Any]]] = []
+            for idx, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith(('"""', "'''")):
+                    if stripped.count('"""') == 1 and stripped.count("'''") == 0:
+                        in_docstring = not in_docstring
+                    elif stripped.count("'''") == 1 and stripped.count('"""') == 0:
+                        in_docstring = not in_docstring
+                    continue
+                if in_docstring or not stripped or stripped.startswith("#"):
+                    continue
+                if (
+                    query_lower in line.lower()
+                    or (query_stem and query_stem in line.lower())
+                    or (path_matches and any(k in line for k in ("def ", "if ", "return ", "raise ")))
+                ):
+                    line_prio = 0 if any(k in stripped for k in ("if ", "raise ", "return ", "round(", ">=", "utcnow", "ist_time")) else 1
+                    file_hits.append((
+                        line_prio,
+                        {
+                            "path": rel_path,
+                            "line_number": idx,
+                            "snippet": stripped[:200],
+                            "sha": sha,
+                            "commit_sha": sha,
+                            "commit_date": attested_at,
+                            "artifact_id": active_artifact,
+                            "source": "sandbox_http",
+                        },
+                    ))
+            file_hits.sort(key=lambda item: (item[0], item[1]["line_number"]))
+            for _, hit_dict in file_hits:
+                hits.append(hit_dict)
+                if len(hits) >= limit:
+                    return hits
+        return hits
+
+    def _find_cached_sandbox_revision(self, sha: str) -> Optional[dict[str, Any]]:
+        if sha in self._sandbox_revision_cache:
+            return self._sandbox_revision_cache[sha]
+        for candidate_id in (None, "bad", "fixed"):
+            rev = self.get_sandbox_revision(candidate_id)
+            if isinstance(rev, dict) and rev.get("runtime_sha") == sha:
+                return rev
+        return None
+
+    def read_lines(
+        self,
+        path: str,
+        line_start: int,
+        line_end: int,
+        sha: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if not sha or len(sha) != 40:
+            raise ValueError("read_lines requires a full 40-character commit SHA")
+        if line_start < 1 or line_end < line_start:
+            raise ValueError("line range must satisfy 1 <= line_start <= line_end")
+
+        norm_path = path.replace("\\", "/")
+        rev = self._find_cached_sandbox_revision(sha)
+        if isinstance(rev, dict):
+            fmeta = (rev.get("files") or {}).get(norm_path)
+            if isinstance(fmeta, dict) and isinstance(fmeta.get("content"), str):
+                all_lines = fmeta["content"].splitlines()
+                if line_end > len(all_lines):
+                    raise ValueError(
+                        f"line range {line_start}-{line_end} exceeds file length {len(all_lines)}"
+                    )
+                excerpt = "\n".join(all_lines[line_start - 1 : line_end])
+                gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/causecall")
+                return {
+                    "path": norm_path,
+                    "sha": sha,
+                    "line_start": line_start,
+                    "line_end": line_end,
+                    "content": excerpt,
+                    "github_permalink": f"https://github.com/{gh_repo}/blob/{sha}/{norm_path}#L{line_start}-L{line_end}",
+                }
+
+        return super().read_lines(path, line_start, line_end, sha=sha)
+
+    def git_log(self, path: str, n: int = 10) -> list[dict[str, Any]]:
+        git_entries = super().git_log(path, n=n)
+        norm_path = path.replace("\\", "/")
+        rev = self.get_sandbox_revision(None)
+        if isinstance(rev, dict):
+            sha = str(rev.get("runtime_sha") or "")
+            files_map = rev.get("files") or {}
+            if re.fullmatch(r"[0-9a-fA-F]{40}", sha) and norm_path in files_map:
+                active_id = str(rev.get("active_artifact_id") or rev.get("artifact_id") or "bad")
+                sbx_entry = {
+                    "sha": sha,
+                    "author": "sandbox-runtime",
+                    "date": str(rev.get("attested_at") or _utc_now()),
+                    "message": f"Active sandbox artifact '{active_id}' revision",
+                    "files_changed": [norm_path],
+                }
+                has_local_live_diff = any(
+                    not _is_baseline_commit(str(entry.get("sha", "")))
+                    and not str(entry.get("sha", "")).startswith("stub")
+                    for entry in git_entries
+                )
+                if has_local_live_diff:
+                    return (git_entries + [sbx_entry])[:n]
+                return ([sbx_entry] + git_entries)[:n]
+        return git_entries
 
     def get_recent_diff_hits(self, limit: int = 5) -> list[dict[str, Any]]:
         """
@@ -594,11 +796,18 @@ class LiveGitCodeAdapter(FixtureCodeAdapter):
 
         # Also check if there are live commits after baseline and include their changed hunks
         diff_hits = [h for h in self.get_recent_diff_hits(limit=3) if h.get("is_live_diff")]
+        sandbox_hits = self._sandbox_search_hits(query, limit=limit) if _active_sandbox_url() else []
         combined: list[dict[str, Any]] = []
         seen: set[tuple[str, int]] = set()
 
-        # Prioritize live diff hits when they match the query or when the user modified code live
-        for h in diff_hits + standard_hits:
+        ordered_hits = (
+            diff_hits + sandbox_hits + standard_hits
+            if diff_hits
+            else sandbox_hits + standard_hits
+        )
+
+        # Prioritize live diff hits when present, else active HTTP sandbox revision hits
+        for h in ordered_hits:
             key = (h["path"], int(h["line_number"]))
             if key not in seen:
                 seen.add(key)
@@ -611,8 +820,8 @@ class LiveGitCodeAdapter(FixtureCodeAdapter):
 class LiveGitHistoryAdapter(FixtureHistoryAdapter):
     """
     Combines historical tickets and Known Errors with LIVE Git commits from
-    `data/live/clientrepo` so `HistoryAgent.recent_changes()` automatically
-    surfaces any code changes committed by the developer.
+    `data/live/clientrepo` and active HTTP sandbox revisions so
+    `HistoryAgent.recent_changes()` surfaces active deployments accurately.
     """
 
     def recent_changes(
@@ -623,6 +832,26 @@ class LiveGitHistoryAdapter(FixtureHistoryAdapter):
         sync_live_workspace()
         repo_dir = ensure_live_git_repo()
         live_changes: list[dict[str, Any]] = []
+
+        client = _build_sandbox_client()
+        if client is not None:
+            rev = _run_sandbox_call(lambda: client.get_revision(None))
+            if isinstance(rev, dict) and rev.get("runtime_sha"):
+                sha = str(rev["runtime_sha"])
+                active_id = str(rev.get("active_artifact_id") or rev.get("artifact_id") or "bad")
+                files_map = rev.get("files") or {}
+                mod_files = list(files_map.keys()) if isinstance(files_map, dict) else []
+                live_changes.append({
+                    "change_id": f"CHG-SBX-{sha[:6].upper()}",
+                    "title": f"Sandbox active artifact '{active_id}' ({sha[:8]})",
+                    "deployed_at": str(rev.get("attested_at") or _utc_now()),
+                    "modules_affected": mod_files,
+                    "files_changed": mod_files,
+                    "author": "sandbox-runtime",
+                    "commit_sha": sha,
+                    "artifact_id": active_id,
+                })
+
         try:
             import git  # type: ignore[import]
             repo = git.Repo(str(repo_dir))
@@ -646,23 +875,48 @@ class LiveGitHistoryAdapter(FixtureHistoryAdapter):
 
 class LiveLogAdapter(FixtureLogAdapter):
     """
-    Reads live application telemetry from `data/live/logs.jsonl` for `LIVE`/`CUSTOM`
-    investigations, while delegating Golden Scenarios `S01`–`S11` to their pinned bundles.
+    Reads live application telemetry from active HTTP `SANDBOX_URL` and/or
+    `data/live/logs.jsonl` for `LIVE`/`CUSTOM` investigations, while delegating
+    Golden Scenarios `S01`–`S11` to their pinned bundles.
     """
 
     def _is_live_scenario(self, scenario_id: str) -> bool:
         return not bool(re.fullmatch(r"S\d{2}", scenario_id or ""))
 
-    def _load_live(self) -> list[dict[str, Any]]:
+    def _load_local_live(self) -> list[dict[str, Any]]:
         if not _LIVE_LOGS_PATH.exists():
             return []
         try:
             lines = _LIVE_LOGS_PATH.read_text(encoding="utf-8").splitlines()
             parsed = [json.loads(line) for line in lines if line.strip()]
-            # Most recent logs first
             return list(reversed(parsed))
         except Exception:
             return []
+
+    def _load_live(self, *, trace_id: Optional[str] = None, limit: int = 200) -> list[dict[str, Any]]:
+        http_logs: list[dict[str, Any]] = []
+        client = _build_sandbox_client()
+        if client is not None:
+            fetched = _run_sandbox_call(lambda: client.query_logs(trace_id=trace_id, limit=limit))
+            if isinstance(fetched, list):
+                http_logs = fetched
+
+        local_logs = self._load_local_live()
+        if not http_logs:
+            return local_logs
+        if not local_logs:
+            return http_logs
+
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in http_logs + local_logs:
+            lid = str(item.get("log_id") or "")
+            if lid and lid in seen_ids:
+                continue
+            if lid:
+                seen_ids.add(lid)
+            merged.append(item)
+        return merged
 
     def query_logs(
         self,
@@ -675,7 +929,7 @@ class LiveLogAdapter(FixtureLogAdapter):
         if not self._is_live_scenario(scenario_id):
             return super().query_logs(scenario_id, start_ts=start_ts, end_ts=end_ts, filters=filters, limit=limit)
 
-        logs = self._load_live()
+        logs = self._load_live(limit=max(limit, 200))
         if start_ts:
             logs = [l for l in logs if l.get("ts", "") >= start_ts]
         if end_ts:
@@ -684,7 +938,6 @@ class LiveLogAdapter(FixtureLogAdapter):
             filtered = logs
             for key, value in filters.items():
                 filtered = [l for l in filtered if str(l.get(key, "")).upper() == str(value).upper()]
-            # If filtering by ERROR returns nothing but there are recent INFO/WARN live logs, return recent logs
             logs = filtered or logs
         return logs[:limit]
 
@@ -692,7 +945,7 @@ class LiveLogAdapter(FixtureLogAdapter):
         if not self._is_live_scenario(scenario_id):
             return super().digest_signatures(scenario_id)
 
-        logs = self._load_live()
+        logs = self._load_live(limit=200)
         signatures: dict[str, dict[str, Any]] = {}
         for log in logs:
             if log.get("level") in ("ERROR", "CRITICAL", "WARNING"):
@@ -713,20 +966,22 @@ class LiveLogAdapter(FixtureLogAdapter):
         if not self._is_live_scenario(scenario_id):
             return super().trace_lookup(scenario_id, trace_id)
 
-        logs = self._load_live()
+        logs = self._load_live(trace_id=trace_id, limit=200)
         clean_id = trace_id.replace("trace-", "")
         return [
             l for l in logs
             if l.get("trace_id") == trace_id
             or clean_id in l.get("message", "")
             or clean_id in l.get("trace_id", "")
+            or clean_id in str(l.get("transfer_id", ""))
         ]
 
 
 class LiveRecordAdapter(FixtureRecordAdapter):
     """
-    Reads live masked transaction snapshots from `data/live/records.json` for
-    `LIVE`/`CUSTOM` investigations, delegating `S01`–`S11` to their pinned bundles.
+    Reads live masked transaction snapshots from active HTTP `SANDBOX_URL` and/or
+    `data/live/records.json` for `LIVE`/`CUSTOM` investigations, delegating
+    `S01`–`S11` to their pinned bundles.
     """
 
     def get_transfer_record(
@@ -734,6 +989,18 @@ class LiveRecordAdapter(FixtureRecordAdapter):
         scenario_id: str,
         transfer_id: str,
     ) -> Optional[dict[str, Any]]:
+        if not re.fullmatch(r"S\d{2}", scenario_id or ""):
+            client = _build_sandbox_client()
+            if client is not None:
+                remote = _run_sandbox_call(lambda: client.get_transaction(transfer_id))
+                if isinstance(remote, dict) and remote.get("transfer_id"):
+                    return {
+                        **remote,
+                        "amount": float(remote.get("amount", round(int(remote.get("amount_minor", 0)) / 100.0, 2))),
+                        "fee": float(remote.get("fee", round(int(remote.get("fee_minor", 0)) / 100.0, 2))),
+                        "masked_account": remote.get("masked_account") or "[ACCT_REDACTED]",
+                    }
+
         if _LIVE_RECORDS_PATH.exists():
             try:
                 records = json.loads(_LIVE_RECORDS_PATH.read_text(encoding="utf-8"))
@@ -883,10 +1150,21 @@ def get_connectors_health() -> dict[str, Any]:
         except Exception:
             pass
 
+    sandbox_http: Optional[dict[str, Any]] = None
+    client = _build_sandbox_client()
+    if client is not None:
+        health_res = _run_sandbox_call(lambda: client.health())
+        sandbox_http = (
+            {"reachable": True, "url": _active_sandbox_url(), **health_res}
+            if isinstance(health_res, dict)
+            else {"reachable": False, "url": _active_sandbox_url()}
+        )
+
     return {
         "status": "connected",
         "checked_at": _utc_now(),
         "git_workspace": sync_info,
+        "sandbox_http": sandbox_http,
         "telemetry": {
             "live_logs_count": live_logs_count,
             "live_records_count": live_records_count,
@@ -959,7 +1237,12 @@ def reset_live_workspace(restore_demo_app_files: bool = False) -> dict[str, Any]
     optionally restore `transfers-demo-app/app/` files from `data/clientrepo/app/`.
     """
     if restore_demo_app_files and (_BASELINE_CLIENT_REPO / "app").exists():
-        shutil.copytree(_BASELINE_CLIENT_REPO / "app", _DEMO_APP_DIR / "app", dirs_exist_ok=True)
+        for rel_str in _ALLOWLISTED_LIVE_FILES:
+            src_file = _BASELINE_CLIENT_REPO / rel_str
+            dst_file = _DEMO_APP_DIR / rel_str
+            if src_file.exists():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
 
     git_dir = _LIVE_REPO_DIR / ".git"
     if git_dir.exists():
@@ -1017,13 +1300,17 @@ _SAFE_LIVE_IMPORTS = {
     "dataclasses",
     "enum",
     "time",
-    "app",
-    "app.config",
+    "uuid",
     "app.models",
     "app.limits",
+    "app.limits.daily_limit",
     "app.transfers",
+    "app.transfers.cutoff",
+    "app.transfers.idempotency",
     "app.fees",
+    "app.fees.calculator",
     "app.notifications",
+    "app.notifications.sms",
 }
 
 _FORBIDDEN_AST_CALLS = {
@@ -1041,6 +1328,30 @@ _FORBIDDEN_AST_CALLS = {
     "input",
     "breakpoint",
     "memoryview",
+    "FileHandler",
+    "RotatingFileHandler",
+    "TimedRotatingFileHandler",
+    "HTTPHandler",
+    "SocketHandler",
+    "SMTPHandler",
+}
+
+_FORBIDDEN_AST_ATTRS = {
+    "os",
+    "sys",
+    "subprocess",
+    "shutil",
+    "pathlib",
+    "socket",
+    "importlib",
+    "builtins",
+    "config",
+    "FileHandler",
+    "RotatingFileHandler",
+    "TimedRotatingFileHandler",
+    "HTTPHandler",
+    "SocketHandler",
+    "SMTPHandler",
 }
 
 
@@ -1077,10 +1388,14 @@ def _validate_safe_live_python(content: str, norm_path: str) -> None:
                 raise ValueError(
                     f"Disallowed builtin call '{node.func.id}()' in sandboxed live code editor."
                 )
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_AST_CALLS:
                 raise ValueError(
-                    f"Disallowed dunder attribute access '{node.attr}' in sandboxed live code editor."
+                    f"Disallowed method call '.{node.func.attr}()' in sandboxed live code editor."
+                )
+        elif isinstance(node, ast.Attribute):
+            if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _FORBIDDEN_AST_ATTRS:
+                raise ValueError(
+                    f"Disallowed attribute access '{node.attr}' in sandboxed live code editor."
                 )
         elif isinstance(node, ast.Name):
             if node.id in {"__builtins__", "__import__", "__loader__", "__spec__"}:
