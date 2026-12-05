@@ -470,7 +470,12 @@ if (-not $DryRun) {
     }
     $CorsFile = [System.IO.Path]::GetTempFileName() + ".yaml"
     try {
-        "CAUSECALL_CORS_ORIGINS: `"$($CorsOriginsList -join ',')`"" | Set-Content -Path $CorsFile -Encoding UTF8
+        $FullCorsMap = [ordered]@{}
+        foreach ($kv in $MainEnvMap.GetEnumerator()) {
+            $FullCorsMap[$kv.Key] = $kv.Value
+        }
+        $FullCorsMap["CAUSECALL_CORS_ORIGINS"] = ($CorsOriginsList -join ",")
+        ($FullCorsMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $CorsFile -Encoding UTF8
         Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $($CorsOriginsList -join ', ')..." -ForegroundColor Yellow
         Invoke-Gcloud @(
             "run", "services", "update", $MainServiceName,
