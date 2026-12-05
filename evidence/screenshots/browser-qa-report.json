@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T18:01:05.622225+00:00",
+  "timestamp_utc": "2026-12-05T18:53:28.483005+00:00",
   "base_url": "https://causecall-staging-vwwtwgefpa-el.a.run.app",
   "out_dir": "evidence\\screenshots",
-  "status": "PASS",
+  "status": "FAIL",
   "viewports": [
     {
       "viewport": "1440x900",
-      "status": "PASS",
-      "shell_load_ms": 969,
+      "status": "FAIL",
+      "shell_load_ms": 4137,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -47,9 +47,9 @@
           "BUTTON:Active \u2022 2m \u2022 0/30 tools",
           "BUTTON:Switch to light theme",
           "BUTTON:Reset Session Data",
-          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS",
-          "BUTTON:Scenario B: \u20b91,00,000 @ 12:00 ",
-          "INPUT:sb-amount-minor"
+          "BUTTON:Scenario A \u00b7 Preset Loaded\n\u20b945",
+          "BUTTON:Scenario B \u00b7 Preset Loaded\n\u20b91,",
+          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS"
         ]
       },
       "sandbox_execution": {
@@ -61,7 +61,7 @@
     {
       "viewport": "768x1024",
       "status": "PASS",
-      "shell_load_ms": 687,
+      "shell_load_ms": 1755,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -100,9 +100,9 @@
           "BUTTON:Active \u2022 2m \u2022 0/30 tools",
           "BUTTON:Switch to light theme",
           "BUTTON:Reset Session Data",
-          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS",
-          "BUTTON:Scenario B: \u20b91,00,000 @ 12:00 ",
-          "INPUT:sb-amount-minor"
+          "BUTTON:Scenario A \u00b7 Preset Loaded\n\u20b945",
+          "BUTTON:Scenario B \u00b7 Preset Loaded\n\u20b91,",
+          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS"
         ]
       },
       "sandbox_execution": null
@@ -110,7 +110,7 @@
     {
       "viewport": "360x800",
       "status": "PASS",
-      "shell_load_ms": 674,
+      "shell_load_ms": 613,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
