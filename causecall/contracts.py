@@ -91,6 +91,13 @@ class EventType(str, Enum):
     INCIDENT_RESOLVED = "incident_resolved"
     INCIDENT_REOPENED = "incident_reopened"
     TURN_CANCELLED = "turn_cancelled"
+    TURN_PAUSED = "turn_paused"
+    TURN_RESUMED = "turn_resumed"
+    ROUTE_SELECTED = "route_selected"
+    SPECIALIST_STARTED = "specialist_started"
+    INDEPENDENT_VERIFICATION = "independent_verification"
+    INVESTIGATION_REDIRECTED = "investigation_redirected"
+    ACTION_EXECUTING = "action_executing"
     ERROR = "error"
 
 
@@ -113,8 +120,8 @@ class VoiceState(str, Enum):
 
 class DemoSessionCreateRequest(BaseModel):
     access_code: Optional[str] = Field(default=None, max_length=128)
-    reviewer_label: str = Field(default="reviewer", max_length=64)
-    mode: Literal["reviewer", "guest"] = "reviewer"
+    reviewer_label: str = Field(default="visitor", max_length=64)
+    mode: Literal["reviewer", "guest", "visitor"] = "reviewer"
 
 
 class DemoSessionInfo(BaseModel):
@@ -125,8 +132,16 @@ class DemoSessionInfo(BaseModel):
     scopes: list[str]
     csrf_token: str
     expires_at: str
+    idle_expires_at: Optional[str] = None
     quota_turns_remaining: int
     quota_voice_seconds_remaining: int
+    tool_calls_used: int = 0
+    tool_calls_limit: int = 30
+    verification_calls_reserved: int = 5
+    argon_calls_used: int = 0
+    argon_calls_limit: int = 2
+    attachments_count: int = 0
+    attachments_total_bytes: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +251,29 @@ class IncidentRecord(BaseModel):
     resolved_at: Optional[str] = None
 
 
+class RoutingDecision(BaseModel):
+    route: Literal["direct", "routine", "complex"] = "routine"
+    technical_complexity: Literal["low", "medium", "high"] = "medium"
+    evidence_uncertainty: Literal["low", "medium", "high"] = "medium"
+    action_risk: Literal["none", "low", "high"] = "none"
+    model: str = "gemini-4-hydrogen"
+    specialists: list[str] = Field(default_factory=list)
+    trigger_goldfish: bool = False
+    rationale: str = ""
+
+
+class IndependentVerificationSummary(BaseModel):
+    invoked: bool = False
+    status: Literal["skipped", "agreed", "disputed", "blocked_budget", "unavailable", "clarification_needed"] = "skipped"
+    model: Optional[str] = None
+    agreed: Optional[bool] = None
+    findings: list[str] = Field(default_factory=list)
+    disagreements: list[str] = Field(default_factory=list)
+    clarification_question: Optional[str] = None
+    argon_calls_used: int = 0
+    latency_ms: Optional[int] = None
+
+
 class TurnRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     selected_artifact_id: Optional[str] = Field(default=None, max_length=128)
@@ -243,6 +281,8 @@ class TurnRequest(BaseModel):
     client_request_id: str = Field(..., min_length=4, max_length=128)
     modality: Literal["text", "voice", "a2a"] = "text"
     language_hint: Optional[str] = Field(default=None, max_length=32)
+    steering_action: Optional[Literal["guide", "pause", "redirect", "resume", "stop"]] = None
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class TurnResponse(BaseModel):
@@ -255,6 +295,9 @@ class TurnResponse(BaseModel):
     proposal_id: Optional[str] = None
     artifacts: list[TypedArtifact] = Field(default_factory=list)
     abstention_reason: Optional[str] = None
+    routing: Optional[RoutingDecision] = None
+    independent_verification: Optional[IndependentVerificationSummary] = None
+    measurements: dict[str, Any] = Field(default_factory=dict)
 
 
 class CanonicalEventEnvelope(BaseModel):
@@ -316,6 +359,8 @@ class ProposalCreateRequest(BaseModel):
     target_repo: str = Field(..., min_length=3, max_length=128)
     target_jira_project: str = Field(..., min_length=1, max_length=32)
     fixed_artifact_id: Literal["fixed"] = "fixed"
+    reviewed_patch_files: dict[str, str] = Field(default_factory=dict)
+    artifact_digest: Optional[str] = Field(default=None, max_length=128)
     expected_incident_revision: int
 
 

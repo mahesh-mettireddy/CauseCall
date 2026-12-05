@@ -49,7 +49,11 @@ class EvidenceLevel(str, Enum):
     UNVERIFIED = "UNVERIFIED"
     SOURCE_VALIDATED = "SOURCE_VALIDATED"
     CLAIM_SUPPORTED = "CLAIM_SUPPORTED"
+    PROBABLE_ROOT_CAUSE = "PROBABLE_ROOT_CAUSE"
+    CONFLICTING_EVIDENCE = "CONFLICTING_EVIDENCE"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
     CAUSE_REPRODUCED = "CAUSE_REPRODUCED"
+    RESOLUTION_VERIFIED = "RESOLUTION_VERIFIED"
 
 
 class GateOutcome(str, Enum):
@@ -268,6 +272,8 @@ class ExecutionMetadata(BaseModel):
     models: List[str] = Field(default_factory=list)
     calls: List[Dict[str, Any]] = Field(default_factory=list)
     fallback_reason: Optional[str] = None
+    route_tier: Literal["direct", "routine", "complex"] = "routine"
+    independent_verification: Optional[Dict[str, Any]] = None
 
 
 class ReportDraft(BaseModel):
@@ -295,12 +301,13 @@ class EvaluationScenarioResult(BaseModel):
     policy_action: Optional[str] = None
     abstention: bool = False
     latency_ms: int = 0
-    tokens: int = 0
-    cost_usd: float = 0.0
+    tokens: Optional[int] = 0
+    cost_usd: Optional[float] = 0.0
     false_conclusion: bool = False
+    unsupported_claims_count: int = 0
     provider: str = "none"
     models: List[str] = Field(default_factory=list)
-    execution_mode: Literal["live_evaluation", "replay_evaluation"] = "live_evaluation"
+    execution_mode: Literal["live_evaluation", "replay_evaluation", "offline_evaluation"] = "live_evaluation"
     injection_expected: bool = False
     error: Optional[str] = None
 
@@ -314,8 +321,8 @@ class EvaluationRun(BaseModel):
     execution_mode: Literal["recorded_benchmark", "live_evaluation", "replay_evaluation"]
     scenario_set: List[str] = Field(default_factory=list)
     ground_truth_version: str
-    latency_ms: int = 0
-    cost_usd: float = 0.0
+    latency_ms: Optional[int] = 0
+    cost_usd: Optional[float] = 0.0
     scenario_results: List[EvaluationScenarioResult] = Field(default_factory=list)
     summary: Dict[str, Any] = Field(default_factory=dict)
 
@@ -388,6 +395,9 @@ class SSEEvent(BaseModel):
         "policy_halted",
         "writeback_blocked",
         "conclusion_withdrawn",
+        "route_selected",
+        "independent_verification",
+        "investigation_redirected",
         "error",
     ]
     data: Dict[str, Any]
