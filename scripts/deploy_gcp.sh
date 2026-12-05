@@ -39,6 +39,7 @@ CREATE_FIRESTORE_IF_MISSING="${CREATE_FIRESTORE_IF_MISSING:-false}"
 ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
 AUTHORIZED_INVOKER_MEMBER="${AUTHORIZED_INVOKER_MEMBER:-}"
 SKIP_API_ENABLE="${SKIP_API_ENABLE:-false}"
+SKIP_BUILD="${SKIP_BUILD:-false}"
 DRY_RUN="${DRY_RUN:-false}"
 
 while [[ $# -gt 0 ]]; do
@@ -50,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --allow-unauthenticated) ALLOW_UNAUTHENTICATED="true"; shift ;;
     --authorized-invoker) AUTHORIZED_INVOKER_MEMBER="$2"; shift 2 ;;
     --skip-api-enable) SKIP_API_ENABLE="true"; shift ;;
+    --skip-build) SKIP_BUILD="true"; shift ;;
     --dry-run) DRY_RUN="true"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -191,11 +193,15 @@ PREV_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=
 SANDBOX_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/causecall-sandbox:${GIT_SHA}"
 MAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/causecall:${GIT_SHA}"
 
-echo "[*] Submitting remote Cloud Build for both CauseCall images (${GIT_SHA})..."
-run_gcloud builds submit "${REPO_ROOT}" \
-  --project="${PROJECT_ID}" \
-  --config="${REPO_ROOT}/cloudbuild.yaml" \
-  --substitutions="_REGION=${REGION},_ARTIFACT_REPO=${ARTIFACT_REPO},_GIT_SHA=${GIT_SHA}"
+if [[ "${SKIP_BUILD}" != "true" ]]; then
+  echo "[*] Submitting remote Cloud Build for both CauseCall images (${GIT_SHA})..."
+  run_gcloud builds submit "${REPO_ROOT}" \
+    --project="${PROJECT_ID}" \
+    --config="${REPO_ROOT}/cloudbuild.yaml" \
+    --substitutions="_REGION=${REGION},_ARTIFACT_REPO=${ARTIFACT_REPO},_GIT_SHA=${GIT_SHA}"
+else
+  echo "[*] Skipping Cloud Build (--skip-build specified); deploying existing SHA images (${GIT_SHA})."
+fi
 
 MAIN_SECRETS=()
 SANDBOX_SECRETS=()
@@ -288,6 +294,7 @@ MAIN_ENV_ITEMS=(
   "GITHUB_REPO=${GITHUB_REPO}"
   "DEMO_QUOTA_TURNS=40"
   "DEMO_QUOTA_VOICE_SECONDS=600"
+  "CAUSECALL_ALLOW_LOOPBACK_PROXY=$(if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then echo false; else echo true; fi)"
   "CAUSECALL_ALLOW_PAID_EVAL=false"
   "CAUSECALL_MAX_EVAL_MODEL_CALLS=0"
 )

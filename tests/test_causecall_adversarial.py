@@ -835,3 +835,185 @@ async def test_public_visitor_isolation_and_fail_closed_hosted_firestore(
             set_state_store(prev_store)
     finally:
         store.close()
+
+
+def test_firestore_transaction_read_before_write_on_approval_and_loopback_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for Cloud Run staging findings:
+    1. FirestoreStateStore.process_proposal_decision_cas MUST read approval/marker lock docs
+       before queueing any transactional writes (Firestore forbids read-after-write).
+    2. CAUSECALL_ALLOW_LOOPBACK_PROXY enables localhost/127.0.0.1 proxy origins only when set.
+    """
+    import types
+    import sys
+    from starlette.requests import Request
+    from causecall.auth import validate_origin, validate_websocket_origin
+    from causecall.contracts import ProposalDecisionRequest, compute_canonical_action_hash
+    from causecall.store import FirestoreStateStore
+
+    class _FakeSnap:
+        def __init__(self, data: dict[str, Any] | None) -> None:
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self) -> dict[str, Any] | None:
+            return dict(self._data) if self._data is not None else None
+
+    class _StrictTxn:
+        def __init__(self, db_data: dict[str, dict[str, Any]]) -> None:
+            self.db_data = db_data
+            self.writes_started = False
+
+        def record_read(self, path: str) -> _FakeSnap:
+            if self.writes_started:
+                raise ValueError(f"Reads are not allowed after writes in Firestore transaction ({path})")
+            return _FakeSnap(self.db_data.get(path))
+
+        def set(self, ref: Any, data: dict[str, Any]) -> None:
+            self.writes_started = True
+            self.db_data[ref.path] = dict(data)
+
+        def create(self, ref: Any, data: dict[str, Any]) -> None:
+            self.writes_started = True
+            if ref.path in self.db_data:
+                raise RuntimeError("Already exists")
+            self.db_data[ref.path] = dict(data)
+
+    class _DocRef:
+        def __init__(self, path: str, db_data: dict[str, dict[str, Any]]) -> None:
+            self.path = path
+            self.id = path.rsplit("/", 1)[-1]
+            self._db_data = db_data
+
+        def collection(self, name: str) -> "_ColRef":
+            return _ColRef(f"{self.path}/{name}", self._db_data)
+
+        def get(self, transaction: _StrictTxn | None = None) -> _FakeSnap:
+            if transaction is not None:
+                return transaction.record_read(self.path)
+            return _FakeSnap(self._db_data.get(self.path))
+
+    class _ColRef:
+        def __init__(self, path: str, db_data: dict[str, dict[str, Any]]) -> None:
+            self.path = path
+            self._db_data = db_data
+
+        def document(self, doc_id: str) -> _DocRef:
+            return _DocRef(f"{self.path}/{doc_id}", self._db_data)
+
+    class _FakeDB:
+        def __init__(self) -> None:
+            self.data: dict[str, dict[str, Any]] = {}
+
+        def collection(self, name: str) -> _ColRef:
+            return _ColRef(name, self.data)
+
+        def transaction(self) -> _StrictTxn:
+            return _StrictTxn(self.data)
+
+    fake_firestore_mod = types.ModuleType("google.cloud.firestore")
+    fake_firestore_mod.transactional = lambda fn: fn  # type: ignore[attr-defined]
+    fake_gc_mod = types.ModuleType("google.cloud")
+    fake_gc_mod.firestore = fake_firestore_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google.cloud", fake_gc_mod)
+    monkeypatch.setitem(sys.modules, "google.cloud.firestore", fake_firestore_mod)
+
+    db = _FakeDB()
+    ten = "ten-fs1"
+    inc_id = "INC-FS-1"
+    prop_id = "PROP-FS-1"
+    db.data[f"tenants/{ten}/proposal_index/{prop_id}"] = {"incident_id": inc_id}
+    db.data[f"tenants/{ten}/incidents/{inc_id}"] = {
+        "incident_id": inc_id,
+        "tenant_id": ten,
+        "actor_id": "act-1",
+        "trace_id": "trace-fs-1",
+        "bad_sha": "0" * 40,
+        "status": "ROOT_CAUSE_VERIFIED",
+        "revision": 2,
+        "severity": "P1",
+        "title": "Cutoff bug",
+        "description": "IST cutoff",
+        "signature": "cutoff:fs",
+        "verified_report_ref": "REP-FS-1",
+        "detected_at": "2026-12-05T00:00:00Z",
+        "updated_at": "2026-12-05T00:00:00Z",
+    }
+    canonical_hash = compute_canonical_action_hash(
+        tenant_id=ten,
+        actor_id="act-1",
+        session_id="ses-1",
+        incident_id=inc_id,
+        incident_revision=2,
+        action_revision=1,
+        evidence_ref="REP-FS-1",
+        action_kind="stage_fixed_artifact",
+        canonical_payload={"fixed_artifact_id": "fixed"},
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    db.data[f"tenants/{ten}/incidents/{inc_id}/proposals/{prop_id}"] = {
+        "proposal_id": prop_id,
+        "tenant_id": ten,
+        "incident_id": inc_id,
+        "actor_id": "act-1",
+        "session_id": "ses-1",
+        "evidence_ref": "REP-FS-1",
+        "action_kind": "stage_fixed_artifact",
+        "action_revision": 1,
+        "incident_revision": 2,
+        "canonical_hash": canonical_hash,
+        "challenge_id": "chal-abc",
+        "challenge_hash": "chal-hash-1234567890",
+        "confirmation_phrase": "approve remediation",
+        "readback_text": "Stage fixed artifact in sandbox.",
+        "status": "pending",
+        "canonical_payload": {"fixed_artifact_id": "fixed"},
+        "effects": ["sandbox_stage"],
+        "expires_at": "2099-01-01T00:00:00Z",
+        "created_at": "2026-12-05T00:00:00Z",
+    }
+
+    fs_store = FirestoreStateStore(project="causecall", client=db)
+    prop_out, op = fs_store.process_proposal_decision_cas(
+        tenant_id=ten,
+        actor_id="act-1",
+        session_id="ses-1",
+        proposal_id=prop_id,
+        decision=ProposalDecisionRequest(
+            decision="approve",
+            challenge_id="chal-abc",
+            expected_incident_revision=2,
+            expected_action_revision=1,
+            expected_hash=canonical_hash,
+            client_request_id="req-fs-1",
+            confirmation_phrase="approve remediation",
+        ),
+        now_iso="2026-12-05T00:01:00Z",
+    )
+    assert prop_out.status == "approved"
+    assert op is not None and op.operation_id
+
+    # Origin allowlist must reject loopback proxy unless CAUSECALL_ALLOW_LOOPBACK_PROXY=true
+    scope = {
+        "type": "http",
+        "scheme": "https",
+        "method": "POST",
+        "path": "/api/demo/session",
+        "headers": [
+            (b"host", b"causecall-staging.a.run.app"),
+            (b"origin", b"http://127.0.0.1:18080"),
+        ],
+    }
+    req = Request(scope)
+    monkeypatch.setenv("CAUSECALL_CORS_ORIGINS", "https://causecall-staging.a.run.app")
+    monkeypatch.delenv("CAUSECALL_ALLOW_LOOPBACK_PROXY", raising=False)
+    with pytest.raises(Exception):
+        validate_origin(req)
+    assert validate_websocket_origin("http://127.0.0.1:18080") is False
+
+    monkeypatch.setenv("CAUSECALL_ALLOW_LOOPBACK_PROXY", "true")
+    validate_origin(req)
+    assert validate_websocket_origin("http://127.0.0.1:18080") is True
+    assert validate_websocket_origin("https://evil.example.com") is False

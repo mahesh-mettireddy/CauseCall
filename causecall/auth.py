@@ -87,6 +87,15 @@ def _is_same_origin(normalized_origin: str, request_like: Any) -> bool:
     return normalized_origin == f"{scheme}://{host}"
 
 
+_LOOPBACK_ORIGIN_RX = re.compile(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$")
+
+
+def _is_allowed_loopback_proxy_origin(normalized_origin: str) -> bool:
+    if os.getenv("CAUSECALL_ALLOW_LOOPBACK_PROXY", "").strip().lower() not in {"1", "true", "yes"}:
+        return False
+    return bool(_LOOPBACK_ORIGIN_RX.fullmatch(normalized_origin))
+
+
 def validate_origin(request: Request) -> None:
     """Enforce strict Origin allowlist (or exact same-origin) when Origin header is present."""
     origin = request.headers.get("origin")
@@ -94,7 +103,7 @@ def validate_origin(request: Request) -> None:
         return
     normalized = origin.strip().rstrip("/").lower()
     allowed = get_allowed_origins()
-    if normalized not in allowed and not _is_same_origin(normalized, request):
+    if normalized not in allowed and not _is_same_origin(normalized, request) and not _is_allowed_loopback_proxy_origin(normalized):
         logger.warning("Blocked request from disallowed origin: %s", normalized)
         raise HTTPException(status_code=403, detail="Origin not allowed")
 
@@ -105,7 +114,7 @@ def validate_websocket_origin(origin: Optional[str], websocket: Any = None) -> b
         return False
     normalized = origin.strip().rstrip("/").lower()
     allowed = get_allowed_origins()
-    if normalized in allowed:
+    if normalized in allowed or _is_allowed_loopback_proxy_origin(normalized):
         return True
     return websocket is not None and _is_same_origin(normalized, websocket)
 

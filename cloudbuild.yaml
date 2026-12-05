@@ -12,28 +12,42 @@ options:
 steps:
   - name: gcr.io/cloud-builders/docker
     id: build-main
+    waitFor: ['-']
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
     args:
-      - build
-      - --build-arg
-      - CAUSECALL_GIT_SHA=${_GIT_SHA}
-      - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:${_GIT_SHA}
-      - -f
-      - Dockerfile
-      - .
+      - -c
+      - |
+        docker pull ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:cache || true
+        docker build \
+          --build-arg BUILDKIT_INLINE_CACHE=1 \
+          --build-arg CAUSECALL_GIT_SHA=${_GIT_SHA} \
+          --cache-from ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:cache \
+          -t ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:${_GIT_SHA} \
+          -t ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:cache \
+          -f Dockerfile .
 
   - name: gcr.io/cloud-builders/docker
     id: build-sandbox
+    waitFor: ['-']
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
     args:
-      - build
-      - --build-arg
-      - SANDBOX_GIT_SHA=${_GIT_SHA}
-      - -t
-      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:${_GIT_SHA}
-      - -f
-      - transfers-demo-app/Dockerfile
-      - transfers-demo-app
+      - -c
+      - |
+        docker pull ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:cache || true
+        docker build \
+          --build-arg BUILDKIT_INLINE_CACHE=1 \
+          --build-arg SANDBOX_GIT_SHA=${_GIT_SHA} \
+          --cache-from ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:cache \
+          -t ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:${_GIT_SHA} \
+          -t ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:cache \
+          -f transfers-demo-app/Dockerfile transfers-demo-app
 
 images:
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:${_GIT_SHA}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:cache
   - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:${_GIT_SHA}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:cache

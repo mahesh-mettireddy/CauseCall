@@ -35,6 +35,7 @@ param(
     [switch]$AllowUnauthenticated,
     [switch]$CreateFirestoreIfMissing,
     [switch]$SkipApiEnable,
+    [switch]$SkipBuild,
     [switch]$DryRun
 )
 
@@ -256,13 +257,17 @@ $PrevMainRev = if (Test-GcloudExists @("run", "services", "describe", $MainServi
 $SandboxImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/causecall-sandbox:$GitSha"
 $MainImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/causecall:$GitSha"
 
-Write-Host "[*] Submitting remote Cloud Build for both CauseCall images ($GitSha)..." -ForegroundColor Yellow
-Invoke-Gcloud @(
-    "builds", "submit", $RepoRoot,
-    "--project=$ProjectId",
-    "--config=$(Join-Path $RepoRoot 'cloudbuild.yaml')",
-    "--substitutions=_REGION=$Region,_ARTIFACT_REPO=$ArtifactRepo,_GIT_SHA=$GitSha"
-) | Out-Null
+if (-not $SkipBuild) {
+    Write-Host "[*] Submitting remote Cloud Build for both CauseCall images ($GitSha)..." -ForegroundColor Yellow
+    Invoke-Gcloud @(
+        "builds", "submit", $RepoRoot,
+        "--project=$ProjectId",
+        "--config=$(Join-Path $RepoRoot 'cloudbuild.yaml')",
+        "--substitutions=_REGION=$Region,_ARTIFACT_REPO=$ArtifactRepo,_GIT_SHA=$GitSha"
+    ) | Out-Null
+} else {
+    Write-Host "[*] Skipping Cloud Build (-SkipBuild specified); deploying existing SHA images ($GitSha)." -ForegroundColor Yellow
+}
 
 # 8. Resolve configured Secret Manager bindings (only mount secrets that exist)
 $SecretMap = @(
@@ -384,6 +389,7 @@ $MainEnvMap = [ordered]@{
     GITHUB_REPO                         = $GitHubRepo
     DEMO_QUOTA_TURNS                    = "40"
     DEMO_QUOTA_VOICE_SECONDS            = "600"
+    CAUSECALL_ALLOW_LOOPBACK_PROXY      = $(if ($AllowUnauthenticated) { "false" } else { "true" })
 }
 if ($GitHubSandboxRepo) { $MainEnvMap["GITHUB_SANDBOX_REPO"] = $GitHubSandboxRepo }
 if ($JiraBaseUrl) { $MainEnvMap["JIRA_BASE_URL"] = $JiraBaseUrl }
@@ -450,12 +456,12 @@ if (-not $DryRun) {
         "--update-env-vars=CAUSECALL_CORS_ORIGINS=$MainUrl"
     ) | Out-Null
     $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
-    Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
     if ($AllowUnauthenticated) {
+        Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
         Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
     } else {
-        $IdToken = Invoke-Gcloud @("auth", "print-identity-token")
-        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -Headers @{ Authorization = "Bearer $IdToken" } -TimeoutSec 15 | Out-Null
+        Write-Host "[*] Service '$MainServiceName' is restricted (--no-allow-unauthenticated)." -ForegroundColor Yellow
+        Write-Host "    Verify locally via: gcloud run services proxy $MainServiceName --region=$Region --project=$ProjectId --port=18080" -ForegroundColor Cyan
     }
 }
 

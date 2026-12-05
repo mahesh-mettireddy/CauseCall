@@ -2253,10 +2253,9 @@ class FirestoreStateStore(StateStore):
         @firestore.transactional
         def _txn(transaction: Any) -> int:
             docs = list(col.stream())
+            snaps = [(col.document(d.id), col.document(d.id).get(transaction=transaction)) for d in docs]
             count = 0
-            for d in docs:
-                ref = col.document(d.id)
-                snap = ref.get(transaction=transaction)
+            for ref, snap in snaps:
                 if not snap.exists:
                     continue
                 prop = ProposalRecord.model_validate(snap.to_dict())
@@ -2322,6 +2321,15 @@ class FirestoreStateStore(StateStore):
                 now_iso=now_iso,
             )
 
+            # Firestore requires ALL transactional reads BEFORE any transactional writes.
+            apr_lock = None
+            mrk_lock = None
+            if operation is not None:
+                apr_lock = self._tenant_ref(tenant_id).collection("approval_locks").document(operation.approval_id)
+                mrk_lock = self._tenant_ref(tenant_id).collection("marker_locks").document(operation.request_marker)
+                if apr_lock.get(transaction=transaction).exists or mrk_lock.get(transaction=transaction).exists:
+                    raise StoreConflictError("Duplicate approval_id or request_marker blocked")
+
             transaction.set(prop_ref, old_updated.model_dump(mode="json"))
             if new_prop is not None:
                 new_ref = inc_ref.collection("proposals").document(new_prop.proposal_id)
@@ -2329,12 +2337,7 @@ class FirestoreStateStore(StateStore):
                 transaction.set(new_ref, new_prop.model_dump(mode="json"))
                 transaction.set(new_idx, {"incident_id": incident_id})
 
-            if operation is not None:
-                # Enforce unique approval_id and request_marker inside Firestore transaction
-                apr_lock = self._tenant_ref(tenant_id).collection("approval_locks").document(operation.approval_id)
-                mrk_lock = self._tenant_ref(tenant_id).collection("marker_locks").document(operation.request_marker)
-                if apr_lock.get(transaction=transaction).exists or mrk_lock.get(transaction=transaction).exists:
-                    raise StoreConflictError("Duplicate approval_id or request_marker blocked")
+            if operation is not None and apr_lock is not None and mrk_lock is not None:
                 transaction.create(apr_lock, {"operation_id": operation.operation_id})
                 transaction.create(mrk_lock, {"operation_id": operation.operation_id})
                 op_ref = inc_ref.collection("operations").document(operation.operation_id)
