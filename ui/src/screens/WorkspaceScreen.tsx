@@ -56,6 +56,8 @@ interface WorkspaceScreenProps {
   session: DemoSessionInfo | null;
   selectedIncidentId: string | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
+  defaultTargetRepo?: string;
+  defaultJiraProject?: string;
   onSelectIncident: (id: string | null) => void;
   onNavigateSandbox: () => void;
   onNavigateIncidents: () => void;
@@ -155,6 +157,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   session,
   selectedIncidentId,
   voiceStatusInfo,
+  defaultTargetRepo = 'mahesh-mettireddy/causecall',
+  defaultJiraProject = 'CAUSE',
   onSelectIncident,
   onNavigateSandbox,
   onNavigateIncidents,
@@ -290,7 +294,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
             'proposal_ready',
             'proposal_invalidated',
             'decision_recorded',
+            'operation_reserved',
             'effect_verified',
+            'effect_failed',
             'effect_unknown',
             'regression_completed',
             'incident_resolved',
@@ -358,17 +364,24 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     };
     setThread((prev) => [...prev, optimisticUser]);
 
+    turnAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    turnAbortRef.current = abortCtrl;
     try {
-      const resp = await submitIncidentTurn(incident.incident_id, {
-        message: text,
-        selected_artifact_id: selectedContextArtifactId || undefined,
-        expected_revision: incident.revision,
-        client_request_id:
-          typeof crypto !== 'undefined' && crypto.randomUUID
-            ? crypto.randomUUID()
-            : `turn-${Date.now()}`,
-        modality: 'text',
-      });
+      const resp = await submitIncidentTurn(
+        incident.incident_id,
+        {
+          message: text,
+          selected_artifact_id: selectedContextArtifactId || undefined,
+          expected_revision: incident.revision,
+          client_request_id:
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `turn-${Date.now()}`,
+          modality: 'text',
+        },
+        abortCtrl.signal
+      );
       setThread((prev) => [
         ...prev,
         {
@@ -384,11 +397,18 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       await loadIncidentBundle(incident.incident_id);
       await loadRecentIncidents();
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setTurnError('Turn cancelled before completion.');
+        return;
+      }
       if (err instanceof CauseCallApiError && err.status === 409) {
         await loadIncidentBundle(incident.incident_id);
       }
       setTurnError(err instanceof Error ? err.message : 'Failed to submit turn');
     } finally {
+      if (turnAbortRef.current === abortCtrl) {
+        turnAbortRef.current = null;
+      }
       setSendingTurn(false);
     }
   };
@@ -409,8 +429,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         owner_team: incident.owner_team || 'team-payments',
         title: `Remediate ${incident.title}`.slice(0, 180),
         description: `Create GitHub issue, Jira ticket, remediation PR, and stage fixed artifact for ${incident.incident_id}.`,
-        target_repo: 'mahesh-mettireddy/causecall',
-        target_jira_project: 'CAUSE',
+        target_repo: defaultTargetRepo,
+        target_jira_project: defaultJiraProject,
         fixed_artifact_id: 'fixed',
         expected_incident_revision: incident.revision,
       });

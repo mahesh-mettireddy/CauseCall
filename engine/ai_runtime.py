@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 def get_flash_model() -> str:
     """Return the configured fast routing/synthesis model (default: gemini-2.5-flash)."""
     return (
-        os.getenv("TRIAGEPILOT_FLASH_MODEL")
+        os.getenv("GEMINI_TEXT_MODEL")
+        or os.getenv("TRIAGEPILOT_FLASH_MODEL")
         or os.getenv("TRIAGEPILOT_MODEL_FLASH")
         or "gemini-2.5-flash"
     ).strip()
@@ -31,7 +32,8 @@ def get_flash_model() -> str:
 def get_pro_model() -> str:
     """Return the configured deep reasoning/hypothesis model (default: gemini-2.5-pro)."""
     return (
-        os.getenv("TRIAGEPILOT_PRO_MODEL")
+        os.getenv("GEMINI_PRO_MODEL")
+        or os.getenv("TRIAGEPILOT_PRO_MODEL")
         or os.getenv("TRIAGEPILOT_HYPOTHESIS_MODEL")
         or os.getenv("TRIAGEPILOT_MODEL_PRO")
         or "gemini-2.5-pro"
@@ -83,7 +85,7 @@ class AIRuntime:
         use_vertex = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"1", "true", "yes"}
         project = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT_ID")
         location = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-        api_key = os.getenv("GOOGLE_API_KEY")
+        api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip() or None
         configured_models = (get_flash_model(), get_pro_model())
 
         if use_vertex and project:
@@ -149,7 +151,10 @@ class AIRuntime:
                     location=os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1"),
                 )
             else:
-                self._client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+                api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
+                if not api_key:
+                    raise KeyError("GOOGLE_API_KEY / GEMINI_API_KEY")
+                self._client = genai.Client(api_key=api_key)
             return self._client
         except (ImportError, KeyError, RuntimeError, ValueError) as exc:
             logger.error("Google AI client initialization failed; switching to fallback: %s", exc)

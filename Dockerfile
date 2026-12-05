@@ -53,6 +53,7 @@ COPY eval/ /app/eval/
 COPY profiles/ /app/profiles/
 COPY data/ /app/data/
 COPY scripts/ /app/scripts/
+COPY transfers-demo-app/artifacts/ /app/transfers-demo-app/artifacts/
 COPY LICENSE NOTICE /app/
 COPY --from=ui-builder /build/ui/dist /app/ui/dist
 
@@ -65,7 +66,8 @@ RUN if [ ! -d /app/data/clientrepo/.git ] && [ -f /app/data/clientrepo.bundle ];
     fi && \
     git config --system --add safe.directory '*' && \
     mkdir -p /app/data/causecall /app/data/live && \
-    chown -R causecall:causecall /app
+    chmod -R a+rX /app && \
+    chown -R causecall:causecall /app/data
 
 USER causecall
 
@@ -75,4 +77,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:${PORT}/healthz || exit 1
 
-CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips=*"]

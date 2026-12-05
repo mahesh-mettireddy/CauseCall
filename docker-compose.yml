@@ -3,7 +3,7 @@ services:
     build:
       context: ./transfers-demo-app
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       - PORT=8081
       - SANDBOX_DEFAULT_ARTIFACT=${SANDBOX_DEFAULT_ARTIFACT:-bad}

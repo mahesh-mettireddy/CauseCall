@@ -258,12 +258,15 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       captureCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
 
+      let lastBargeInAt = 0;
       const forwardPcm = (buffer: ArrayBuffer, rms: number) => {
         const pct = Math.min(100, Math.round(rms * 320));
         setRmsLevel(mutedRef.current ? 0 : pct);
         if (mutedRef.current || ws.readyState !== WebSocket.OPEN) return;
-        // Client-side barge-in: strong speech while assistant is speaking clears playback immediately
-        if (voiceStateRef.current === 'speaking' && rms > 0.08) {
+        // Client-side barge-in (debounced): strong speech while assistant is speaking clears playback immediately
+        const nowMs = Date.now();
+        if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
+          lastBargeInAt = nowMs;
           stopPlaybackImmediately();
           ws.send(JSON.stringify({ type: 'barge_in' }));
         }
@@ -378,6 +381,16 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         } else if (t === 'proposal_readback') {
           setVoiceState('awaiting_approval');
           onProposalReadback?.(msg);
+        } else if (t === 'proposal_readback_invalidated') {
+          stopPlaybackImmediately();
+          setStatusReason(String(msg.reason || 'Proposal readback interrupted; repeat confirmation before approving.'));
+          onConfirmationFeedback?.({
+            accepted: false,
+            intent: 'rejected',
+            reason: String(msg.reason || 'Proposal readback interrupted'),
+            transcript: '',
+            readyForExecution: false,
+          });
         } else if (t === 'confirmation_result') {
           onConfirmationFeedback?.({
             accepted: Boolean(msg.accepted),
@@ -386,6 +399,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             transcript: String(msg.transcript || ''),
             readyForExecution: Boolean(msg.accepted),
           });
+        } else if (t === 'confirmation_executed') {
+          setStatusReason(null);
+          setVoiceState('listening');
+          onToolEvent?.(msg);
         } else if (t === 'tool_started' || t === 'tool_completed' || t === 'tool_failed') {
           onToolEvent?.(msg);
         } else if (t === 'error') {

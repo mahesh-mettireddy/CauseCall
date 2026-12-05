@@ -146,8 +146,14 @@ export interface CauseCallReadiness extends ReadinessStatus {
   live_ready?: boolean;
   sandbox_ready?: boolean;
   pii_presidio_active?: boolean;
+  state_backend?: string;
+  state_backend_ready?: boolean;
   persistence_requested?: string;
   persistence_error?: string | null;
+  defaults?: {
+    target_repo?: string;
+    target_jira_project?: string;
+  };
   voice_live?: {
     configured: boolean;
     model: string;
@@ -357,13 +363,15 @@ export async function submitIncidentTurn(
     client_request_id: string;
     modality?: 'text' | 'voice' | 'a2a';
     language_hint?: string;
-  }
+  },
+  signal?: AbortSignal
 ): Promise<TurnResponsePayload> {
   const res = await fetchWithTimeout(
     `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/turns`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({
         modality: 'text',
         ...payload,
@@ -382,6 +390,7 @@ export function subscribeIncidentEvents(
 ): () => void {
   const session = getStoredSession();
   const qs = new URLSearchParams();
+  qs.set('follow', 'true');
   if (lastSeq > 0) qs.set('after_seq', String(lastSeq));
   if (session?.session_id) qs.set('session_id', session.session_id);
   const url = `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/events${qs.toString() ? `?${qs.toString()}` : ''}`;
@@ -538,17 +547,37 @@ export async function verifyIncidentClose(
   return parseJsonOrThrow(res, 'Verification and close failed');
 }
 
-export async function getIncidentAudit(incidentId: string): Promise<AuditChainEntry[]> {
+export interface ScopedAuditBundle {
+  entries: AuditChainEntry[];
+  chain_verification?: {
+    valid: boolean;
+    entries_checked: number;
+    message?: string;
+  };
+}
+
+export async function getIncidentAuditBundle(incidentId: string): Promise<ScopedAuditBundle> {
   const res = await fetchWithTimeout(
     `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/audit`,
     {},
     10000
   );
-  const raw = await parseJsonOrThrow<AuditChainEntry[] | { entries: AuditChainEntry[] }>(
+  const raw = await parseJsonOrThrow<AuditChainEntry[] | ScopedAuditBundle>(
     res,
     'Failed to fetch incident audit log'
   );
-  return Array.isArray(raw) ? raw : raw.entries || [];
+  if (Array.isArray(raw)) {
+    return { entries: raw };
+  }
+  return {
+    entries: raw.entries || [],
+    chain_verification: raw.chain_verification,
+  };
+}
+
+export async function getIncidentAudit(incidentId: string): Promise<AuditChainEntry[]> {
+  const bundle = await getIncidentAuditBundle(incidentId);
+  return bundle.entries;
 }
 
 // ---------------------------------------------------------------------------

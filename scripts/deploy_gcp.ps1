@@ -223,7 +223,8 @@ $SecretMap = @(
     @{ Env = "JIRA_API_TOKEN"; Secret = $SecretJiraApiToken; GrantSandbox = $false },
     @{ Env = "SANDBOX_SHARED_SECRET"; Secret = $SecretSandboxSharedSecret; GrantSandbox = $true },
     @{ Env = "CAUSECALL_REVIEWER_ACCESS_CODE"; Secret = $SecretReviewerAccessCode; GrantSandbox = $false },
-    @{ Env = "CAUSECALL_SESSION_SECRET"; Secret = $SecretSessionSecret; GrantSandbox = $false }
+    @{ Env = "CAUSECALL_SESSION_SECRET"; Secret = $SecretSessionSecret; GrantSandbox = $false },
+    @{ Env = "CAUSECALL_A2A_TOKEN"; Secret = "causecall-a2a-token"; GrantSandbox = $false }
 )
 $MainSecrets = @()
 $SandboxSecrets = @()
@@ -253,7 +254,7 @@ foreach ($entry in $SecretMap) {
 
 # 9. Deploy private causecall-sandbox
 Write-Host "[*] Deploying private sandbox service '$SandboxServiceName'..." -ForegroundColor Yellow
-$SandboxEnv = "^@^SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=$GitSha"
+$SandboxEnv = "^@^SANDBOX_MODE=live@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=$GitSha"
 $SandboxDeployArgs = @(
     "run", "deploy", $SandboxServiceName,
     "--image=$SandboxImage",
@@ -297,8 +298,10 @@ Write-Host "[*] Deploying public-shell service '$MainServiceName'..." -Foregroun
 $MainEnvList = @(
     "CAUSECALL_MODE=live",
     "CAUSECALL_EXECUTION_MODE=live",
+    "TRIAGEPILOT_EXECUTION_MODE=live",
     "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
     "STATE_BACKEND=firestore",
+    "TRIAGEPILOT_PERSISTENCE=firestore",
     "GOOGLE_GENAI_USE_VERTEXAI=true",
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
     "FIRESTORE_PROJECT=$ProjectId",
@@ -328,7 +331,7 @@ $MainDeployArgs = @(
     "--memory=2Gi",
     "--cpu=1",
     "--min-instances=0",
-    "--max-instances=2",
+    "--max-instances=1",
     "--concurrency=5",
     "--timeout=900",
     "--session-affinity",

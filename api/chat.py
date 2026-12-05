@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any, AsyncIterator
 
@@ -22,6 +23,7 @@ from pydantic import BaseModel
 
 from api.ratelimit import limiter
 from causecall.auth import validate_origin
+from causecall.store import get_state_store
 from causecall.workflow import run_shared_chat_investigation
 from engine.leakcheck import check_customer_reply, sanitize_or_flag
 from engine.pii_guard import get_pii_guard
@@ -273,6 +275,10 @@ async def chat_stream(
 ) -> StreamingResponse:
     """Stream verified neuro-symbolic investigation progress & verdict as SSE (read-only)."""
     validate_origin(request)
+    store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+        store.consume_session_quota(session.session_id, turns=1)
     return StreamingResponse(
         _stream_chat(body),
         media_type="text/event-stream",

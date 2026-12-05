@@ -1300,13 +1300,17 @@ _SAFE_LIVE_IMPORTS = {
     "dataclasses",
     "enum",
     "time",
-    "app",
-    "app.config",
+    "uuid",
     "app.models",
     "app.limits",
+    "app.limits.daily_limit",
     "app.transfers",
+    "app.transfers.cutoff",
+    "app.transfers.idempotency",
     "app.fees",
+    "app.fees.calculator",
     "app.notifications",
+    "app.notifications.sms",
 }
 
 _FORBIDDEN_AST_CALLS = {
@@ -1324,6 +1328,30 @@ _FORBIDDEN_AST_CALLS = {
     "input",
     "breakpoint",
     "memoryview",
+    "FileHandler",
+    "RotatingFileHandler",
+    "TimedRotatingFileHandler",
+    "HTTPHandler",
+    "SocketHandler",
+    "SMTPHandler",
+}
+
+_FORBIDDEN_AST_ATTRS = {
+    "os",
+    "sys",
+    "subprocess",
+    "shutil",
+    "pathlib",
+    "socket",
+    "importlib",
+    "builtins",
+    "config",
+    "FileHandler",
+    "RotatingFileHandler",
+    "TimedRotatingFileHandler",
+    "HTTPHandler",
+    "SocketHandler",
+    "SMTPHandler",
 }
 
 
@@ -1360,10 +1388,14 @@ def _validate_safe_live_python(content: str, norm_path: str) -> None:
                 raise ValueError(
                     f"Disallowed builtin call '{node.func.id}()' in sandboxed live code editor."
                 )
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_AST_CALLS:
                 raise ValueError(
-                    f"Disallowed dunder attribute access '{node.attr}' in sandboxed live code editor."
+                    f"Disallowed method call '.{node.func.attr}()' in sandboxed live code editor."
+                )
+        elif isinstance(node, ast.Attribute):
+            if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _FORBIDDEN_AST_ATTRS:
+                raise ValueError(
+                    f"Disallowed attribute access '{node.attr}' in sandboxed live code editor."
                 )
         elif isinstance(node, ast.Name):
             if node.id in {"__builtins__", "__import__", "__loader__", "__spec__"}:

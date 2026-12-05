@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T05:20:00.817977+00:00",
-  "base_url": "http://127.0.0.1:59506",
+  "timestamp_utc": "2026-12-05T06:29:33.830478+00:00",
+  "base_url": "http://127.0.0.1:59207",
   "out_dir": "evidence\\screenshots",
   "status": "PASS",
   "viewports": [
     {
       "viewport": "1440x900",
       "status": "PASS",
-      "shell_load_ms": 853,
+      "shell_load_ms": 518,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -61,7 +61,7 @@
     {
       "viewport": "768x1024",
       "status": "PASS",
-      "shell_load_ms": 393,
+      "shell_load_ms": 406,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -110,7 +110,7 @@
     {
       "viewport": "360x800",
       "status": "PASS",
-      "shell_load_ms": 683,
+      "shell_load_ms": 672,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -150,7 +150,7 @@
           "A:Skip to main content",
           "BUTTON:Open navigation menu",
           "BUTTON:",
-          "BUTTON:",
+          "BUTTON:Audit Ledger",
           "BUTTON:Reset Session Data"
         ]
       },

@@ -37,6 +37,14 @@ _MCP_SESSION_VAR: contextvars.ContextVar[Optional[DemoSessionInfo]] = contextvar
     "causecall_mcp_session",
     default=None,
 )
+_MCP_STORE_VAR: contextvars.ContextVar[Optional[StateStore]] = contextvars.ContextVar(
+    "causecall_mcp_store",
+    default=None,
+)
+_MCP_SANDBOX_VAR: contextvars.ContextVar[Optional[SandboxClient]] = contextvars.ContextVar(
+    "causecall_mcp_sandbox",
+    default=None,
+)
 
 # Strictly allowlisted read + propose tools (NO execute_approved or external mutation tools)
 READ_PROPOSE_TOOL_NAMES: tuple[str, ...] = (
@@ -80,10 +88,10 @@ class ToolRegistry:
         self._explicit_workflow = workflow
 
     def _store(self) -> StateStore:
-        return self._explicit_store or get_state_store()
+        return _MCP_STORE_VAR.get() or self._explicit_store or get_state_store()
 
     def _sandbox(self) -> Optional[SandboxClient]:
-        return self._explicit_sandbox or resolve_default_sandbox_client()
+        return _MCP_SANDBOX_VAR.get() or self._explicit_sandbox or resolve_default_sandbox_client()
 
     def _action_service(self) -> ActionService:
         if self._explicit_action_service is not None:
@@ -188,15 +196,15 @@ class ToolRegistry:
         sandbox = self._sandbox()
         if sandbox is not None:
             try:
+                logs = await sandbox.query_logs(
+                    trace_id=effective_trace,
+                    tenant_id=session.tenant_id,
+                    limit=capped,
+                )
+            except TypeError:
                 logs = await sandbox.query_logs(trace_id=effective_trace, limit=capped)
             except Exception as exc:
                 logger.warning("Sandbox query_logs failed: %s", exc)
-        if not logs:
-            live_logs = LiveLogAdapter().query_logs("LIVE", limit=capped)
-            if effective_trace:
-                logs = [l for l in live_logs if l.get("trace_id") == effective_trace] or live_logs
-            else:
-                logs = live_logs
         return _scrub_value({"trace_id": effective_trace, "count": len(logs[:capped]), "logs": logs[:capped]})
 
     async def get_transaction_record(
@@ -294,9 +302,13 @@ class ToolRegistry:
         incident_id: str,
         question: str,
     ) -> dict[str, Any]:
-        inc = self._store().get_incident(session.tenant_id, incident_id)
+        if session.role != "reviewer" or "incidents:write" not in set(session.scopes or []):
+            raise PermissionError("Reviewer role with incidents:write scope required for investigate_incident")
+        store = self._store()
+        inc = store.get_incident(session.tenant_id, incident_id)
         if inc is None:
             raise LookupError(f"Incident {incident_id} not found")
+        store.consume_session_quota(session.session_id, turns=1)
         turn = await self._workflow().run_turn(
             session=session,
             incident_id=incident_id,
@@ -535,12 +547,18 @@ class AuthenticatedMCPASGIApp:
             return
 
         request = Request(scope, receive)
+        app_state = getattr(request.app, "state", None)
+        resolved_store = (
+            getattr(app_state, "causecall_store", None)
+            or getattr(app_state, "state_store", None)
+            or self._store_getter()
+        )
         try:
             # Cookie-authenticated requests require CSRF on POST/DELETE; Bearer skips CSRF
             has_bearer = request.headers.get("authorization", "").lower().startswith("bearer ")
             session = authenticate_request(
                 request,
-                self._store_getter(),
+                resolved_store,
                 require_csrf=(not has_bearer and scope.get("method") in {"POST", "DELETE"}),
                 require_reviewer=False,
             )
@@ -557,10 +575,16 @@ class AuthenticatedMCPASGIApp:
         if raw_path in {"", "/mcp", "/mcp/"}:
             normalized_scope["path"] = "/"
 
+        resolved_sandbox = getattr(app_state, "sandbox_client", None) or resolve_default_sandbox_client()
+
         token = _MCP_SESSION_VAR.set(session)
+        store_tok = _MCP_STORE_VAR.set(resolved_store)
+        sbx_tok = _MCP_SANDBOX_VAR.set(resolved_sandbox)
         try:
             await self._sub_app(normalized_scope, receive, send)
         finally:
+            _MCP_SANDBOX_VAR.reset(sbx_tok)
+            _MCP_STORE_VAR.reset(store_tok)
             _MCP_SESSION_VAR.reset(token)
 
 

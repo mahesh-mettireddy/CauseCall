@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T05:10:17.327965+00:00",
+  "timestamp_utc": "2026-12-05T06:33:48.487147+00:00",
   "offline": false,
-  "repo_root": "C:\\Users\\Admin\\Dev\\causecall-d",
+  "repo_root": "C:\\Users\\Admin\\Dev\\causecall",
   "summary": {
     "pass": 6,
     "blocked": 7,
@@ -40,8 +40,8 @@
     "git": {
       "status": "PASS",
       "version": "git version 2.51.0.windows.1",
-      "branch": "test/release",
-      "head_sha": "7cbefea1b2e0d165b0bd8091ebd99677a2e57e38"
+      "branch": "integration/causecall",
+      "head_sha": "fcce84e60ef5fb64a9c2155bea445b1d321802fe"
     },
     "docker": {
       "status": "BLOCKED",

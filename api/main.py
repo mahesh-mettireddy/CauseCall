@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from sse_starlette.sse import EventSourceResponse
 
 import engine.audit as audit
@@ -36,6 +37,7 @@ from api.chat import router as chat_router
 from api.ratelimit import limiter
 from api.sse import event_generator
 from causecall.action_service import ActionService, resolve_default_sandbox_client
+from causecall.auth import authenticate_request
 from causecall.contracts import DemoSessionInfo, ProposalDecisionRequest
 from causecall.integrations.providers import GitHubProvider, JiraProvider
 from causecall.store import get_state_store
@@ -102,10 +104,10 @@ def _wire_causecall_app_state(target_app: FastAPI) -> None:
         )
         decision_req = ProposalDecisionRequest(
             decision="approve",
-            challenge_id=prop.challenge_id,
-            expected_incident_revision=prop.expected_incident_revision,
-            expected_action_revision=prop.expected_action_revision,
-            expected_hash=prop.canonical_hash,
+            challenge_id=str(proposal.get("challenge_id") or prop.challenge_id),
+            expected_incident_revision=int(proposal.get("incident_revision") or prop.incident_revision),
+            expected_action_revision=int(proposal.get("action_revision") or prop.action_revision),
+            expected_hash=str(proposal.get("canonical_hash") or prop.canonical_hash),
             client_request_id=f"voice-{uuid.uuid4().hex[:10]}",
             confirmation_phrase=confirmation_phrase,
         )
@@ -153,30 +155,6 @@ _wire_causecall_app_state(app)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS setup.  Credentials and wildcard origins are intentionally not
-# combined; production supplies CAUSECALL_CORS_ORIGINS / TRIAGEPILOT_CORS_ORIGINS.
-_cors_raw = os.getenv("CAUSECALL_CORS_ORIGINS") or os.getenv(
-    "TRIAGEPILOT_CORS_ORIGINS",
-    "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173,http://127.0.0.1:8080",
-)
-_cors_origins = [origin.strip() for origin in _cors_raw.split(",") if origin.strip()]
-if "*" in _cors_origins:
-    raise RuntimeError("CAUSECALL_CORS_ORIGINS must not contain '*' when credentials are enabled")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=[
-        "Content-Type",
-        "Last-Event-ID",
-        "Authorization",
-        "X-CSRF-Token",
-        "X-CauseCall-Session",
-        "X-CauseCall-Session-Token",
-    ],
-)
-
 
 class _PayloadTooLargeError(HTTPException):
     def __init__(self, max_bytes: int) -> None:
@@ -194,11 +172,13 @@ class RequestSizeLimitMiddleware:
             await self.asgi_app(scope, receive, send)
             return
 
-        max_bytes = int(
+        path = str(scope.get("path") or "")
+        default_max = int(
             os.getenv("CAUSECALL_MAX_REQUEST_BYTES")
             or os.getenv("TRIAGEPILOT_MAX_REQUEST_BYTES")
             or "65536"
         )
+        max_bytes = 2 * 1024 * 1024 if path == "/api/ingest/upload" else default_max
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         raw_cl = headers.get(b"content-length")
         if raw_cl:
@@ -246,6 +226,30 @@ class RequestSizeLimitMiddleware:
 
 
 app.add_middleware(RequestSizeLimitMiddleware)
+app.add_middleware(SlowAPIMiddleware)
+
+# Add CORSMiddleware LAST so it runs OUTERMOST (even on 413/429 responses).
+_cors_raw = os.getenv("CAUSECALL_CORS_ORIGINS") or os.getenv(
+    "TRIAGEPILOT_CORS_ORIGINS",
+    "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173,http://127.0.0.1:8080",
+)
+_cors_origins = [origin.strip().rstrip("/").lower() for origin in _cors_raw.split(",") if origin.strip()]
+if "*" in _cors_origins:
+    raise RuntimeError("CAUSECALL_CORS_ORIGINS must not contain '*' when credentials are enabled")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Content-Type",
+        "Last-Event-ID",
+        "Authorization",
+        "X-CSRF-Token",
+        "X-CauseCall-Session",
+        "X-CauseCall-Session-Token",
+    ],
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _UI_DIST = _REPO_ROOT / "ui" / "dist"
@@ -397,7 +401,11 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
     runtime = get_ai_runtime()
     store = get_investigation_store()
     cc_store = getattr(request.app.state, "causecall_store", None) or get_state_store()
-    requested_execution = os.getenv("TRIAGEPILOT_EXECUTION_MODE", "development").lower()
+    requested_execution = (
+        os.getenv("CAUSECALL_EXECUTION_MODE")
+        or os.getenv("TRIAGEPILOT_EXECUTION_MODE")
+        or "development"
+    ).strip().lower()
     live_required = requested_execution == "live"
     ai_ready = not live_required or runtime.status.mode in {"vertex_ai", "api_key"}
 
@@ -418,7 +426,11 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
     guard = get_pii_guard()
     pii_presidio_active = getattr(guard, "_analyzer", None) is not None
 
-    ready = ai_ready and store.ready
+    cc_store_ready = bool(getattr(cc_store, "ready", True))
+    state_backend_name = getattr(cc_store, "backend_name", None) or store.mode
+    ready = ai_ready and store.ready and cc_store_ready
+    default_repo = (os.getenv("GITHUB_SANDBOX_REPO") or os.getenv("GITHUB_REPO") or "mahesh-mettireddy/causecall").strip()
+    default_jira = (os.getenv("JIRA_PROJECT") or "CAUSE").strip().upper()
     payload = {
         "status": "ok" if ready else "not_ready",
         "git_sha": os.getenv("CAUSECALL_GIT_SHA", "dev"),
@@ -437,15 +449,37 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
         "sandbox_ready": sandbox_ready,
         "sandbox_error": sandbox_error,
         "pii_presidio_active": pii_presidio_active,
-        "persistence": cc_store.backend_mode if hasattr(cc_store, "backend_mode") else store.mode,
+        "persistence": store.mode,
+        "state_backend": state_backend_name,
+        "state_backend_ready": cc_store_ready,
         "persistence_requested": store.requested_mode,
-        "persistence_ready": store.ready,
+        "persistence_ready": bool(store.ready and cc_store_ready),
         "persistence_error": store.error,
+        "defaults": {
+            "target_repo": default_repo,
+            "target_jira_project": default_jira,
+        },
         "audit": audit.backend_status(),
     }
     if not ready:
         return JSONResponse(status_code=503, content=payload)  # type: ignore[return-value]
     return payload
+
+
+def _require_legacy_route_access(
+    request: Request,
+    *,
+    mutate: bool = False,
+    unsafe_dev: bool = False,
+) -> None:
+    """Enforce CauseCall auth outside local mode and disable unsafe dev routes when configured."""
+    if unsafe_dev:
+        _assert_unsafe_dev_routes_enabled()
+    mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
+    strict_legacy = os.getenv("CAUSECALL_STRICT_LEGACY_AUTH", "").strip().lower() == "true"
+    if mode != "local" or strict_legacy:
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=mutate, require_reviewer=mutate)
 
 
 @app.post("/api/investigations", status_code=202)
@@ -459,6 +493,7 @@ async def create_investigation(
     Start a new investigation (live or replay mode). Returns the investigation ID.
     If wait=True, waits for completion before returning.
     """
+    _require_legacy_route_access(request, mutate=True)
     manager = get_manager()
     inv_id = await manager.start_investigation(body, wait=wait)
     return {"id": inv_id}
@@ -472,6 +507,7 @@ async def stream_events(
     """
     Stream SSE events for the given investigation in real time.
     """
+    _require_legacy_route_access(request, mutate=False)
     manager = get_manager()
     try:
         after_seq = int(request.headers.get("last-event-id", "0") or "0")
@@ -490,11 +526,13 @@ async def stream_events(
 
 @app.get("/api/investigations/{investigation_id}")
 async def get_investigation_report(
+    request: Request,
     investigation_id: str,
 ) -> ReportOutput:
     """
     Fetch the completed ReportOutput for an investigation.
     """
+    _require_legacy_route_access(request, mutate=False)
     manager = get_manager()
     report = await manager.wait_for_report(investigation_id)
     if report is None:
@@ -517,8 +555,14 @@ async def record_decision(
 ) -> ReportOutput:
     """
     Record operator maker-checker decision: approved, edited, or rejected.
-    If approved, executes WritePort mutations.
+    Disabled outside local mode (mutations must use governed /api/proposals/{id}/decision).
     """
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        raise HTTPException(
+            status_code=403,
+            detail="Legacy investigation mutations are disabled outside local mode; use /api/proposals/{id}/decision",
+        )
+    _require_legacy_route_access(request, mutate=True)
     manager = get_manager()
     try:
         updated_report = await manager.apply_decision(investigation_id, decision)
@@ -598,23 +642,25 @@ async def run_evaluation_suite(
     execution_mode: Literal["live_evaluation", "replay_evaluation"] = "live_evaluation",
 ) -> Dict[str, Any]:
     """Execute a freshly identified live or replay evaluation run."""
+    _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
     results = await run_all_evals(execution_mode=execution_mode)
     return results
 
 
 @app.get("/api/audit/verify")
-async def verify_audit_chain() -> Dict[str, Any]:
-    """
-    Verify the cryptographic integrity of the SHA-256 hash-chained audit log.
-    """
+async def verify_audit_chain(request: Request) -> Dict[str, Any]:
+    """Verify legacy SHA-256 hash-chained audit log (scoped tenant routes preferred)."""
+    _require_legacy_route_access(request, mutate=False)
     return audit.verify_chain()
 
 
 @app.get("/api/audit/chain")
 async def get_audit_chain(
+    request: Request,
     investigation_id: Optional[str] = None,
 ) -> List[AuditChainEntry]:
-    """Fetch all audit chain entries, optionally filtered by investigation ID."""
+    """Fetch legacy audit chain entries (requires auth outside local mode)."""
+    _require_legacy_route_access(request, mutate=False)
     return audit.get_chain(investigation_id)
 
 
@@ -639,6 +685,7 @@ async def sync_live_repo(
     payload: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Synchronize any edits in transfers-demo-app/app/ into the live Git repository."""
+    _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
     commit_msg = (payload or {}).get("commit_message") if isinstance(payload, dict) else None
     return sync_live_workspace(commit_message=commit_msg)
 
@@ -654,6 +701,7 @@ async def trigger_live_transaction(
     edited Python files), emit structured JSONL logs & masked records, and return
     a pre-formatted incident ticket payload ready for live investigation.
     """
+    _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
     body = payload or {}
     amount = float(body.get("amount", 100000.0))
     transfer_type = str(body.get("transfer_type", "same_day"))
@@ -698,14 +746,16 @@ async def trigger_live_transaction(
 
 
 @app.get("/api/live/issues")
-async def list_live_issues() -> List[Dict[str, Any]]:
+async def list_live_issues(request: Request) -> List[Dict[str, Any]]:
     """Return all engineering issues persisted via LiveWriteAdapter."""
+    _require_legacy_route_access(request, mutate=False, unsafe_dev=True)
     return get_live_issues()
 
 
 @app.get("/api/live/files")
-async def get_live_editable_files() -> Dict[str, Any]:
+async def get_live_editable_files(request: Request) -> Dict[str, Any]:
     """Return allowlisted Python source files in transfers-demo-app/app/ for live editing & git commit demos."""
+    _require_legacy_route_access(request, mutate=False, unsafe_dev=True)
     return list_live_editable_files()
 
 
@@ -725,7 +775,7 @@ async def commit_live_file_edit(
     payload: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Save an allowlisted Python source file in transfers-demo-app/app/ and commit it to the live Git workspace."""
-    _assert_unsafe_dev_routes_enabled()
+    _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
     file_path = str(payload.get("path", "")).strip()
     content = str(payload.get("content", ""))
     commit_message = payload.get("commit_message")
@@ -753,7 +803,7 @@ async def reset_live_repo(
     payload: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Reset the live Git workspace to the clean baseline commit."""
-    _assert_unsafe_dev_routes_enabled()
+    _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
     restore = bool((payload or {}).get("restore_demo_app_files", True))
     return reset_live_workspace(restore_demo_app_files=restore)
 

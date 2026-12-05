@@ -279,6 +279,24 @@ def run_smoke(
 
         mut_headers = {"X-CSRF-Token": csrf_token} if csrf_token else {}
 
+        # 5b. GET /api/sandbox/artifacts
+        t0 = time.perf_counter()
+        try:
+            r_art = client.get("/api/sandbox/artifacts")
+            art_body = r_art.json() if r_art.content else {}
+            ok = r_art.status_code == 200 and isinstance(art_body.get("artifacts"), list) and len(art_body.get("artifacts", [])) >= 2
+            record(
+                "sandbox_artifacts",
+                ok,
+                t0,
+                {
+                    "http_status": r_art.status_code,
+                    "artifacts_count": len(art_body.get("artifacts", [])) if isinstance(art_body.get("artifacts"), list) else 0,
+                },
+            )
+        except Exception as exc:
+            record("sandbox_artifacts", False, t0, {"error": f"{type(exc).__name__}: {exc}"})
+
         # 6. POST /api/sandbox/transactions (early_morning_ist failing)
         t0 = time.perf_counter()
         incident_id = ""

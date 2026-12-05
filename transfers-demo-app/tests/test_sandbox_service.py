@@ -362,3 +362,20 @@ def test_artifact_modules_fee_idempotency_sms_and_legacy_endpoint(sandbox_client
     legacy_get = sandbox_client.get(f"/api/transfers/{legacy_id}")
     assert legacy_get.status_code == 200
     assert legacy_get.json()["transfer_id"] == legacy_id
+
+    # Tenant-scoped COMPLETED log query must return the COMPLETED log entry for that tenant
+    scoped_tx = sandbox_client.post(
+        "/api/sandbox/transactions",
+        json={
+            "tenant_id": "tenant-logs-check",
+            "amount_minor": 4500000,
+            "transfer_type": "same_day",
+            "clock_case": "midday_ist",
+            "idempotency_key": "idem-log-scope-1",
+        },
+    )
+    assert scoped_tx.status_code == 200
+    assert scoped_tx.json()["status"] == "COMPLETED"
+    logs_r = sandbox_client.get("/api/logs", params={"tenant_id": "tenant-logs-check", "trace_id": scoped_tx.json()["trace_id"]})
+    assert logs_r.status_code == 200
+    assert any("COMPLETED" in entry.get("message", "") for entry in logs_r.json().get("logs", []))

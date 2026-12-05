@@ -64,6 +64,8 @@ Thumbs.db
 scratch/
 data/live/
 data/clientrepo/.git/
+transfers-demo-app/data/
+sandbox_logs.jsonl
 audit_chain.json
 *.db
 *.db-shm

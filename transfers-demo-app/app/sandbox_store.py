@@ -201,17 +201,37 @@ def _compute_artifact_hashes(bundle: ArtifactBundle) -> tuple[str, str, dict[str
     return runtime_sha, artifact_digest, files_meta
 
 
-def get_revision_info(artifact_id: Optional[str] = None) -> dict[str, Any]:
+def _state_scope(tenant_id: Optional[str]) -> str:
+    clean = (tenant_id or "").strip()
+    return clean if clean else "default"
+
+
+def _expected_fee_minor(amount_minor: int, tier: str) -> int:
+    from decimal import Decimal, ROUND_HALF_UP
+
+    rate = Decimal("0.02") if str(tier).strip().lower() == "express" else Decimal("0.0125")
+    return int((Decimal(amount_minor) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def get_revision_info(
+    artifact_id: Optional[str] = None,
+    *,
+    tenant_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
     """Return attested revision metadata and source files for the specified or active artifact."""
-    active_id = get_active_artifact_id()
+    active_id = get_active_artifact_id(db_path=db_path, tenant_id=tenant_id)
     target_id = (artifact_id or active_id).strip().lower()
     if target_id not in _ARTIFACTS:
         raise ValueError(f"Unknown artifact_id '{artifact_id}'; expected 'bad' or 'fixed'")
     bundle = _ARTIFACTS[target_id]
     runtime_sha, artifact_digest, files_meta = _compute_artifact_hashes(bundle)
+    staged_op_id = get_last_staged_operation_id(db_path=db_path, tenant_id=tenant_id)
     return {
         "artifact_id": target_id,
         "active_artifact_id": active_id,
+        "staged_operation_id": staged_op_id,
+        "tenant_scope": _state_scope(tenant_id),
         "runtime_sha": runtime_sha,
         "artifact_digest": artifact_digest,
         "service": settings.app_name,
@@ -284,16 +304,21 @@ def _connect_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def get_active_artifact_id(db_path: Optional[Path] = None) -> str:
-    """Read or initialize active artifact ID in persistent SQLite sandbox_state."""
+def get_active_artifact_id(
+    db_path: Optional[Path] = None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> str:
+    """Read or initialize active artifact ID in persistent SQLite sandbox_state (per tenant scope)."""
     target_db = db_path or get_sqlite_path()
+    state_key = f"active_artifact_id:{_state_scope(tenant_id)}"
     with _STORE_LOCK:
         conn = _connect_sqlite(target_db)
         try:
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute(
                 "SELECT value FROM sandbox_state WHERE key = ?",
-                ("active_artifact_id",),
+                (state_key,),
             ).fetchone()
             if row and row["value"] in _ARTIFACTS:
                 conn.execute("COMMIT;")
@@ -302,7 +327,7 @@ def get_active_artifact_id(db_path: Optional[Path] = None) -> str:
             now_iso = _utc_now_iso()
             conn.execute(
                 "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
-                ("active_artifact_id", default_id, now_iso),
+                (state_key, default_id, now_iso),
             )
             conn.execute("COMMIT;")
             return default_id
@@ -313,18 +338,42 @@ def get_active_artifact_id(db_path: Optional[Path] = None) -> str:
             conn.close()
 
 
+def get_last_staged_operation_id(
+    db_path: Optional[Path] = None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> Optional[str]:
+    """Read the last staged operation_id for a tenant scope (or None)."""
+    target_db = db_path or get_sqlite_path()
+    op_key = f"last_staged_operation_id:{_state_scope(tenant_id)}"
+    with _STORE_LOCK:
+        conn = _connect_sqlite(target_db)
+        try:
+            row = conn.execute(
+                "SELECT value FROM sandbox_state WHERE key = ?",
+                (op_key,),
+            ).fetchone()
+            return str(row["value"]) if row and row["value"] else None
+        finally:
+            conn.close()
+
+
 def stage_artifact_in_store(
     artifact_id: str,
     operation_id: str,
     *,
+    tenant_id: Optional[str] = None,
     db_path: Optional[Path] = None,
     logs_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Persistently switch active sandbox artifact in SQLite and record audit log."""
+    """Persistently switch active sandbox artifact in SQLite for a tenant scope and record audit log."""
     norm_id = artifact_id.strip().lower()
     if norm_id not in _ARTIFACTS:
         raise ValueError(f"Unsupported artifact_id '{artifact_id}'")
     target_db = db_path or get_sqlite_path()
+    scope = _state_scope(tenant_id)
+    state_key = f"active_artifact_id:{scope}"
+    op_key = f"last_staged_operation_id:{scope}"
     now_iso = _utc_now_iso()
 
     with _STORE_LOCK:
@@ -333,16 +382,16 @@ def stage_artifact_in_store(
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute(
                 "SELECT value FROM sandbox_state WHERE key = ?",
-                ("active_artifact_id",),
+                (state_key,),
             ).fetchone()
             previous = str(row["value"]) if row and row["value"] in _ARTIFACTS else get_default_artifact()
             conn.execute(
                 "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
-                ("active_artifact_id", norm_id, now_iso),
+                (state_key, norm_id, now_iso),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
-                ("last_staged_operation_id", operation_id, now_iso),
+                (op_key, operation_id, now_iso),
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -362,6 +411,7 @@ def stage_artifact_in_store(
         ),
         artifact_id=norm_id,
         runtime_sha=runtime_sha,
+        tenant_id=scope,
         logs_path=logs_path,
     )
     return {
@@ -370,6 +420,7 @@ def stage_artifact_in_store(
         "previous_artifact_id": previous,
         "runtime_sha": runtime_sha,
         "operation_id": operation_id,
+        "tenant_scope": scope,
         "staged_at": now_iso,
     }
 
@@ -383,6 +434,7 @@ def append_sandbox_log(
     transfer_id: Optional[str] = None,
     artifact_id: Optional[str] = None,
     runtime_sha: Optional[str] = None,
+    tenant_id: Optional[str] = None,
     extra: Optional[dict[str, Any]] = None,
     extra_secrets: Optional[list[str]] = None,
     logs_path: Optional[Path] = None,
@@ -398,6 +450,8 @@ def append_sandbox_log(
         "trace_id": trace_id,
         "message": redacted_msg,
     }
+    if tenant_id:
+        entry["tenant_id"] = tenant_id
     if transfer_id:
         entry["transfer_id"] = transfer_id
     if artifact_id:
@@ -422,10 +476,11 @@ def query_sandbox_logs(
     *,
     trace_id: Optional[str] = None,
     level: Optional[str] = None,
+    tenant_id: Optional[str] = None,
     limit: int = 50,
     logs_path: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Read structured JSONL logs newest-first with optional trace_id and level filters."""
+    """Read structured JSONL logs newest-first with optional tenant, trace_id, and level filters."""
     target_logs = logs_path or get_logs_path()
     if not target_logs.exists():
         return []
@@ -441,6 +496,8 @@ def query_sandbox_logs(
         try:
             item = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if tenant_id and item.get("tenant_id") != tenant_id:
             continue
         if trace_id:
             clean_trace = trace_id.replace("trace-", "")
@@ -543,7 +600,7 @@ def execute_sandbox_transaction(
     if force_artifact_id is not None:
         artifact_id = force_artifact_id
     else:
-        artifact_id = get_active_artifact_id(db_path=target_db)
+        artifact_id = get_active_artifact_id(db_path=target_db, tenant_id=req.tenant_id)
         if req.artifact_id is not None and req.artifact_id != artifact_id:
             raise ArtifactNotStagedError(
                 f"Requested artifact '{req.artifact_id}' is not staged; active artifact is '{artifact_id}'"
@@ -561,6 +618,7 @@ def execute_sandbox_transaction(
     computed_fee_inr = round(computed_fee_minor / 100.0, 2)
     sensitive_inputs = [req.sender_account, req.beneficiary_account]
     extracted_key = bundle.idempotency.extract_idempotency_key(headers, key=req.idempotency_key)
+    scoped_idem_key = f"{_state_scope(req.tenant_id)}::{extracted_key}" if extracted_key else None
     log_ids: list[str] = []
 
     if persist:
@@ -571,6 +629,7 @@ def execute_sandbox_transaction(
             transfer_id=transfer_id,
             artifact_id=artifact_id,
             runtime_sha=runtime_sha,
+            tenant_id=_state_scope(req.tenant_id),
             message=(
                 f"POST /api/sandbox/transactions transfer_id={transfer_id} amount_minor={req.amount_minor} "
                 f"tier={req.tier} type={req.transfer_type} clock_utc={clock_utc_iso} "
@@ -591,7 +650,7 @@ def execute_sandbox_transaction(
 
     try:
         # 1. Atomic Idempotency Reservation + Validation
-        if extracted_key:
+        if extracted_key and scoped_idem_key:
             existing_keys: set[str] = set()
             if persist:
                 with _STORE_LOCK:
@@ -600,7 +659,7 @@ def execute_sandbox_transaction(
                         conn.execute("BEGIN IMMEDIATE;")
                         row = conn.execute(
                             "SELECT transfer_id FROM idempotency_keys WHERE idempotency_key = ?",
-                            (extracted_key,),
+                            (scoped_idem_key,),
                         ).fetchone()
                         if row is not None:
                             existing_keys.add(extracted_key)
@@ -609,7 +668,7 @@ def execute_sandbox_transaction(
                             conn.execute(
                                 "INSERT INTO idempotency_keys(idempotency_key, transfer_id, trace_id, status, created_at) "
                                 "VALUES (?, ?, ?, ?, ?)",
-                                (extracted_key, transfer_id, trace_id, "RESERVED", now_iso),
+                                (scoped_idem_key, transfer_id, trace_id, "RESERVED", now_iso),
                             )
                             conn.execute("COMMIT;")
                             reserved_key = True
@@ -646,6 +705,7 @@ def execute_sandbox_transaction(
                 transfer_id=transfer_id,
                 artifact_id=artifact_id,
                 runtime_sha=runtime_sha,
+                tenant_id=_state_scope(req.tenant_id),
                 message=(
                     f"Transfer {transfer_id} COMPLETED on artifact={artifact_id}: "
                     f"amount_minor={req.amount_minor} fee_minor={computed_fee_minor} "
@@ -706,6 +766,7 @@ def execute_sandbox_transaction(
                 transfer_id=transfer_id,
                 artifact_id=artifact_id,
                 runtime_sha=runtime_sha,
+                tenant_id=_state_scope(req.tenant_id),
                 message=(
                     f"{exc_name} on {transfer_id} in {culprit_file}:{culprit_line} ({func_name}): "
                     f"{safe_err_msg} [clock_utc={clock_utc_iso}, clock_ist={clock_ist_iso}]"
@@ -792,10 +853,10 @@ def execute_sandbox_transaction(
                         now_iso,
                     ),
                 )
-                if reserved_key and extracted_key:
+                if reserved_key and scoped_idem_key:
                     conn.execute(
                         "UPDATE idempotency_keys SET status = ? WHERE idempotency_key = ?",
-                        (result.status, extracted_key),
+                        (result.status, scoped_idem_key),
                     )
                 conn.execute("COMMIT;")
             except Exception:
@@ -872,8 +933,19 @@ def run_sandbox_regression(
     )
     ledger_record = get_sandbox_transaction(after_res.transfer_id, db_path=target_db) or after_res.model_dump()
 
-    same_input_verified = (before_res.ok is False) and (after_res.ok is True)
-    passed = bool(pytest_passed and same_input_verified and after_res.ok)
+    same_input_verified = False
+    before_fee_anomaly = (
+        before_res.transfer_type in {"same_day", "standard"}
+        and before_res.fee_minor != _expected_fee_minor(before_res.amount_minor, before_res.tier)
+    )
+    after_fee_ok = (
+        after_res.transfer_type not in {"same_day", "standard"}
+        or after_res.fee_minor == _expected_fee_minor(after_res.amount_minor, after_res.tier)
+    )
+    before_failed = (before_res.ok is False) or before_fee_anomaly
+    after_passed = (after_res.ok is True) and after_fee_ok
+    same_input_verified = bool(before_failed and after_passed)
+    passed = bool(pytest_passed and same_input_verified)
     return SandboxRegressionResult(
         passed=passed,
         artifact_id=after_res.artifact_id,

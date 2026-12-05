@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -13,6 +14,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.types import Receive, Scope, Send
+
+from api.ratelimit import limiter
 
 from causecall.action_service import ActionGateError, ActionService, resolve_default_sandbox_client
 from causecall.auth import (
@@ -154,7 +157,12 @@ class _MCPDelegateResponse(Response):
 # Session & Auth
 # ---------------------------------------------------------------------------
 
+def _session_rate_limit_value() -> str:
+    return "300/minute" if os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local" else "30/minute"
+
+
 @router.post("/api/demo/session", response_model=DemoSessionInfo)
+@limiter.limit(_session_rate_limit_value)
 async def create_session_route(
     request: Request,
     response: Response,
@@ -199,11 +207,13 @@ async def run_sandbox_transaction(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Sandbox execution failed: {exc}") from exc
 
-    # Fee calculation anomaly check on standard/express transfers when ok=True or actual failure
+    # Fee calculation anomaly check matching Decimal ROUND_HALF_UP fixed arithmetic
     fee_anomaly = False
     if tx_res.ok and scoped_req.transfer_type in {"same_day", "standard"}:
-        rate_num = 200 if scoped_req.tier == "express" else 125
-        expected_fee = (scoped_req.amount_minor * rate_num + 5000) // 10000
+        from decimal import Decimal, ROUND_HALF_UP
+
+        rate = Decimal("0.02") if scoped_req.tier == "express" else Decimal("0.0125")
+        expected_fee = int((Decimal(scoped_req.amount_minor) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         if abs(tx_res.fee_minor - expected_fee) >= 1:
             fee_anomaly = True
 
@@ -226,12 +236,37 @@ async def run_sandbox_transaction(
             session.tenant_id, tx_res.trace_id, signature
         )
         if existing is not None:
-            store.update_incident_cas(
-                session.tenant_id,
-                existing.incident_id,
-                existing.revision,
-                {"last_transaction": tx_snapshot},
-            )
+            if existing.status == IncidentStatus.AWAITING_APPROVAL:
+                superseded = store.supersede_pending_proposals(
+                    session.tenant_id, existing.incident_id, "new_sandbox_failure_snapshot"
+                )
+                if superseded > 0:
+                    _EVENT_BUS.publish(
+                        f"{session.tenant_id}:{existing.incident_id}",
+                        store.append_event(
+                            session.tenant_id,
+                            existing.incident_id,
+                            EventType.PROPOSAL_INVALIDATED.value,
+                            existing.revision,
+                            {"reason": "Superseded by newer sandbox transaction failure", "count": superseded},
+                        ),
+                    )
+            try:
+                store.update_incident_cas(
+                    session.tenant_id,
+                    existing.incident_id,
+                    existing.revision,
+                    {
+                        "last_transaction": tx_snapshot,
+                        **(
+                            {"status": IncidentStatus.ROOT_CAUSE_VERIFIED.value}
+                            if existing.status == IncidentStatus.AWAITING_APPROVAL
+                            else {}
+                        ),
+                    },
+                )
+            except StoreError as exc:
+                _raise_mapped(exc)
             return tx_res.model_copy(update={"incident_id": existing.incident_id, "deduplicated": True})
 
         now_iso = _utc_now_iso()
@@ -277,12 +312,16 @@ async def run_sandbox_transaction(
 async def list_sandbox_artifacts(request: Request) -> dict[str, Any]:
     """Return bad/fixed sandbox revision metadata and provider readiness."""
     store = _get_store(request)
-    authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+    session = authenticate_request(request, store, require_csrf=False, require_reviewer=False)
     sandbox = _get_sandbox(request)
     try:
         health = await sandbox.health()
-        bad_rev = await sandbox.get_revision("bad")
-        fixed_rev = await sandbox.get_revision("fixed")
+        try:
+            bad_rev = await sandbox.get_revision("bad", tenant_id=session.tenant_id)
+            fixed_rev = await sandbox.get_revision("fixed", tenant_id=session.tenant_id)
+        except TypeError:
+            bad_rev = await sandbox.get_revision("bad")
+            fixed_rev = await sandbox.get_revision("fixed")
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Sandbox unavailable: {exc}") from exc
     return {
@@ -300,11 +339,15 @@ async def get_sandbox_revision_route(
 ) -> dict[str, Any]:
     """Return active or requested sandbox artifact revision metadata for the UI."""
     store = _get_store(request)
-    authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+    session = authenticate_request(request, store, require_csrf=False, require_reviewer=False)
     sandbox = _get_sandbox(request)
     try:
-        rev = await sandbox.get_revision(artifact_id)
-        fixed_rev = await sandbox.get_revision("fixed")
+        try:
+            rev = await sandbox.get_revision(artifact_id, tenant_id=session.tenant_id)
+            fixed_rev = await sandbox.get_revision("fixed", tenant_id=session.tenant_id)
+        except TypeError:
+            rev = await sandbox.get_revision(artifact_id)
+            fixed_rev = await sandbox.get_revision("fixed")
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Sandbox unavailable: {exc}") from exc
     return {
@@ -581,7 +624,7 @@ async def reconcile_operation_route(request: Request, operation_id: str) -> Oper
         return op
     action_svc = _get_action_service(request, store)
     try:
-        return await action_svc.execute_operation(session.tenant_id, operation_id)
+        return await action_svc.reconcile_operation(session.tenant_id, operation_id)
     except Exception as exc:
         _raise_mapped(exc)
         raise
@@ -732,11 +775,4 @@ async def get_incident_handover_route(request: Request, incident_id: str) -> dic
 async def mcp_streamable_http_endpoint(request: Request) -> Response:
     """Delegate Streamable HTTP MCP traffic to the authenticated MCPServer ASGI app."""
     mcp_app = get_mcp_asgi_app()
-    # Respect app.state overrides if Lead/tests provided custom store/sandbox
-    store = getattr(request.app.state, "causecall_store", None)
-    sandbox = getattr(request.app.state, "sandbox_client", None)
-    if store is not None or sandbox is not None:
-        mcp_app._registry = ToolRegistry(store=store, sandbox_client=sandbox)
-        if store is not None:
-            mcp_app._store_getter = lambda: store
     return _MCPDelegateResponse(mcp_app)

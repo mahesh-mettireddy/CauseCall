@@ -42,16 +42,16 @@ def _b64url_decode(data: str) -> bytes:
 
 
 def get_session_secret() -> str:
-    """Return HMAC signing key from env, or an ephemeral per-process secret."""
+    """Return HMAC signing key from env; fail closed outside local mode if unset."""
     global _EPHEMERAL_SECRET
     configured = os.getenv("CAUSECALL_SESSION_SECRET", "").strip()
     if configured:
         return configured
+    mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
+    if mode != "local":
+        raise RuntimeError("CAUSECALL_SESSION_SECRET must be explicitly configured outside local mode")
     if _EPHEMERAL_SECRET is None:
         _EPHEMERAL_SECRET = secrets.token_urlsafe(32)
-        mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
-        if mode != "local":
-            logger.warning("CAUSECALL_SESSION_SECRET not set in non-local mode; using ephemeral secret")
     return _EPHEMERAL_SECRET
 
 
@@ -68,24 +68,46 @@ def get_allowed_origins() -> list[str]:
     return origins
 
 
+def _is_same_origin(normalized_origin: str, request_like: Any) -> bool:
+    """Return True when Origin matches the request's own HTTP/HTTPS scheme and Host header."""
+    headers = getattr(request_like, "headers", None)
+    url = getattr(request_like, "url", None)
+    if headers is None or url is None:
+        return False
+    host = (headers.get("host") or "").strip().lower()
+    if not host or "," in host or any(ch.isspace() for ch in host):
+        return False
+    raw_scheme = (getattr(url, "scheme", "") or "").strip().lower()
+    if raw_scheme in ("https", "wss"):
+        scheme = "https"
+    elif raw_scheme in ("http", "ws"):
+        scheme = "http"
+    else:
+        return False
+    return normalized_origin == f"{scheme}://{host}"
+
+
 def validate_origin(request: Request) -> None:
-    """Enforce strict Origin allowlist when an Origin header is present."""
+    """Enforce strict Origin allowlist (or exact same-origin) when Origin header is present."""
     origin = request.headers.get("origin")
     if not origin:
         return
     normalized = origin.strip().rstrip("/").lower()
     allowed = get_allowed_origins()
-    if normalized not in allowed:
+    if normalized not in allowed and not _is_same_origin(normalized, request):
         logger.warning("Blocked request from disallowed origin: %s", normalized)
         raise HTTPException(status_code=403, detail="Origin not allowed")
 
 
-def validate_websocket_origin(origin: Optional[str]) -> bool:
-    """Validate WebSocket Origin header against CAUSECALL_CORS_ORIGINS."""
-    if not origin:
-        return os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
+def validate_websocket_origin(origin: Optional[str], websocket: Any = None) -> bool:
+    """Validate required WebSocket Origin header against CAUSECALL_CORS_ORIGINS or same-origin."""
+    if not origin or not origin.strip():
+        return False
     normalized = origin.strip().rstrip("/").lower()
-    return normalized in get_allowed_origins()
+    allowed = get_allowed_origins()
+    if normalized in allowed:
+        return True
+    return websocket is not None and _is_same_origin(normalized, websocket)
 
 
 def sign_session_token(session: DemoSessionInfo) -> str:

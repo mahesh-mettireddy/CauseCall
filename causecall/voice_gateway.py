@@ -100,7 +100,7 @@ _EDIT_PATTERNS = (
     re.compile(r"\binstead\b", re.I),
 )
 _CONFIRM_VERB_RE = re.compile(
-    r"\b(?:confirm|approve|authorize|authorise|execute|proceed)\b",
+    r"\b(?:confirm|confirmed|approve|approved)\b",
     re.I,
 )
 _ID_TOKEN_RE = re.compile(r"\b(?:chg|prop|chal)[-_][a-z0-9]+\b", re.I)
@@ -123,6 +123,25 @@ def scrub_text(text: str, *, max_chars: int = 4000) -> tuple[str, int]:
     return res.scrubbed_text, res.total_masked
 
 
+_ID_KEY_FIELDS = {
+    "operation_id",
+    "proposal_id",
+    "incident_id",
+    "approval_id",
+    "receipt_id",
+    "challenge_id",
+    "tenant_id",
+    "actor_id",
+    "session_id",
+    "trace_id",
+    "transfer_id",
+    "external_id",
+    "request_marker",
+    "canonical_hash",
+    "challenge_hash",
+}
+
+
 def scrub_payload(obj: Any) -> Any:
     """Recursively scrub strings in dict/list structures for safe egress/logging."""
     if isinstance(obj, str):
@@ -132,13 +151,17 @@ def scrub_payload(obj: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in obj.items():
             key_s = str(k)
-            if any(s in key_s.lower() for s in ("secret", "token", "password", "api_key", "audio")):
-                if key_s.lower() in {"token_map_hash", "csrf_token"}:
-                    out[key_s] = "[REDACTED]"
-                elif "audio" in key_s.lower() and isinstance(v, (bytes, bytearray)):
-                    out[key_s] = f"[{len(v)} audio bytes omitted]"
-                else:
-                    out[key_s] = "[REDACTED]" if "secret" in key_s.lower() or "password" in key_s.lower() or "api_key" in key_s.lower() else scrub_payload(v)
+            key_lower = key_s.lower()
+            if key_lower in {"token_map_hash", "csrf_token"} or any(
+                s in key_lower for s in ("secret", "password", "api_key", "authorization")
+            ):
+                out[key_s] = "[REDACTED]"
+            elif "audio" in key_lower and isinstance(v, (bytes, bytearray)):
+                out[key_s] = f"[{len(v)} audio bytes omitted]"
+            elif "token" in key_lower and isinstance(v, str):
+                out[key_s] = "[REDACTED]"
+            elif key_lower in _ID_KEY_FIELDS and isinstance(v, str) and len(v) <= 128:
+                out[key_s] = v
             else:
                 out[key_s] = scrub_payload(v)
         return out
@@ -390,7 +413,7 @@ def parse_confirmation_speech(
       1. Zero ambiguity/hedging words ('maybe', 'wait', 'not sure', '?', etc.)
       2. Zero rejection or edit markers
       3. Non-expired challenge
-      4. Explicit confirmation verb ('confirm', 'approve', 'authorize', 'execute', 'proceed')
+      4. Explicit confirmation verb ('confirm', 'confirmed', 'approve', 'approved')
       5. Explicit ID matching active challenge_id or active proposal_id (with no conflicting ID)
     """
     scrubbed, _ = scrub_text(transcript or "", max_chars=500)
@@ -800,13 +823,6 @@ async def _default_propose_action(
     if not incident_id:
         raise ValueError("incident_id is required for propose_action.")
 
-    inc_rev = int(args.get("expected_incident_revision") or 1)
-    if deps.state_store is not None:
-        inc = deps.state_store.get_incident(tenant_id, incident_id)
-        if inc is None:
-            raise ValueError(f"Incident {incident_id} not found in tenant scope.")
-        inc_rev = inc.revision
-
     raw_kind = str(args.get("action_kind") or ActionKind.COMPOSITE_REMEDIATION.value)
     try:
         action_kind = ActionKind(raw_kind)
@@ -814,12 +830,53 @@ async def _default_propose_action(
         action_kind = ActionKind.COMPOSITE_REMEDIATION
 
     severity = str(args.get("severity") or "P2")
-    assignee = str(args.get("assignee") or "oncall-sre")
-    title = str(args.get("title") or f"Remediate incident {incident_id}")[:200]
-    description = str(args.get("description") or "Verified incident remediation draft.")[:2000]
-    target_repo = str(args.get("target_repo") or os.getenv("GITHUB_REPO", "mahesh-mettireddy/causecall"))
-    target_jira = str(args.get("target_jira_project") or os.getenv("JIRA_PROJECT", "CAUSE"))
+    if severity not in {"P1", "P2", "P3", "P4"}:
+        severity = "P2"
+    assignee = scrub_text(str(args.get("assignee") or "oncall-sre"), max_chars=128)[0]
+    title = scrub_text(str(args.get("title") or f"Remediate incident {incident_id}"), max_chars=200)[0]
+    description = scrub_text(str(args.get("description") or "Verified incident remediation draft."), max_chars=2000)[0]
+    target_repo = str(
+        args.get("target_repo")
+        or os.getenv("GITHUB_SANDBOX_REPO")
+        or os.getenv("GITHUB_REPO")
+        or "mahesh-mettireddy/causecall"
+    ).strip()
+    target_jira = str(
+        args.get("target_jira_project") or os.getenv("JIRA_PROJECT") or "CAUSE"
+    ).strip().upper()
 
+    if deps.state_store is not None:
+        from causecall.action_service import ActionService
+        from causecall.contracts import ProposalCreateRequest
+        from engine.schemas import Severity as SchemaSeverity
+
+        inc = deps.state_store.get_incident(tenant_id, incident_id)
+        if inc is None:
+            raise ValueError(f"Incident {incident_id} not found in tenant scope.")
+        session = deps.state_store.get_session(session_id)
+        if session is None or session.tenant_id != tenant_id or session.role != "reviewer":
+            raise PermissionError("Active reviewer session required to draft governed proposals.")
+        req_rev = int(args.get("expected_incident_revision") or inc.revision)
+        action_svc = ActionService(store=deps.state_store, sandbox_client=deps.sandbox_client)
+        prop = action_svc.propose(
+            session=session,
+            incident_id=incident_id,
+            req=ProposalCreateRequest(
+                action_kind=action_kind,
+                severity=SchemaSeverity(severity),
+                assignee=assignee or "oncall-sre",
+                owner_team=inc.owner_team,
+                title=title,
+                description=description,
+                target_repo=target_repo,
+                target_jira_project=target_jira,
+                expected_incident_revision=req_rev,
+            ),
+        )
+        return prop.model_dump(mode="json")
+
+    # Isolated stateless unit-test fallback (no durable store mounted)
+    inc_rev = int(args.get("expected_incident_revision") or 1)
     canonical_payload = {
         "incident_id": incident_id,
         "action_kind": action_kind.value,
@@ -850,7 +907,6 @@ async def _default_propose_action(
         expires_at=expires_at,
     )
     challenge_hash = hashlib.sha256(f"{challenge_id}:{canonical_hash}".encode("utf-8")).hexdigest()
-
     proposal = ProposalRecord(
         proposal_id=proposal_id,
         incident_id=incident_id,
@@ -872,10 +928,6 @@ async def _default_propose_action(
     )
     rb = emit_proposal_readback(proposal)
     proposal.readback_text = rb["readback_text"]
-
-    if deps.state_store is not None:
-        proposal = deps.state_store.create_proposal(proposal)
-
     return proposal.model_dump(mode="json")
 
 
@@ -936,6 +988,7 @@ class GeminiLiveSessionBridge:
         self._live_session: Any = None
         self._recv_task: Optional[asyncio.Task[None]] = None
         self._closed: bool = False
+        self._readback_invalidated: bool = False
         self._state_lock = asyncio.Lock()
 
     def _enqueue_nowait(self, item: dict[str, Any] | OutboundAudioFrame | None) -> None:
@@ -1110,6 +1163,7 @@ class GeminiLiveSessionBridge:
             # If a proposal readback was actively awaiting voice confirmation and user interrupted,
             # require fresh readback before accepting confirmation (committed ops are never rolled back).
             if self.pending_proposal and self.state == VoiceState.AWAITING_APPROVAL:
+                self._readback_invalidated = True
                 self._enqueue_nowait({
                     "type": "proposal_readback_invalidated",
                     "proposal_id": self.pending_proposal.get("proposal_id"),
@@ -1125,11 +1179,13 @@ class GeminiLiveSessionBridge:
         """Attach or clear an active canonical proposal and emit deterministic readback."""
         if proposal is None:
             self.pending_proposal = None
+            self._readback_invalidated = False
             if self.native_live and not self._closed:
                 self._emit_state(VoiceState.LISTENING)
             return None
         rb = emit_proposal_readback(proposal, turn_generation=self.turn_generation)
         self.pending_proposal = rb
+        self._readback_invalidated = False
         self._enqueue_nowait(rb)
         self._emit_state(VoiceState.AWAITING_APPROVAL)
         return rb
@@ -1144,6 +1200,26 @@ class GeminiLiveSessionBridge:
                 reason="No active proposal awaiting approval.",
                 scrubbed_transcript=scrub_text(transcript)[0],
             )
+        if self._readback_invalidated:
+            res = ConfirmationParseResult(
+                accepted=False,
+                intent="ambiguous",
+                clarification_required=True,
+                reason="Proposal readback was interrupted; request fresh readback before confirming.",
+                scrubbed_transcript=scrub_text(transcript)[0],
+            )
+            self._enqueue_nowait({
+                "type": "confirmation_result",
+                "accepted": False,
+                "intent": "ambiguous",
+                "clarification_required": True,
+                "proposal_id": self.pending_proposal.get("proposal_id"),
+                "challenge_id": self.pending_proposal.get("challenge_id"),
+                "reason": res.reason,
+                "transcript": res.scrubbed_transcript,
+                "turn_generation": self.turn_generation,
+            })
+            return res
         expires_at = str(self.pending_proposal.get("expires_at") or "")
         expired = False
         if expires_at:

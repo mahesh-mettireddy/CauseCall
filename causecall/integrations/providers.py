@@ -23,10 +23,12 @@ logger = logging.getLogger("causecall.integrations.providers")
 
 _ALLOWLISTED_REMEDIATION_PATHS = {
     "transfers-demo-app/app/transfers/cutoff.py",
+    "transfers-demo-app/app/transfers/idempotency.py",
     "transfers-demo-app/app/limits/daily_limit.py",
     "transfers-demo-app/app/fees/calculator.py",
     "transfers-demo-app/app/notifications/sms.py",
     "app/transfers/cutoff.py",
+    "app/transfers/idempotency.py",
     "app/limits/daily_limit.py",
     "app/fees/calculator.py",
     "app/notifications/sms.py",
@@ -546,6 +548,32 @@ class JiraProvider:
         return resp
 
     @staticmethod
+    def _adf_to_text(desc: Any) -> str:
+        if desc is None:
+            return ""
+        if isinstance(desc, str):
+            return desc
+        parts: list[str] = []
+        if isinstance(desc, dict):
+            if "text" in desc:
+                parts.append(str(desc["text"]))
+            for child in desc.get("content") or []:
+                parts.append(JiraProvider._adf_to_text(child))
+        elif isinstance(desc, list):
+            for item in desc:
+                parts.append(JiraProvider._adf_to_text(item))
+        return "\n".join(p for p in parts if p)
+
+    @classmethod
+    def _verify_marker_on_issue_get(cls, issue_data: dict[str, Any], request_marker: str) -> None:
+        fields = issue_data.get("fields") or {}
+        desc_text = cls._adf_to_text(fields.get("description"))
+        if desc_text and f"CauseCall-Marker: {request_marker}" not in desc_text and request_marker not in desc_text:
+            raise ProviderUncertainError(
+                f"Jira GET readback for {issue_data.get('key')} failed full request_marker verification"
+            )
+
+    @staticmethod
     def _adf_description(text: str, marker: str) -> dict[str, Any]:
         return {
             "type": "doc",
@@ -606,6 +634,7 @@ class JiraProvider:
         if get_resp.status_code != 200:
             raise ProviderUncertainError(f"Jira GET {issue_key} readback failed ({get_resp.status_code})")
         data = get_resp.json()
+        self._verify_marker_on_issue_get(data, request_marker)
         return ProviderResult(
             provider="jira_ticket",
             external_id=str(data.get("key") or issue_key),
@@ -679,6 +708,7 @@ class JiraProvider:
         verified = get_resp.json()
         if str(verified.get("key") or "") != issue_key:
             raise ProviderUncertainError(f"Jira GET readback key mismatch for {issue_key}")
+        self._verify_marker_on_issue_get(verified, request_marker)
 
         return ProviderResult(
             provider="jira_ticket",

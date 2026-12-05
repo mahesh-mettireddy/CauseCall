@@ -228,10 +228,18 @@ class HttpSandboxClient(SandboxClient):
             status_code=resp.status_code,
         )
 
-    async def query_logs(self, *, trace_id: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
+    async def query_logs(
+        self,
+        *,
+        trace_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"limit": limit}
         if trace_id:
             params["trace_id"] = trace_id
+        if tenant_id:
+            params["tenant_id"] = tenant_id
         resp = await self._request("GET", "/api/logs", params=params)
         if resp.status_code != 200:
             raise SandboxClientError(
@@ -259,9 +267,18 @@ class HttpSandboxClient(SandboxClient):
             raise SandboxClientError("Sandbox transaction record had non-object JSON", status_code=resp.status_code)
         return data
 
-    async def get_revision(self, artifact_id: Optional[str] = "bad") -> dict[str, Any]:
-        params = {"artifact_id": artifact_id} if artifact_id is not None else None
-        resp = await self._request("GET", "/api/revision", params=params)
+    async def get_revision(
+        self,
+        artifact_id: Optional[str] = "bad",
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if artifact_id is not None:
+            params["artifact_id"] = artifact_id
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        resp = await self._request("GET", "/api/revision", params=params or None)
         if resp.status_code != 200:
             raise SandboxClientError(
                 f"Sandbox get_revision failed with HTTP {resp.status_code}",
@@ -292,11 +309,20 @@ class HttpSandboxClient(SandboxClient):
         data = self._decode_json(resp, "run_regression")
         return SandboxRegressionResult.model_validate(data)
 
-    async def stage_artifact(self, artifact_id: str, operation_id: str) -> dict[str, Any]:
+    async def stage_artifact(
+        self,
+        artifact_id: str,
+        operation_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"artifact_id": artifact_id, "operation_id": operation_id}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
         resp = await self._request(
             "POST",
             "/api/artifacts/stage",
-            json_body={"artifact_id": artifact_id, "operation_id": operation_id},
+            json_body=body,
         )
         if resp.status_code != 200:
             data = None

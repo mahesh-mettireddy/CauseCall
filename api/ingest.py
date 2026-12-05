@@ -10,11 +10,14 @@ Enforces 2 MB size limit, extension/MIME allowlist, and auto-scrubs PII.
 from __future__ import annotations
 
 import logging
+import os
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
 from api.ratelimit import limiter
+from causecall.auth import authenticate_request
+from causecall.store import get_state_store
 from engine.ingest import ALLOWED_EXTENSIONS, ingest_file
 
 logger = logging.getLogger("triagepilot.api.ingest")
@@ -46,15 +49,26 @@ async def upload_attachment(
     Supported types: .pdf, .md, .txt, .log, .json, .csv (max 2 MB).
     Returns scrubbed content with PII masked — raw content never stored.
     """
-    filename = (file.filename or "upload.txt").strip()
-    content = await file.read()
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=True, require_reviewer=True)
 
-    if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File exceeds 2 MB limit ({len(content):,} bytes). "
-                   f"Supported: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
-        )
+    filename = (file.filename or "upload.txt").strip()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds 2 MB limit (>{_MAX_UPLOAD_BYTES:,} bytes). "
+                       f"Supported: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
 
     mime = file.content_type or "application/octet-stream"
     result = ingest_file(filename, content, mime_type=mime)

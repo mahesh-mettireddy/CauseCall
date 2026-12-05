@@ -166,3 +166,4 @@ class SandboxRegressionResult(BaseModel):
 class ArtifactStageRequest(BaseModel):
     artifact_id: Literal["bad", "fixed"]
     operation_id: str = Field(..., min_length=1, max_length=128)
+    tenant_id: Optional[str] = Field(default=None, max_length=64)

@@ -26,10 +26,12 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
+from starlette.websockets import WebSocketState
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 import engine.audit as audit
+from causecall.auth import authenticate_token, validate_websocket_origin
 from causecall.contracts import DemoSessionInfo, ProposalRecord, VoiceState
 from causecall.ports import StateStore
 from causecall.voice_gateway import (
@@ -75,27 +77,7 @@ def _default_voice_quota_seconds() -> int:
         return DEFAULT_VOICE_QUOTA_SECONDS
 
 
-def _allowed_origins() -> set[str]:
-    raw = (
-        os.getenv("CAUSECALL_CORS_ORIGINS")
-        or os.getenv("TRIAGEPILOT_CORS_ORIGINS")
-        or "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173,http://127.0.0.1:8080"
-    )
-    origins: set[str] = set()
-    for part in raw.split(","):
-        norm = part.strip().rstrip("/").lower()
-        if norm == "*":
-            raise RuntimeError("CAUSECALL_CORS_ORIGINS must not contain '*' for authenticated WebSockets")
-        if norm:
-            origins.add(norm)
-    return origins
-
-
-def _is_origin_allowed(origin_header: Optional[str]) -> bool:
-    if not origin_header or not origin_header.strip():
-        return False
-    norm = origin_header.strip().rstrip("/").lower()
-    return norm in _allowed_origins()
+# Origin helper delegated to causecall.auth.validate_websocket_origin (no wildcard, same-origin safe).
 
 
 def _resolve_state_store(app: Any) -> Optional[StateStore]:
@@ -110,11 +92,13 @@ def _resolve_state_store(app: Any) -> Optional[StateStore]:
         return None
 
 
+_ACTIVE_VOICE_SOCKETS: dict[str, WebSocket] = {}
+
+
 def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Optional[DemoSessionInfo]:
-    """Authenticate WebSocket using signed cookie/token first, with local session_id test fallback."""
+    """Authenticate WebSocket using signed cookie/header/Bearer, with local session_id test fallback."""
     qp = websocket.query_params
     qp_sid = (qp.get("session_id") or "").strip()
-    qp_token = (qp.get("token") or "").strip()
     cookie_token = (websocket.cookies.get("causecall_session") or "").strip()
     cookie_sid = (websocket.cookies.get("session_id") or "").strip()
     hdr_token = (websocket.headers.get("x-causecall-session-token") or "").strip()
@@ -122,11 +106,9 @@ def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Op
     auth_hdr = (websocket.headers.get("authorization") or "").strip()
     bearer_token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
 
-    signed_candidate = bearer_token or hdr_token or cookie_token or qp_token
+    signed_candidate = bearer_token or hdr_token or cookie_token
     if signed_candidate and "." in signed_candidate and store is not None:
         try:
-            from causecall.auth import authenticate_token  # type: ignore[import]
-
             session = authenticate_token(signed_candidate, store)
             if qp_sid and qp_sid != session.session_id:
                 return None
@@ -137,7 +119,7 @@ def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Op
     # Local/unit-test compatibility when raw session_id is supplied without signed cookie/token
     is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
     resolver = getattr(websocket.app.state, "voice_session_resolver", None)
-    raw_sid = qp_sid or qp_token or cookie_token or cookie_sid or hdr_sid or bearer_token
+    raw_sid = qp_sid or cookie_token or cookie_sid or hdr_sid or bearer_token
     if not raw_sid:
         return None
     if not is_local and not callable(resolver):
@@ -264,7 +246,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     """Bidirectional native audio + control WebSocket bridge."""
     # 1. Strict Origin validation before accepting WebSocket
     origin = websocket.headers.get("origin")
-    if not _is_origin_allowed(origin):
+    if not validate_websocket_origin(origin, websocket):
         logger.warning("Rejected voice WS connection from disallowed/missing origin")
         await websocket.close(code=1008)
         return
@@ -300,6 +282,12 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
+    existing_ws = _ACTIVE_VOICE_SOCKETS.get(session.session_id)
+    if existing_ws is not None and existing_ws.client_state == WebSocketState.CONNECTED:
+        await websocket.close(code=1008)
+        return
+
+    _ACTIVE_VOICE_SOCKETS[session.session_id] = websocket
     await websocket.accept()
 
     max_bytes = _max_frame_bytes()
@@ -328,6 +316,15 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     native_active = await bridge.start()
     session_started_mono = time.monotonic()
     last_billed_seconds = 0
+    if store is not None:
+        try:
+            session = store.consume_session_quota(session.session_id, voice_seconds=1)
+            last_billed_seconds = 1
+        except Exception:
+            await bridge.close()
+            _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+            await websocket.close(code=1008)
+            return
     inbound_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
 
     ready_payload: dict[str, Any] = {
@@ -354,17 +351,19 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     if pending_rb is not None:
         await websocket.send_json(pending_rb)
 
-    audit.append(
-        requested_incident or session.session_id,
-        "voice_live_connected",
-        {
-            "session_id": session.session_id,
-            "tenant_id": session.tenant_id,
-            "native_live": native_active,
-            "model": bridge.provider_config.model,
-            "recovered_events": recovered_cnt,
-        },
-    )
+    if store is not None and hasattr(store, "append_audit_entry"):
+        with contextlib.suppress(Exception):
+            store.append_audit_entry(  # type: ignore[attr-defined]
+                session.tenant_id,
+                requested_incident or session.session_id,
+                "voice_live_connected",
+                {
+                    "session_id": session.session_id,
+                    "native_live": native_active,
+                    "model": bridge.provider_config.model,
+                    "recovered_events": recovered_cnt,
+                },
+            )
 
     def _record_redacted_transcript(role: str, text: str) -> None:
         clean, masked = scrub_text(text, max_chars=2000)
@@ -386,21 +385,36 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "modality": "voice",
                         },
                     )
-        with contextlib.suppress(Exception):
-            audit.append(
-                bridge.incident_id or session.session_id,
-                f"voice_transcript_{role}",
-                {
-                    "session_id": session.session_id,
-                    "role": role,
-                    "text": clean[:400],
-                    "pii_masked_count": masked,
-                },
-            )
+        if store is not None and hasattr(store, "append_audit_entry"):
+            with contextlib.suppress(Exception):
+                store.append_audit_entry(  # type: ignore[attr-defined]
+                    session.tenant_id,
+                    bridge.incident_id or session.session_id,
+                    f"voice_transcript_{role}",
+                    {
+                        "session_id": session.session_id,
+                        "role": role,
+                        "text": clean[:400],
+                        "pii_masked_count": masked,
+                    },
+                )
+        if bridge.incident_id:
+            with contextlib.suppress(Exception):
+                audit.append(
+                    bridge.incident_id,
+                    f"voice_transcript_{role}",
+                    {
+                        "role": role,
+                        "text": clean[:400],
+                        "pii_masked_count": masked,
+                    },
+                )
 
     async def _consume_voice_quota() -> bool:
         nonlocal last_billed_seconds
-        elapsed = int(time.monotonic() - session_started_mono)
+        if _is_session_expired(session):
+            return False
+        elapsed = max(1, int(time.monotonic() - session_started_mono))
         delta = elapsed - last_billed_seconds
         if delta <= 0:
             return True
@@ -535,8 +549,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                         continue
                     bridge.incident_id = new_inc
                     bridge.incident_context = ctx
-                    if prop is not None:
-                        bridge.set_pending_proposal(prop)
+                    bridge.set_pending_proposal(prop)
                     await websocket.send_json({
                         "type": "session_recovered",
                         "incident_id": new_inc,
@@ -599,6 +612,8 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        if _ACTIVE_VOICE_SOCKETS.get(session.session_id) is websocket:
+            _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
         with contextlib.suppress(Exception):
             await _consume_voice_quota()
         for t in (audio_task, quota_task):

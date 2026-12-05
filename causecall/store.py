@@ -7,13 +7,14 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from causecall.contracts import (
     ActionKind,
@@ -34,7 +35,7 @@ from causecall.contracts import (
 )
 from causecall.ports import StateStore
 from engine.pii_guard import get_pii_guard
-from engine.schemas import Severity
+from engine.schemas import PolicyAction, Severity
 
 logger = logging.getLogger("causecall.store")
 
@@ -135,7 +136,9 @@ def validate_confirmation_phrase(phrase: Optional[str]) -> None:
         raise StoreValidationError(
             "Ambiguous confirmation phrase; please explicitly say 'confirm' or 'approve' with the action details"
         )
-    if any(tok in stripped for tok in ("maybe", "not sure", "wait", "hold on", "cancel", "reject", "no ", "don't", "do not")):
+    if any(
+        tok in stripped for tok in ("maybe", "not sure", "wait", "hold on", "cancel", "reject", "don't", "do not")
+    ) or re.search(r"\bno\b", stripped):
         raise StoreValidationError(
             "Uncertain or negative confirmation phrase rejected; explicit confirmation required"
         )
@@ -212,6 +215,14 @@ def _prepare_proposal_decision(
     if _is_expired(proposal.expires_at, now_iso):
         raise StoreConflictError(f"Proposal {proposal.proposal_id} has expired")
 
+    if decision.decision == "approve":
+        if incident.policy_action in {PolicyAction.ABSTAIN, PolicyAction.ESCALATE_SECURITY}:
+            raise StoreConflictError(
+                f"Cannot execute proposal while incident policy_action is {incident.policy_action.value}"
+            )
+        if not incident.verified_report_ref:
+            raise StoreConflictError("Cannot approve proposal on an incident without verified root cause evidence")
+
     if proposal.actor_id != actor_id or proposal.session_id != session_id:
         raise StoreForbiddenError("Proposal is bound to a different actor or session")
 
@@ -265,6 +276,8 @@ def _prepare_proposal_decision(
         if bad_keys:
             raise StoreValidationError(f"Non-editable proposal fields: {', '.join(sorted(bad_keys))}")
 
+        from causecall.integrations.providers import get_allowed_github_repos, get_allowed_jira_projects
+
         guard = get_pii_guard()
         new_payload = dict(proposal.canonical_payload)
         for key, raw_val in decision.edits.items():
@@ -273,10 +286,30 @@ def _prepare_proposal_decision(
             val = str(raw_val).strip()
             if not val:
                 raise StoreValidationError(f"Edited field '{key}' cannot be empty")
-            if key in {"title", "description"}:
+            if key == "title":
+                val = guard.scrub(val, max_chars=200).scrubbed_text
+            elif key == "description":
                 val = guard.scrub(val, max_chars=2000).scrubbed_text
-            if key == "severity" and val not in {"P1", "P2", "P3", "P4"}:
-                raise StoreValidationError(f"Invalid severity '{val}'")
+            elif key == "assignee":
+                val = guard.scrub(val, max_chars=128).scrubbed_text
+            elif key == "owner_team":
+                val = guard.scrub(val, max_chars=64).scrubbed_text
+            elif key == "severity":
+                if val not in {"P1", "P2", "P3", "P4"}:
+                    raise StoreValidationError(f"Invalid severity '{val}'")
+            elif key == "target_repo":
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", val):
+                    raise StoreValidationError(f"Invalid target_repo '{val}'")
+                allowed_repos = get_allowed_github_repos()
+                if allowed_repos and val not in allowed_repos:
+                    raise StoreForbiddenError(f"Repository '{val}' is not in configured allowlist")
+            elif key == "target_jira_project":
+                val = val.upper()
+                if not re.fullmatch(r"[A-Z0-9_]{1,32}", val):
+                    raise StoreValidationError(f"Invalid target_jira_project '{val}'")
+                allowed_jira = get_allowed_jira_projects()
+                if allowed_jira and val not in allowed_jira:
+                    raise StoreForbiddenError(f"Jira project '{val}' is not in configured allowlist")
             new_payload[key] = val
 
         new_proposal_id = f"PROP-{uuid.uuid4().hex[:10]}"
@@ -876,6 +909,125 @@ class SQLiteStateStore(StateStore):
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def create_proposal_cas(
+        self,
+        *,
+        tenant_id: str,
+        incident_id: str,
+        expected_revision: int,
+        incident_updates: dict[str, Any],
+        proposal_builder: Callable[[IncidentRecord, int], tuple[ProposalRecord, list[TypedArtifact]]],
+        supersede_reason: str = "replaced_by_new_proposal",
+    ) -> tuple[IncidentRecord, ProposalRecord, int]:
+        """Atomically supersede prior pending proposals, update incident CAS, compute action_revision, and persist proposal."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                inc_row = self._conn.execute(
+                    "SELECT json_data FROM incidents WHERE tenant_id = ? AND incident_id = ?",
+                    (tenant_id, incident_id),
+                ).fetchone()
+                if inc_row is None:
+                    raise StoreNotFoundError(f"Incident {incident_id} not found")
+                incident = IncidentRecord.model_validate_json(inc_row["json_data"])
+                if incident.revision != expected_revision:
+                    raise StoreConflictError(
+                        f"Incident revision mismatch: expected {expected_revision}, actual {incident.revision}"
+                    )
+
+                all_props = self._conn.execute(
+                    "SELECT action_revision, status, json_data FROM proposals WHERE tenant_id = ? AND incident_id = ?",
+                    (tenant_id, incident_id),
+                ).fetchall()
+                max_action_rev = max((int(r["action_revision"]) for r in all_props), default=0)
+
+                superseded_count = 0
+                for row in all_props:
+                    if row["status"] == "pending":
+                        prop = ProposalRecord.model_validate_json(row["json_data"])
+                        updated = prop.model_copy(
+                            update={
+                                "status": "superseded",
+                                "superseded_by": f"invalidated:{supersede_reason[:64]}",
+                            }
+                        )
+                        cur = self._conn.execute(
+                            "UPDATE proposals SET status = 'superseded', json_data = ? WHERE tenant_id = ? AND proposal_id = ? AND status = 'pending'",
+                            (updated.model_dump_json(), tenant_id, prop.proposal_id),
+                        )
+                        superseded_count += cur.rowcount
+
+                now_iso = _utc_now_iso()
+                next_rev = incident.revision + 1
+                clean_updates = {k: v for k, v in incident_updates.items() if k != "revision"}
+                updated_inc = IncidentRecord.model_validate(
+                    {**incident.model_dump(), **clean_updates, "revision": next_rev, "updated_at": now_iso}
+                )
+                proposal, artifacts = proposal_builder(updated_inc, max_action_rev + 1)
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE incidents
+                    SET trace_id = ?, signature = ?, status = ?, revision = ?, updated_at = ?, json_data = ?
+                    WHERE tenant_id = ? AND incident_id = ? AND revision = ?
+                    """,
+                    (
+                        updated_inc.trace_id,
+                        updated_inc.signature,
+                        updated_inc.status.value,
+                        updated_inc.revision,
+                        updated_inc.updated_at,
+                        updated_inc.model_dump_json(),
+                        tenant_id,
+                        incident_id,
+                        expected_revision,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise StoreConflictError(f"CAS update race on incident {incident_id}")
+                self._conn.execute(
+                    """
+                    INSERT INTO proposals
+                        (tenant_id, proposal_id, incident_id, incident_revision, action_revision,
+                         status, challenge_id, expires_at, created_at, json_data)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        proposal.tenant_id,
+                        proposal.proposal_id,
+                        proposal.incident_id,
+                        proposal.incident_revision,
+                        proposal.action_revision,
+                        proposal.status,
+                        proposal.challenge_id,
+                        proposal.expires_at,
+                        proposal.created_at,
+                        proposal.model_dump_json(),
+                    ),
+                )
+                for art in artifacts:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO artifacts
+                            (tenant_id, incident_id, artifact_id, revision, created_at, json_data)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tenant_id,
+                            incident_id,
+                            art.artifact_id,
+                            art.revision,
+                            art.created_at,
+                            art.model_dump_json(),
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+                return updated_inc, proposal, superseded_count
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
     def get_proposal(self, tenant_id: str, proposal_id: str) -> Optional[ProposalRecord]:
         with self._lock:
             row = self._conn.execute(
@@ -1132,6 +1284,109 @@ class SQLiteStateStore(StateStore):
                 return operation
             except Exception:
                 self._conn.execute("ROLLBACK")
+                raise
+
+    def claim_operation_effect_cas(
+        self,
+        tenant_id: str,
+        operation_id: str,
+        effect_key: str,
+        *,
+        allowed_statuses: tuple[EffectStatus, ...] = (EffectStatus.PENDING,),
+    ) -> Optional[OperationRecord]:
+        """Atomically transition one effect to IN_FLIGHT; return updated op or None if already claimed/done."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT json_data FROM operations WHERE tenant_id = ? AND operation_id = ?",
+                    (tenant_id, operation_id),
+                ).fetchone()
+                if row is None:
+                    raise StoreNotFoundError(f"Operation {operation_id} not found")
+                op = OperationRecord.model_validate_json(row["json_data"])
+                cur_status = op.effects.get(effect_key)
+                if cur_status not in allowed_statuses:
+                    self._conn.execute("COMMIT")
+                    return None
+                effects = dict(op.effects)
+                effects[effect_key] = EffectStatus.IN_FLIGHT
+                updated = op.model_copy(
+                    update={
+                        "status": OperationStatus.EXECUTING,
+                        "attempts": op.attempts + 1,
+                        "effects": effects,
+                        "updated_at": _utc_now_iso(),
+                    }
+                )
+                self._conn.execute(
+                    "UPDATE operations SET status = ?, updated_at = ?, json_data = ? WHERE tenant_id = ? AND operation_id = ?",
+                    (updated.status.value, updated.updated_at, updated.model_dump_json(), tenant_id, operation_id),
+                )
+                self._conn.execute("COMMIT")
+                return updated
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def record_operation_effect_cas(
+        self,
+        tenant_id: str,
+        operation_id: str,
+        effect_key: str,
+        *,
+        new_status: EffectStatus,
+        receipt: Any = None,
+        last_error: Optional[str] = None,
+    ) -> OperationRecord:
+        """Atomically persist one effect result + receipt against latest OperationRecord without clobbering siblings."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT json_data FROM operations WHERE tenant_id = ? AND operation_id = ?",
+                    (tenant_id, operation_id),
+                ).fetchone()
+                if row is None:
+                    raise StoreNotFoundError(f"Operation {operation_id} not found")
+                op = OperationRecord.model_validate_json(row["json_data"])
+                effects = dict(op.effects)
+                effects[effect_key] = new_status
+                receipts = list(op.receipts)
+                if receipt is not None:
+                    receipts.append(receipt)
+                statuses = set(effects.values())
+                if statuses == {EffectStatus.VERIFIED}:
+                    op_status = OperationStatus.COMPLETED
+                elif EffectStatus.IN_FLIGHT in statuses:
+                    op_status = OperationStatus.EXECUTING
+                elif EffectStatus.VERIFIED in statuses:
+                    op_status = OperationStatus.PARTIAL
+                elif EffectStatus.UNKNOWN in statuses:
+                    op_status = OperationStatus.UNKNOWN
+                elif EffectStatus.PENDING in statuses:
+                    op_status = OperationStatus.EXECUTING
+                else:
+                    op_status = OperationStatus.FAILED
+                updated = op.model_copy(
+                    update={
+                        "status": op_status,
+                        "effects": effects,
+                        "receipts": receipts,
+                        "last_error": last_error if last_error is not None else op.last_error,
+                        "updated_at": _utc_now_iso(),
+                    }
+                )
+                self._conn.execute(
+                    "UPDATE operations SET status = ?, updated_at = ?, json_data = ? WHERE tenant_id = ? AND operation_id = ?",
+                    (updated.status.value, updated.updated_at, updated.model_dump_json(), tenant_id, operation_id),
+                )
+                self._conn.execute("COMMIT")
+                return updated
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
     def save_verification(self, tenant_id: str, incident_id: str, verification: SandboxRegressionResult) -> None:
@@ -1510,6 +1765,73 @@ class FirestoreStateStore(StateStore):
 
         return _txn(db.transaction())
 
+    def create_proposal_cas(
+        self,
+        *,
+        tenant_id: str,
+        incident_id: str,
+        expected_revision: int,
+        incident_updates: dict[str, Any],
+        proposal_builder: Callable[[IncidentRecord, int], tuple[ProposalRecord, list[TypedArtifact]]],
+        supersede_reason: str = "replaced_by_new_proposal",
+    ) -> tuple[IncidentRecord, ProposalRecord, int]:
+        from google.cloud import firestore  # type: ignore[import]
+
+        db = self._require_db()
+        inc_ref = self._incident_ref(tenant_id, incident_id)
+        prop_col = inc_ref.collection("proposals")
+        ev_col = inc_ref.collection("evidence")
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> tuple[IncidentRecord, ProposalRecord, int]:
+            inc_snap = inc_ref.get(transaction=transaction)
+            if not inc_snap.exists:
+                raise StoreNotFoundError(f"Incident {incident_id} not found")
+            incident = IncidentRecord.model_validate(inc_snap.to_dict())
+            if incident.revision != expected_revision:
+                raise StoreConflictError(
+                    f"Incident revision mismatch: expected {expected_revision}, actual {incident.revision}"
+                )
+
+            prop_snaps = (
+                list(prop_col.get(transaction=transaction))
+                if hasattr(prop_col, "get")
+                else [prop_col.document(d.id).get(transaction=transaction) for d in prop_col.stream()]
+            )
+            existing_props = [ProposalRecord.model_validate(s.to_dict()) for s in prop_snaps if s.exists]
+            max_action_rev = max((p.action_revision for p in existing_props), default=0)
+            superseded_count = 0
+            for prop in existing_props:
+                if prop.status == "pending":
+                    updated = prop.model_copy(
+                        update={
+                            "status": "superseded",
+                            "superseded_by": f"invalidated:{supersede_reason[:64]}",
+                        }
+                    )
+                    transaction.set(prop_col.document(prop.proposal_id), updated.model_dump(mode="json"))
+                    superseded_count += 1
+
+            now_iso = _utc_now_iso()
+            next_rev = incident.revision + 1
+            clean_updates = {k: v for k, v in incident_updates.items() if k != "revision"}
+            updated_inc = IncidentRecord.model_validate(
+                {**incident.model_dump(), **clean_updates, "revision": next_rev, "updated_at": now_iso}
+            )
+            proposal, artifacts = proposal_builder(updated_inc, max_action_rev + 1)
+
+            transaction.set(inc_ref, updated_inc.model_dump(mode="json"))
+            transaction.set(prop_col.document(proposal.proposal_id), proposal.model_dump(mode="json"))
+            transaction.set(
+                self._tenant_ref(tenant_id).collection("proposal_index").document(proposal.proposal_id),
+                {"incident_id": incident_id},
+            )
+            for art in artifacts:
+                transaction.set(ev_col.document(art.artifact_id), art.model_dump(mode="json"))
+            return updated_inc, proposal, superseded_count
+
+        return _txn(db.transaction())
+
     def get_proposal(self, tenant_id: str, proposal_id: str) -> Optional[ProposalRecord]:
         idx = self._tenant_ref(tenant_id).collection("proposal_index").document(proposal_id).get()
         if not idx.exists:
@@ -1669,6 +1991,107 @@ class FirestoreStateStore(StateStore):
         op_ref = self._incident_ref(tenant_id, operation.incident_id).collection("operations").document(operation.operation_id)
         op_ref.set(operation.model_dump(mode="json"))
         return operation
+
+    def claim_operation_effect_cas(
+        self,
+        tenant_id: str,
+        operation_id: str,
+        effect_key: str,
+        *,
+        allowed_statuses: tuple[EffectStatus, ...] = (EffectStatus.PENDING,),
+    ) -> Optional[OperationRecord]:
+        from google.cloud import firestore  # type: ignore[import]
+
+        db = self._require_db()
+        idx = self._tenant_ref(tenant_id).collection("operation_index").document(operation_id).get()
+        if not idx.exists:
+            raise StoreNotFoundError(f"Operation {operation_id} not found")
+        incident_id = str((idx.to_dict() or {}).get("incident_id", ""))
+        if not incident_id:
+            raise StoreNotFoundError(f"Operation {operation_id} not found")
+        op_ref = self._incident_ref(tenant_id, incident_id).collection("operations").document(operation_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> Optional[OperationRecord]:
+            snap = op_ref.get(transaction=transaction)
+            if not snap.exists:
+                raise StoreNotFoundError(f"Operation {operation_id} not found")
+            op = OperationRecord.model_validate(snap.to_dict())
+            if op.effects.get(effect_key) not in allowed_statuses:
+                return None
+            effects = dict(op.effects)
+            effects[effect_key] = EffectStatus.IN_FLIGHT
+            updated = op.model_copy(
+                update={
+                    "status": OperationStatus.EXECUTING,
+                    "attempts": op.attempts + 1,
+                    "effects": effects,
+                    "updated_at": _utc_now_iso(),
+                }
+            )
+            transaction.set(op_ref, updated.model_dump(mode="json"))
+            return updated
+
+        return _txn(db.transaction())
+
+    def record_operation_effect_cas(
+        self,
+        tenant_id: str,
+        operation_id: str,
+        effect_key: str,
+        *,
+        new_status: EffectStatus,
+        receipt: Any = None,
+        last_error: Optional[str] = None,
+    ) -> OperationRecord:
+        from google.cloud import firestore  # type: ignore[import]
+
+        db = self._require_db()
+        idx = self._tenant_ref(tenant_id).collection("operation_index").document(operation_id).get()
+        if not idx.exists:
+            raise StoreNotFoundError(f"Operation {operation_id} not found")
+        incident_id = str((idx.to_dict() or {}).get("incident_id", ""))
+        if not incident_id:
+            raise StoreNotFoundError(f"Operation {operation_id} not found")
+        op_ref = self._incident_ref(tenant_id, incident_id).collection("operations").document(operation_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> OperationRecord:
+            snap = op_ref.get(transaction=transaction)
+            if not snap.exists:
+                raise StoreNotFoundError(f"Operation {operation_id} not found")
+            op = OperationRecord.model_validate(snap.to_dict())
+            effects = dict(op.effects)
+            effects[effect_key] = new_status
+            receipts = list(op.receipts)
+            if receipt is not None:
+                receipts.append(receipt)
+            statuses = set(effects.values())
+            if statuses == {EffectStatus.VERIFIED}:
+                op_status = OperationStatus.COMPLETED
+            elif EffectStatus.IN_FLIGHT in statuses:
+                op_status = OperationStatus.EXECUTING
+            elif EffectStatus.VERIFIED in statuses:
+                op_status = OperationStatus.PARTIAL
+            elif EffectStatus.UNKNOWN in statuses:
+                op_status = OperationStatus.UNKNOWN
+            elif EffectStatus.PENDING in statuses:
+                op_status = OperationStatus.EXECUTING
+            else:
+                op_status = OperationStatus.FAILED
+            updated = op.model_copy(
+                update={
+                    "status": op_status,
+                    "effects": effects,
+                    "receipts": receipts,
+                    "last_error": last_error if last_error is not None else op.last_error,
+                    "updated_at": _utc_now_iso(),
+                }
+            )
+            transaction.set(op_ref, updated.model_dump(mode="json"))
+            return updated
+
+        return _txn(db.transaction())
 
     def save_verification(self, tenant_id: str, incident_id: str, verification: SandboxRegressionResult) -> None:
         vid = f"ver-{uuid.uuid4().hex[:10]}"

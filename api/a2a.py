@@ -75,8 +75,11 @@ def _resolve_a2a_scope(request: Request) -> str:
             raise HTTPException(status_code=401, detail="Valid A2A Bearer token required")
         return "a2a:enterprise"
 
-    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local" and supplied_bearer:
-        raise HTTPException(status_code=401, detail="Invalid A2A Bearer credential")
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        raise HTTPException(
+            status_code=401,
+            detail="A2A requires authenticated session or configured CAUSECALL_A2A_TOKEN outside local mode",
+        )
 
     return "a2a:public"
 
@@ -328,6 +331,9 @@ async def a2a_send_task(request: Request, payload: Dict[str, Any]) -> Dict[str, 
         )
 
     task_id = str(params.get("id") or f"a2a-task-{uuid.uuid4().hex[:8]}")
+    existing = _A2A_TASK_MAP.get(task_id)
+    if existing and existing.get("scope") != scope_key:
+        raise HTTPException(status_code=409, detail="Task ID already belongs to another caller scope")
     text, scenario_id, human_ctx = _extract_text_from_a2a_params(params)
     if not text and scenario_id in ("LIVE", "CUSTOM"):
         text = "Live transaction incident escalated via A2A protocol for read-only root-cause verification."
@@ -340,6 +346,8 @@ async def a2a_send_task(request: Request, payload: Dict[str, Any]) -> Dict[str, 
         human_context=human_ctx,
     )
     inv_id = await manager.start_investigation(req, wait=True)
+    if len(_A2A_TASK_MAP) >= 500:
+        _A2A_TASK_MAP.pop(next(iter(_A2A_TASK_MAP)), None)
     _A2A_TASK_MAP[task_id] = {"investigation_id": inv_id, "scope": scope_key}
     report = await manager.wait_for_report(inv_id, timeout=10.0)
     if report is None:
@@ -374,8 +382,14 @@ async def a2a_jsonrpc_endpoint(request: Request, payload: Dict[str, Any]) -> Dic
             },
         }
 
-    if method in ("tasks/send", "message/send", "message/stream"):
+    if method in ("tasks/send", "message/send"):
         return await a2a_send_task(request, payload)
+    if method == "message/stream":
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32601, "message": "Streaming SSE not enabled on JSON-RPC POST /a2a; use message/send or /api/incidents/{id}/events"},
+        }
 
     if method in ("tasks/get", "message/get"):
         task_id = str((params or {}).get("id") or "")

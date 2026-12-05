@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { AuditChainEntry } from '../types';
-import { getAuditChain, getIncidentAudit, verifyAudit } from '../api';
+import { getAuditChain, getIncidentAuditBundle, verifyAudit } from '../api';
 import {
   X,
   ShieldCheck,
@@ -43,14 +43,23 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     setError(null);
     try {
       if (incidentId) {
-        const scoped = await getIncidentAudit(incidentId).catch(() => null);
-        if (scoped && scoped.length > 0) {
-          setEntries(scoped);
-          return;
+        const bundle = await getIncidentAuditBundle(incidentId);
+        setEntries(bundle.entries);
+        if (bundle.chain_verification) {
+          setVerifyStatus({
+            valid: Boolean(bundle.chain_verification.valid),
+            entries_checked: Number(bundle.chain_verification.entries_checked || bundle.entries.length),
+            message: bundle.chain_verification.message || 'Tenant audit hash chain verified',
+          });
         }
+        return;
       }
-      const data = await getAuditChain(investigationId || incidentId);
-      setEntries(data);
+      if (investigationId) {
+        const data = await getAuditChain(investigationId);
+        setEntries(data);
+        return;
+      }
+      setEntries([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load audit chain');
     } finally {
@@ -61,6 +70,17 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const handleVerify = useCallback(async () => {
     setVerifying(true);
     try {
+      if (incidentId) {
+        const bundle = await getIncidentAuditBundle(incidentId);
+        if (bundle.chain_verification) {
+          setVerifyStatus({
+            valid: Boolean(bundle.chain_verification.valid),
+            entries_checked: Number(bundle.chain_verification.entries_checked || bundle.entries.length),
+            message: bundle.chain_verification.message || 'Tenant audit hash chain verified',
+          });
+          return;
+        }
+      }
       const res = await verifyAudit();
       setVerifyStatus(res);
     } catch (err: any) {
@@ -72,7 +92,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     } finally {
       setVerifying(false);
     }
-  }, [entries.length]);
+  }, [incidentId, entries.length]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -220,7 +240,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                         Payload Summary:
                       </div>
                       <pre className="bg-slate-900 p-2.5 rounded border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-48">
-                        <code>{JSON.stringify(entry.payload_summary, null, 2)}</code>
+                        <code>{JSON.stringify(entry.payload ?? entry.payload_summary ?? {}, null, 2)}</code>
                       </pre>
                     </div>
                   )}

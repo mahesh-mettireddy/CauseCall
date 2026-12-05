@@ -151,7 +151,7 @@ class WorkflowState(TypedDict, total=False):
 
 def _resolve_sandbox_client() -> Optional[SandboxClient]:
     try:
-        mod = importlib.import_module("causecall.sandbox_client")
+        mod = importlib.import_module("causecall.integrations.sandbox_client")
         factory = getattr(mod, "get_sandbox_client", None)
         if callable(factory):
             return factory()

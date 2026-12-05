@@ -224,6 +224,7 @@ bind_secret_if_exists "JIRA_API_TOKEN" "${SECRET_JIRA_API_TOKEN}" "false"
 bind_secret_if_exists "SANDBOX_SHARED_SECRET" "${SECRET_SANDBOX_SHARED_SECRET}" "true"
 bind_secret_if_exists "CAUSECALL_REVIEWER_ACCESS_CODE" "${SECRET_REVIEWER_ACCESS_CODE}" "false"
 bind_secret_if_exists "CAUSECALL_SESSION_SECRET" "${SECRET_SESSION_SECRET}" "false"
+bind_secret_if_exists "CAUSECALL_A2A_TOKEN" "${SECRET_A2A_TOKEN:-causecall-a2a-token}" "false"
 
 echo "[*] Deploying private sandbox service '${SANDBOX_SERVICE_NAME}'..."
 SANDBOX_ARGS=(
@@ -240,7 +241,7 @@ SANDBOX_ARGS=(
   "--max-instances=1"
   "--service-account=${SANDBOX_SERVICE_ACCOUNT}"
   "--labels=app=causecall,component=sandbox,git-sha=${SHORT_SHA}"
-  "--set-env-vars=^@^SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=${GIT_SHA}"
+  "--set-env-vars=^@^SANDBOX_MODE=live@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=${GIT_SHA}"
 )
 if [[ ${#SANDBOX_SECRETS[@]} -gt 0 ]]; then
   SANDBOX_SECRETS_CSV="$(IFS=,; echo "${SANDBOX_SECRETS[*]}")"
@@ -265,8 +266,10 @@ run_gcloud run services add-iam-policy-binding "${SANDBOX_SERVICE_NAME}" \
 MAIN_ENV_ITEMS=(
   "CAUSECALL_MODE=live"
   "CAUSECALL_EXECUTION_MODE=live"
+  "TRIAGEPILOT_EXECUTION_MODE=live"
   "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false"
   "STATE_BACKEND=firestore"
+  "TRIAGEPILOT_PERSISTENCE=firestore"
   "GOOGLE_GENAI_USE_VERTEXAI=true"
   "GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
   "FIRESTORE_PROJECT=${PROJECT_ID}"
@@ -297,7 +300,7 @@ MAIN_ARGS=(
   "--memory=2Gi"
   "--cpu=1"
   "--min-instances=0"
-  "--max-instances=2"
+  "--max-instances=1"
   "--concurrency=5"
   "--timeout=900"
   "--session-affinity"

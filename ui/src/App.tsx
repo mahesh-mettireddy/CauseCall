@@ -118,8 +118,9 @@ export default function App() {
     }
   }, [lightTheme]);
 
+  const effectiveBackend = readiness?.state_backend || readiness?.persistence;
   const persistenceLabel = readiness
-    ? readiness.persistence === 'firestore'
+    ? effectiveBackend === 'firestore'
       ? 'Firestore'
       : 'Local SQLite'
     : readinessError
@@ -169,9 +170,9 @@ export default function App() {
 
       {/* Top Navigation & Telemetry Header (immediate render, zero blocking spinner) */}
       <header className="sticky top-0 z-40 border-b border-[#2A3649] bg-[#10151E]/95 backdrop-blur">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-3">
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-4 lg:px-6 h-16 flex items-center justify-between gap-2 lg:gap-3">
           {/* Brand + Mobile Menu Button */}
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
@@ -190,12 +191,12 @@ export default function App() {
                 <span className="font-bold text-base sm:text-lg tracking-tight text-white">
                   CauseCall
                 </span>
-                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-amber-950/90 text-amber-200 border border-[#F59E0B]/50">
+                <span className="hidden lg:inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-amber-950/90 text-amber-200 border border-[#F59E0B]/50">
                   <AlertTriangle className="w-3 h-3 text-[#F59E0B]" aria-hidden="true" />
                   Synthetic Demo Only
                 </span>
               </div>
-              <p className="text-xs text-slate-300 truncate hidden sm:block">
+              <p className="text-xs text-slate-300 truncate hidden lg:block">
                 Every incident has a cause. Just ask.
               </p>
             </div>
@@ -205,7 +206,7 @@ export default function App() {
           <nav
             role="tablist"
             aria-label="Primary sections"
-            className="hidden md:flex items-center gap-1 p-1 rounded-xl bg-[#18212E] border border-[#2A3649]"
+            className="hidden md:flex shrink-0 items-center gap-1 p-1 rounded-xl bg-[#18212E] border border-[#2A3649]"
           >
             {navItems.map(({ id, label, Icon }) => {
               const active = activeView === id;
@@ -216,7 +217,7 @@ export default function App() {
                   type="button"
                   aria-selected={active}
                   onClick={() => setActiveView(id)}
-                  className={`min-h-[40px] inline-flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  className={`min-h-[40px] inline-flex items-center gap-1.5 lg:gap-2 px-2.5 lg:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[#4F46E5] text-white'
                       : 'text-slate-300 hover:text-white hover:bg-[#10151E]'
@@ -268,7 +269,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsSessionModalOpen(true)}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-xs font-medium text-slate-100"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-xs font-medium text-slate-100 whitespace-nowrap"
             >
               <KeyRound className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
               <span className="hidden sm:inline">
@@ -280,10 +281,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => openAudit()}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-slate-100"
+              aria-label="Audit Ledger"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-slate-100 whitespace-nowrap"
             >
               <ShieldCheck className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span className="hidden sm:inline">Audit Ledger</span>
+              <span className="hidden lg:inline">Audit Ledger</span>
+              <span className="hidden sm:inline lg:hidden">Audit</span>
             </button>
 
             {/* Theme Toggle */}
@@ -306,6 +309,8 @@ export default function App() {
             session={session}
             selectedIncidentId={selectedIncidentId}
             voiceStatusInfo={voiceStatusInfo}
+            defaultTargetRepo={readiness?.defaults?.target_repo}
+            defaultJiraProject={readiness?.defaults?.target_jira_project}
             onSelectIncident={setSelectedIncidentId}
             onNavigateSandbox={() => setActiveView('sandbox')}
             onNavigateIncidents={() => setActiveView('incidents')}
