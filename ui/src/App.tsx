@@ -196,17 +196,19 @@ export default function App() {
     bootstrappedRef.current = true;
     let cancelled = false;
     (async () => {
-      try {
-        const existing = await getDemoSession();
-        if (!cancelled) {
-          setSession(existing);
-          setSessionState(existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
-          setSessionNotice(null);
+      if (getStoredSession()) {
+        try {
+          const existing = await getDemoSession();
+          if (!cancelled) {
+            setSession(existing);
+            setSessionState(existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+            setSessionNotice(null);
+          }
+          return;
+        } catch {
+          // No valid existing signed cookie session; bootstrap a fresh visitor session cleanly
+          setStoredSession(null);
         }
-        return;
-      } catch {
-        // No valid existing signed cookie session; bootstrap a fresh visitor session cleanly
-        setStoredSession(null);
       }
       try {
         const visitorSession = await createDemoSession({
