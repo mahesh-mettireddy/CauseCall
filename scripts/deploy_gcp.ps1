@@ -5,8 +5,14 @@
 
 [CmdletBinding()]
 param(
-    [string]$ProjectId = $env:GCP_PROJECT_ID,
+    [string]$ProjectId = $(if ($env:GCP_PROJECT_ID) { $env:GCP_PROJECT_ID } else { "causecall" }),
     [string]$Region = $(if ($env:GCP_REGION) { $env:GCP_REGION } else { "us-central1" }),
+    [string]$CloudLocation = $(if ($env:GOOGLE_CLOUD_LOCATION) { $env:GOOGLE_CLOUD_LOCATION } else { "global" }),
+    [string]$LiveLocation = $(if ($env:GEMINI_LIVE_LOCATION) { $env:GEMINI_LIVE_LOCATION } else { "asia-south1" }),
+    [string]$TextModel = $(if ($env:GEMINI_TEXT_MODEL) { $env:GEMINI_TEXT_MODEL } else { "gemini-4-hydrogen" }),
+    [string]$ProModel = $(if ($env:GEMINI_PRO_MODEL) { $env:GEMINI_PRO_MODEL } else { "gemini-4-argon" }),
+    [string]$LiveModel = $(if ($env:GEMINI_LIVE_MODEL) { $env:GEMINI_LIVE_MODEL } else { "gemini-3.8-live" }),
+    [string]$EvidenceBucket = $(if ($env:CAUSECALL_EVIDENCE_BUCKET) { $env:CAUSECALL_EVIDENCE_BUCKET } else { "causecall-evidence-artifacts" }),
     [string]$ArtifactRepo = $(if ($env:ARTIFACT_REPO) { $env:ARTIFACT_REPO } else { "causecall" }),
     [string]$MainServiceName = $(if ($env:MAIN_SERVICE_NAME) { $env:MAIN_SERVICE_NAME } else { "causecall" }),
     [string]$SandboxServiceName = $(if ($env:SANDBOX_SERVICE_NAME) { $env:SANDBOX_SERVICE_NAME } else { "causecall-sandbox" }),
@@ -58,6 +64,12 @@ Write-Host "  CauseCall -- Parameterized Google Cloud Run Deployment" -Foregroun
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Verify gcloud CLI and explicit ProjectId (never deploy implicitly)
+if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
+    $GcloudDefaultBin = Join-Path $env:LOCALAPPDATA "Google\Cloud SDK\google-cloud-sdk\bin"
+    if (Test-Path (Join-Path $GcloudDefaultBin "gcloud.cmd")) {
+        $env:PATH = "$GcloudDefaultBin;$env:PATH"
+    }
+}
 if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
     Write-Error "gcloud CLI is not installed or not in PATH."
     exit 1
@@ -115,7 +127,8 @@ $RequiredApis = @(
     "cloudbuild.googleapis.com",
     "aiplatform.googleapis.com",
     "firestore.googleapis.com",
-    "secretmanager.googleapis.com"
+    "secretmanager.googleapis.com",
+    "storage.googleapis.com"
 )
 if (-not $SkipApiEnable) {
     Write-Host "[*] Ensuring required APIs are enabled on $ProjectId..." -ForegroundColor Yellow
@@ -298,14 +311,17 @@ Write-Host "[*] Deploying public-shell service '$MainServiceName'..." -Foregroun
 $MainEnvList = @(
     "CAUSECALL_MODE=live",
     "CAUSECALL_EXECUTION_MODE=live",
-    "TRIAGEPILOT_EXECUTION_MODE=live",
     "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
     "STATE_BACKEND=firestore",
-    "TRIAGEPILOT_PERSISTENCE=firestore",
     "GOOGLE_GENAI_USE_VERTEXAI=true",
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
     "FIRESTORE_PROJECT=$ProjectId",
-    "GOOGLE_CLOUD_LOCATION=$Region",
+    "GOOGLE_CLOUD_LOCATION=$CloudLocation",
+    "GEMINI_LIVE_LOCATION=$LiveLocation",
+    "GEMINI_TEXT_MODEL=$TextModel",
+    "GEMINI_PRO_MODEL=$ProModel",
+    "GEMINI_LIVE_MODEL=$LiveModel",
+    "CAUSECALL_EVIDENCE_BUCKET=$EvidenceBucket",
     "SANDBOX_URL=$SandboxUrl",
     "SANDBOX_AUDIENCE=$SandboxUrl",
     "SANDBOX_DEFAULT_ARTIFACT=bad",
