@@ -59,28 +59,50 @@ def _wait_for_shell(page: Any, timeout_ms: int) -> tuple[int, bool]:
     return load_ms, stuck_spinner
 
 
-def _maybe_unlock_session(page: Any, access_code: str | None) -> None:
-    """Authenticate reviewer/guest session modal if the UI gates on one."""
-    if access_code:
-        code_input = page.locator(
-            'input[name="access_code"], input[placeholder*="access" i], input[aria-label*="access" i], input[type="password"]'
-        ).first
-        if code_input.count() > 0 and code_input.is_visible():
-            code_input.fill(access_code)
-            submit = page.locator(
-                'button:has-text("Start"), button:has-text("Unlock"), button:has-text("Sign"), button:has-text("Continue"), button[type="submit"]'
-            ).first
-            if submit.count() > 0 and submit.is_visible():
-                submit.click()
-                page.wait_for_timeout(500)
-                return
+def _launch_browser(playwright_ctx: Any) -> Any:
+    """Launch headless Chromium, falling back to system Chrome or Edge when bundled browser is absent."""
+    errors: list[str] = []
+    for kwargs in (
+        {"headless": True},
+        {"headless": True, "channel": "chrome"},
+        {"headless": True, "channel": "msedge"},
+    ):
+        try:
+            return playwright_ctx.chromium.launch(**kwargs)
+        except Exception as exc:
+            errors.append(f"{kwargs}: {exc}")
+    raise RuntimeError("Unable to launch headless Chromium/Chrome/Edge: " + " | ".join(errors))
 
-    guest_btn = page.locator(
-        'button:has-text("Continue as guest"), button:has-text("Start session"), button:has-text("Reviewer")'
-    ).first
-    if guest_btn.count() > 0 and guest_btn.is_visible():
-        guest_btn.click()
-        page.wait_for_timeout(400)
+
+def _maybe_unlock_session(page: Any, access_code: str | None) -> None:
+    """Authenticate reviewer session modal if access code is configured or needed."""
+    if not access_code:
+        # Check if already reviewer or Guest Read-Only auto-bootstrapped
+        if page.locator('header button:has-text("Reviewer")').count() > 0:
+            return
+        start_rev = page.locator('button:has-text("Start Reviewer Session")').first
+        if start_rev.count() > 0 and start_rev.is_visible():
+            start_rev.click()
+            page.wait_for_timeout(400)
+        return
+
+    # Ensure modal is open when explicit access code is supplied
+    code_input = page.locator('#access-code-input, input[type="password"]').first
+    if code_input.count() == 0 or not code_input.is_visible():
+        session_btn = page.locator(
+            'header button:has-text("Guest"), header button:has-text("Session"), header button:has-text("Reviewer")'
+        ).first
+        if session_btn.count() > 0 and session_btn.is_visible():
+            session_btn.click()
+            page.wait_for_timeout(250)
+
+    code_input = page.locator('#access-code-input, input[type="password"]').first
+    if code_input.count() > 0 and code_input.is_visible():
+        code_input.fill(access_code)
+        submit = page.locator('button:has-text("Start Reviewer Session"), button[type="submit"]').first
+        if submit.count() > 0 and submit.is_visible():
+            submit.click()
+            page.wait_for_timeout(500)
 
 
 def _navigate_screen(page: Any, label: str) -> bool:
@@ -151,14 +173,14 @@ def _check_keyboard_tab_focus(page: Any) -> dict[str, Any]:
 
 def _execute_sandbox_transaction_in_ui(page: Any, timeout_ms: int) -> dict[str, Any]:
     """Trigger a real sandbox transaction inside the Sandbox screen."""
-    clock_select = page.locator('select[name*="clock" i], select[aria-label*="clock" i], select').first
+    clock_select = page.locator('#sb-clock-case, select[id*="clock" i], select[name*="clock" i], select[aria-label*="clock" i]').first
     if clock_select.count() > 0 and clock_select.is_visible():
         options = clock_select.locator('option[value="early_morning_ist"]')
         if options.count() > 0:
             clock_select.select_option("early_morning_ist")
 
     exec_btn = page.locator(
-        'main button:has-text("Run"), main button:has-text("Execute"), main button:has-text("Submit"), main button:has-text("Trigger")'
+        'main button:has-text("Execute Sandbox Transfer"), main button:has-text("Execute"), main button:has-text("Run"), main button:has-text("Submit")'
     ).first
     if exec_btn.count() == 0 or not exec_btn.is_visible():
         return {"ok": False, "reason": "Sandbox execute button not found"}
@@ -205,7 +227,7 @@ def run_browser_qa(
     viewport_results: list[dict[str, Any]] = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = _launch_browser(p)
         try:
             for label, width, height in VIEWPORTS:
                 context = browser.new_context(viewport={"width": width, "height": height})

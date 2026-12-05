@@ -265,6 +265,7 @@ run_gcloud run services add-iam-policy-binding "${SANDBOX_SERVICE_NAME}" \
 MAIN_ENV_ITEMS=(
   "CAUSECALL_MODE=live"
   "CAUSECALL_EXECUTION_MODE=live"
+  "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false"
   "STATE_BACKEND=firestore"
   "GOOGLE_GENAI_USE_VERTEXAI=true"
   "GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
@@ -316,6 +317,8 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   NEW_SANDBOX_REV="${SANDBOX_SERVICE_NAME}-rev-dryrun"
 else
   MAIN_URL="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)")"
+  echo "[*] Locking CAUSECALL_CORS_ORIGINS to ${MAIN_URL}..."
+  run_gcloud run services update "${MAIN_SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --update-env-vars="CAUSECALL_CORS_ORIGINS=${MAIN_URL}" >/dev/null
   NEW_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   NEW_SANDBOX_REV="$(gcloud run services describe "${SANDBOX_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   echo "[*] Probing ${MAIN_URL}/healthz..."

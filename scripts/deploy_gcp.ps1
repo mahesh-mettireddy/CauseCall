@@ -297,6 +297,7 @@ Write-Host "[*] Deploying public-shell service '$MainServiceName'..." -Foregroun
 $MainEnvList = @(
     "CAUSECALL_MODE=live",
     "CAUSECALL_EXECUTION_MODE=live",
+    "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
     "STATE_BACKEND=firestore",
     "GOOGLE_GENAI_USE_VERTEXAI=true",
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
@@ -353,6 +354,13 @@ $NewSandboxRev = if ($DryRun) { "${SandboxServiceName}-rev-dryrun" } else {
 }
 
 if (-not $DryRun) {
+    Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $MainUrl..." -ForegroundColor Yellow
+    Invoke-Gcloud @(
+        "run", "services", "update", $MainServiceName,
+        "--region=$Region", "--project=$ProjectId",
+        "--update-env-vars=CAUSECALL_CORS_ORIGINS=$MainUrl"
+    ) | Out-Null
+    $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
     Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
     Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
 }
