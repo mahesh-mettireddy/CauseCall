@@ -1,10 +1,8 @@
 # CauseCall
 
 > Every incident has a cause. Just ask.
->
-> **Live Application:** https://causecall-staging-vwwtwgefpa-el.a.run.app
 
-CauseCall is a voice-native incident response and governed remediation platform. Operating as an evidentiary bridge between live production telemetry, source repositories, operational runbooks, and engineering teams, CauseCall enables on-call engineers to investigate complex outages hands-free through low-latency full-duplex voice dialogue, automatically correlate error anomalies with pinned Git commits, enforce cryptographic human approval for all mutations, and mathematically verify fixes via before/after regression testing in isolated sandboxes before closing incidents.
+CauseCall is a voice-native incident response and governed remediation platform. Operating as an evidentiary bridge between live production telemetry, source repositories, operational runbooks, and engineering teams, CauseCall enables on-call engineers to investigate outages hands-free through full-duplex Gemini Live voice dialogue, correlate error anomalies with pinned Git commits, enforce cryptographic human approval for all mutations, and verify fixes via before/after regression testing in isolated sandboxes before closing incidents.
 
 ---
 
@@ -482,12 +480,12 @@ All verification outcomes are reported directly from executed test runs:
     - **Arm A (Hydrogen Routine Pass, budget capped at 8, no Argon escalation)**: `root_cause_hit_rate=0.5`, `false_conclusion_rate=0.5`, `citation_validity=0.967`, `avg_latency_ms=24518.53`, `avg_tokens=3521.0`, `avg_cost_usd=$0.000517`, `goldfish_invoked=false` (`S01` missed root cause under Hydrogen-only budget constraint).
     - **Arm B (Adaptive 3D Routing)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=65398.44`, `avg_tokens=2888.5`, `avg_cost_usd=$0.00353`, `goldfish_invoked=false`.
     - **Arm C (Adaptive + Conditional Goldfish)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=34266.63`, `avg_tokens=3428.5`, `avg_cost_usd=$0.003943`, `S01 goldfish=agreed`, `S11 goldfish=disputed` (`held_out_test_hit_rate=null`).
-- **Live Public Production Deployment (`https://causecall-staging-vwwtwgefpa-el.a.run.app`, Revision `causecall-staging-00024-jr2`, Commit `761115b`)**:
-  - **Live E2E Smoke (`scripts/smoke_e2e.py --timeout 240`)**: **14/14 checks passed** (`healthz`/`readyz` with live `vertex_ai` & `gemini-3.8-live`, A2A discovery manifest, unauth `401`, isolated visitor session, `CutoffExceededException` reproduction, live Vertex AI turn `35834ms` + SSE live/replay, proposal edit/reject/approve + Firestore receipt, MCP `initialize` + 9 tools + `401` guard).
-  - **Live Playwright Browser QA (`scripts/run_browser_qa.py`)**: **PASS** across Desktop (`1440x900` `969ms`), Tablet (`768x1024` `687ms`), and Mobile (`360x800` `674ms`), `0` console/page errors, `0` horizontal overflow, keyboard Tab navigation verified, live sandbox UI execution verified.
-  - **Live Production Acceptance, Security & Quotas (`evidence/prod-acceptance-results.json`)**: Verified multi-tenant visitor isolation, attachment PII scrubbing, `403` visitor external write block, before/after `/verify` regression closure against Firestore sandbox state (`before_ok=false` -> `after_ok=true`), private GCS export (`gs://causecall-evidence-125491612693`), hardened `/docs`/`/redoc`/`/openapi.json` (`404`), `/api/eval/results` (`403`), private sandbox (`403`), live `gemini-3.8-live` status, and non-redeploy runtime quota tightening + kill switch.
-- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`325` tracked files scanned, `9` allowlisted test canaries, `0` findings; MIT `LICENSE` and `NOTICE` preserved).
-- **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` for human live microphone tests (`MVC-04..08`, `MVC-11..13`) on `https://causecall-staging-vwwtwgefpa-el.a.run.app` (automated WebSocket `gemini-3.8-live`, barge-in, durable voice leases, and non-mutating approval policy pass).
+- **Cloud Run Deployment Verification (Project `causecall`, `asia-south1`)**:
+  - **Live E2E Smoke (`scripts/smoke_e2e.py --timeout 240`)**: **14/14 checks passed** (`/readyz` with live `vertex_ai` & `gemini-3.8-live`, A2A discovery manifest, unauth `401`, isolated visitor session, `CutoffExceededException` reproduction, live Vertex AI turn + SSE live/replay, proposal edit/reject/approve + Firestore receipt, MCP `initialize` + 9 tools + `401` guard).
+  - **Playwright Responsive Browser QA (`scripts/run_browser_qa.py` & multi-viewport audit)**: Verified across Desktop (`1440x900`, `1280x720`), Tablet (`768x1024`), and Mobile (`360x800`) in Dark and Light themes with `0` console/page errors, `0` horizontal overflow, verified keyboard Tab navigation, accessible form labels, and live sandbox UI execution.
+  - **Production Acceptance, Security & Quotas (`evidence/prod-acceptance-results.json`)**: Verified multi-tenant visitor isolation, attachment PII scrubbing, `403` visitor external write block, before/after `/verify` regression closure against Firestore sandbox state (`before_ok=false` -> `after_ok=true`), private GCS export (`gs://causecall-evidence-125491612693`), hardened `/docs`/`/redoc`/`/openapi.json` (`404`), `/api/eval/results` (`403`), private sandbox (`403`), live `gemini-3.8-live` status, and non-redeploy runtime quota tightening + kill switch.
+- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`0` findings; MIT `LICENSE` and `NOTICE` preserved).
+- **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` for human live microphone tests (`MVC-04..08`, `MVC-11..13`) on the deployed Cloud Run endpoint (automated WebSocket `gemini-3.8-live`, barge-in, durable voice leases, and non-mutating approval policy pass).
 
 ---
 
@@ -524,10 +522,12 @@ flowchart LR
     Main --> VERTEX
 ```
 
-### Live Endpoints & Provenance (`761115b`)
-- **Public Shell URL**: `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`causecall-staging-00024-jr2`)
-- **Private Sandbox URL**: `https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app` (`causecall-sandbox-staging-00008-hcb`, `--no-allow-unauthenticated`)
-- **Cloud Build & CI**: Cloud Build `74fff5f7-e6f3-4282-90f9-d41308a03793` (`SUCCESS`); GitHub CI Run `47549962873` (`success`)
+### Retrieving Deployed Service URLs
+To inspect the active Cloud Run URLs for your GCP project (`causecall`, `asia-south1`):
+```powershell
+gcloud run services describe causecall-staging --project causecall --region asia-south1 --format="value(status.url)"
+gcloud run services describe causecall-sandbox-staging --project causecall --region asia-south1 --format="value(status.url)"
+```
 
 ### Deployment Commands
 

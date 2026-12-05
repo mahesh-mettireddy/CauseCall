@@ -686,14 +686,23 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         if (userStoppedRef.current) {
           setTurnError('Investigation stopped by operator.');
         } else {
-          // Request timed out on client while backend may have completed or is still processing
+          // Request timed out on client while backend may still be processing or just completed
           setReconcilingTurn(true);
-          await loadIncidentBundle(targetIncident.incident_id, { force: true });
-          await loadRecentIncidents();
-          setReconcilingTurn(false);
           setTurnError(
-            'Investigation response exceeded client wait window; synced latest server state.'
+            'Investigation is taking longer than expected; syncing live server status…'
           );
+          for (let attempt = 0; attempt < 15; attempt++) {
+            await loadIncidentBundle(targetIncident.incident_id, { force: true });
+            const latest = await getIncidentDetail(targetIncident.incident_id).catch(() => null);
+            if (latest && latest.incident.status !== 'INVESTIGATING') {
+              setTurnError(null);
+              break;
+            }
+            await new Promise((r) => window.setTimeout(r, 3000));
+          }
+          await loadRecentIncidents();
+          await onRefreshSession?.();
+          setReconcilingTurn(false);
         }
         return;
       }

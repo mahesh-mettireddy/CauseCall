@@ -32,8 +32,15 @@ def _isolated_local_mode(monkeypatch, tmp_path):
     monkeypatch.setenv("CAUSECALL_MODE", "local")
     monkeypatch.setenv("CAUSECALL_SQLITE_PATH", str(tmp_path / "isolated_default.db"))
     monkeypatch.setenv("CAUSECALL_MAX_CONCURRENT_SESSIONS", "50")
-    monkeypatch.setattr("causecall.store._state_store", None, raising=False)
+    monkeypatch.setattr("causecall.store._default_store", None, raising=False)
+    prev = {k: app.state._state[k] for k in ("causecall_store", "state_store", "workflow") if k in app.state._state}
+    for k in ("causecall_store", "state_store", "workflow"):
+        app.state._state.pop(k, None)
     limiter.reset()
+    yield
+    for k in ("causecall_store", "state_store", "workflow"):
+        app.state._state.pop(k, None)
+    app.state._state.update(prev)
 
 
 def _make_store(tmp_path, monkeypatch=None) -> SQLiteStateStore:
@@ -42,8 +49,9 @@ def _make_store(tmp_path, monkeypatch=None) -> SQLiteStateStore:
         monkeypatch.setenv("CAUSECALL_SQLITE_PATH", str(db_path))
     store = SQLiteStateStore(str(db_path))
     if monkeypatch is not None:
-        monkeypatch.setattr("causecall.store._state_store", store, raising=False)
-        monkeypatch.setattr(app.state, "state_store", store, raising=False)
+        monkeypatch.setattr("causecall.store._default_store", store, raising=False)
+        app.state._state["causecall_store"] = store
+        app.state._state["state_store"] = store
     return store
 
 

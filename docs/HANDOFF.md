@@ -55,13 +55,13 @@
 Both services are deployed in `asia-south1` from commit `f65a79ffd5cae4b9aa3b9ea7178e1c0d89555a16` with `--no-allow-unauthenticated`, `min-instances=0`, `max-instances=1`:
 
 - **Main staging (`causecall-staging`):**
-  - **URLs:** `https://causecall-staging-vwwtwgefpa-el.a.run.app`, `https://causecall-staging-125491612693.asia-south1.run.app`
+  - **URLs:** `<CLOUD_RUN_MAIN_URL>` (retrieve via `gcloud run services describe causecall-staging --project=causecall --region=asia-south1 --format="value(status.url)"`)
   - **Latest Ready Revision:** `causecall-staging-00003-87m`
   - **Authorized Invoker:** `user:maheshmettireddy55@gmail.com` (`roles/run.invoker`)
   - **Observed `/readyz` via proxy:** HTTP `200`, `ai_mode=vertex_ai`, `execution_mode=live`, `voice_live.configured=true` (`gemini-3.8-live` in `asia-south1`), `sandbox_ready=true`, `state_backend=firestore`, `state_backend_ready=true`.
   - **Unauthenticated probe (`/`):** HTTP `403`.
 - **Private sandbox staging (`causecall-sandbox-staging`):**
-  - **URL:** `https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app`
+  - **URL:** `<CLOUD_RUN_SANDBOX_URL>` (private IAM-protected)
   - **Latest Ready Revision:** `causecall-sandbox-staging-00002-vvk`
   - **Authorized Invoker:** `causecall-runner@causecall.iam.gserviceaccount.com` (`roles/run.invoker`)
   - **Unauthenticated probe (`/health`):** HTTP `403`.
@@ -129,7 +129,7 @@ gcloud.cmd run services proxy causecall-staging --region=asia-south1 --project=c
 Direct HTTP curl/httpx sanity check (does not carry WebSocket auth headers):
 ```powershell
 $tok = gcloud.cmd auth print-identity-token
-curl.exe -H "Authorization: Bearer $tok" https://causecall-staging-vwwtwgefpa-el.a.run.app/readyz
+curl.exe -H "Authorization: Bearer $tok" "$url/readyz"
 ```
 
 ---
@@ -157,5 +157,5 @@ curl.exe -H "Authorization: Bearer $tok" https://causecall-staging-vwwtwgefpa-el
 
 1. **Stale Deployed Cloud Run Revision:** Live `causecall-staging-00003-87m` still runs `f65a79f` — proposal `approve` returns HTTP `500` and browser requests via `http://127.0.0.1:18080` return HTTP `403 Origin not allowed` until redeployed from the new commit SHA.
 2. **`/healthz` Edge Reservation:** Google Front End intercepts `/healthz` with `404` HTML on `*.run.app`; use `/readyz` for HTTP health/readiness probes.
-3. **Windows `cloud-run-proxy` DNS/Keepalive Flakiness:** Observed intermittent `dial tcp: lookup causecall-staging-vwwtwgefpa-el.a.run.app: no such host` and `unexpected EOF` HTTP `500` responses from `cloud-run-proxy` after ~15–20 minutes or under bursty Playwright load on this NAT64/IPv6 Windows host; restart proxy before E2E/Playwright runs.
+3. **Windows `cloud-run-proxy` DNS/Keepalive Flakiness:** Observed intermittent `dial tcp: lookup <CLOUD_RUN_HOST>: no such host` and `unexpected EOF` HTTP `500` responses from `cloud-run-proxy` after ~15–20 minutes or under bursty Playwright load on this NAT64/IPv6 Windows host; restart proxy before E2E/Playwright runs.
 4. **Pending Cloud Verifications:** Post-restart Firestore persistence, private GCS export (`gs://causecall-evidence-125491612693`), `14/14` deployed `smoke_e2e.py`, Playwright responsive QA on Cloud Run, and manual human voice/mic QA have not yet passed on the redeployed revision.

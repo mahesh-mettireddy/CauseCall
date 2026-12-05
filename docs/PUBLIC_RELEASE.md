@@ -2,13 +2,8 @@
 
 ## 1. Live Production Endpoints (GCP Project `causecall`, Region `asia-south1`)
 
-- **Public Application URL**: `https://causecall-staging-vwwtwgefpa-el.a.run.app`
-  - Service: `causecall-staging` (Revision `causecall-staging-00024-jr2`, `--allow-unauthenticated`, `min-instances=0`, `max-instances=1`, `concurrency=20`, `memory=2Gi`, `cpu=2`)
-  - Image: `asia-south1-docker.pkg.dev/causecall/causecall/causecall@sha256:f338b59526b578680190432942c3533ba6790500019a6a3392a9d6d5919af6e9` (`761115b5dda4d6e258099d628d3648e166a02367`)
-- **Private Sandbox Service**: `https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app`
-  - Service: `causecall-sandbox-staging` (Revision `causecall-sandbox-staging-00008-hcb`, `--no-allow-unauthenticated`, IAM invoker restricted strictly to `causecall-runner@causecall.iam.gserviceaccount.com`)
-  - Image: `asia-south1-docker.pkg.dev/causecall/causecall/causecall-sandbox@sha256:6623b645d9a6ba6c15a29402c3533ba6790500019a6a3392a9d6d5919af6e9` (`761115b5dda4d6e258099d628d3648e166a02367`)
-- **Cloud Build Provenance**: Build ID `74fff5f7-e6f3-4282-90f9-d41308a03793` (`SUCCESS`), GitHub CI Run `47549962873` (`success` across all 3 jobs including Trivy scan)
+- **Public Application Service**: `causecall-staging` (GCP Project `causecall`, Region `asia-south1`, `--allow-unauthenticated`, `min-instances=0`, `max-instances=1`, `concurrency=20`, `memory=2Gi`, `cpu=2`)
+- **Private Sandbox Service**: `causecall-sandbox-staging` (`--no-allow-unauthenticated`, IAM invoker restricted strictly to `causecall-runner@causecall.iam.gserviceaccount.com`)
 - **State & Storage**: Firestore Native `(default)` in `asia-south1`, Private GCS evidence bucket `gs://causecall-evidence-125491612693` (UBLA + Public Access Prevention enforced)
 
 ## 2. Public Surface Hardening & Visitor Access Model
@@ -55,7 +50,8 @@ All consumption guardrails are stored in Firestore `config/runtime_quotas` (`Run
 
 # Or call HTTPS admin endpoint with Secret Manager admin token (causes zero Cloud Run downtime)
 $tok = gcloud secrets versions access latest --secret=causecall-a2a-token --project=causecall
-.venv\Scripts\python.exe scripts\manage_quotas.py --url "https://causecall-staging-vwwtwgefpa-el.a.run.app" --token $tok --preset sustainable
+$url = gcloud run services describe causecall-staging --project=causecall --region=asia-south1 --format="value(status.url)"
+.venv\Scripts\python.exe scripts\manage_quotas.py --url $url --token $tok --preset sustainable
 
 # Instant software kill switch (blocks all active sessions, voice streams & provider calls without redeploy)
 .venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset lockdown --note "incident-stop"
@@ -66,7 +62,7 @@ gcloud run services update causecall-staging --max-instances=0 --region asia-sou
 
 ## 5. Observed Live Public Acceptance Verification
 
-Verified against `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`761115b`, `causecall-staging-00024-jr2` & `causecall-sandbox-staging-00008-hcb`):
+Verified against the deployed Cloud Run `causecall-staging` & `causecall-sandbox-staging` services:
 - `scripts/smoke_e2e.py --timeout 240`: **14/14 PASS** (live Vertex AI reasoning turn, SSE live + replay, proposal edit-invalidation & reject, Firestore approval & receipt, MCP `initialize` + 9 tools + `401` unauth guard).
 - `scripts/run_browser_qa.py`: **PASS** across Desktop `1440x900` (`969ms`), Tablet `768x1024` (`687ms`), and Mobile `360x800` (`674ms`) with `0` console/page errors, `0` horizontal overflow, verified keyboard navigation, and live UI sandbox execution.
 - Live acceptance & security checks (`evidence/prod-acceptance-results.json`):
@@ -79,4 +75,4 @@ Verified against `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`761115b`,
   - Public route hardening (`/docs`, `/redoc`, `/openapi.json` -> `404`; `/api/eval/results` -> `403`; sandbox -> `403`): **PASS**
   - Live `gemini-3.8-live` readiness (`asia-south1`, `state=ready`, dynamic quota `600s` -> `300s` -> `unavailable`): **PASS**
   - Non-redeploy runtime limit tightening & emergency kill switch (`HTTP 429`/`503`) preserving historical daily usage (`session_count=51`): **PASS**
-- **Human Microphone Audio UAT**: Pending interactive operator completion using live microphone on `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`docs/MANUAL_VOICE_EVALUATION.md`, cases `MVC-04..08`, `MVC-11..13`).
+- **Human Microphone Audio UAT**: Pending interactive operator completion using live microphone on the deployed Cloud Run service (`docs/MANUAL_VOICE_EVALUATION.md`, cases `MVC-04..08`, `MVC-11..13`).
