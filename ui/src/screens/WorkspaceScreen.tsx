@@ -1377,7 +1377,12 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             {incident && (
               <>
-                {!activeProposal && !sendingTurn && launchingScenario === null && incident.status !== 'RESOLVED' && canMutate && (
+                {!activeProposal &&
+                  !sendingTurn &&
+                  launchingScenario === null &&
+                  Boolean(incident.verified_report_ref) &&
+                  !['DETECTED', 'INVESTIGATING', 'NEEDS_EVIDENCE', 'RESOLVED'].includes(incident.status) &&
+                  canMutate && (
                   <button
                     type="button"
                     onClick={handleDraftProposal}
