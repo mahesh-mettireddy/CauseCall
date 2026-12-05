@@ -42,7 +42,7 @@ All consumption guardrails are stored in Firestore `config/runtime_quotas` (`Run
 
 ```powershell
 # Inspect current runtime quotas & daily usage counters (Direct Firestore via ADC)
-.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall show
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall
 
 # Raise allowances temporarily for manual UAT & demo recording (current active preset)
 .venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset testing --updated-by operator

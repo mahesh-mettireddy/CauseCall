@@ -554,7 +554,7 @@ All 10 consumption limits reside in Firestore `config/runtime_quotas` (see `docs
 
 ```powershell
 # Inspect active quotas & daily usage counters
-.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall show
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall
 
 # Switch dynamically between generous testing/demo allowances and sustainable production limits
 .venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset testing
