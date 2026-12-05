@@ -46,6 +46,8 @@ import { VoiceLiveBar } from '../components/VoiceLiveBar';
 import {
   Activity,
   AlertCircle,
+  ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -53,7 +55,10 @@ import {
   FilePlus2,
   FileSearch,
   FlaskConical,
+  HelpCircle,
   ListFilter,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
@@ -313,6 +318,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const [customTraceId, setCustomTraceId] = useState('');
 
   // Progressive disclosure: collapsed by default on landing
+  const [desktopRailOpen, setDesktopRailOpen] = useState(false);
   const [desktopInspectorOpen, setDesktopInspectorOpen] = useState(false);
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
@@ -859,8 +865,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   };
 
   const inspectorContent = (
-    <div className="flex flex-col h-full bg-[#18212E] text-slate-100">
-      <div className="p-3 border-b border-[#2A3649] flex items-center justify-between gap-2">
+    <div className="flex flex-col h-full bg-[var(--cc-surface)] text-[var(--cc-text)]">
+      <div className="p-3 border-b border-[var(--cc-border)] flex items-center justify-between gap-2">
         <div role="tablist" aria-label="Inspector views" className="flex items-center gap-1">
           {(['evidence', 'trace', 'receipts'] as const).map((tab) => (
             <button
@@ -869,10 +875,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
               type="button"
               aria-selected={inspectorTab === tab}
               onClick={() => setInspectorTab(tab)}
-              className={`min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-semibold capitalize transition-colors ${
+              className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium capitalize transition-colors ${
                 inspectorTab === tab
-                  ? 'bg-[#4F46E5] text-white'
-                  : 'text-slate-300 hover:bg-[#10151E]'
+                  ? 'bg-[var(--cc-accent)] text-white font-semibold'
+                  : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-surface-alt)]'
               }`}
             >
               {tab}
@@ -883,7 +889,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           <button
             type="button"
             onClick={() => onOpenAuditDrawer(incident.incident_id)}
-            className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#10151E] hover:bg-slate-800 text-[#818CF8] border border-[#2A3649] text-xs font-medium"
+            className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-accent-fg)] border border-[var(--cc-border)] text-xs font-medium"
           >
             Audit Ledger
           </button>
@@ -892,14 +898,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
 
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {!incident ? (
-          <div className="text-xs text-slate-300 p-4 rounded-xl bg-[#10151E] border border-[#2A3649] text-center">
-            Start a conversation or try a live incident to inspect verified evidence, traces, and audit receipts.
+          <div className="text-xs text-[var(--cc-text-muted)] p-4 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-center">
+            Start a conversation or run a discovery scenario to inspect verified evidence, traces, and receipts.
           </div>
         ) : inspectorTab === 'evidence' ? (
           <>
             {reportTrust && <TrustMeter trust={reportTrust} />}
             {evidenceCards.length === 0 ? (
-              <div className="text-xs text-slate-300 p-4 rounded-xl bg-[#10151E] border border-[#2A3649]">
+              <div className="text-xs text-[var(--cc-text-muted)] p-4 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
                 No verified evidence cards collected yet. Ask CauseCall to investigate this incident.
               </div>
             ) : (
@@ -913,7 +919,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         ) : (
           <div className="space-y-3">
             {operations.flatMap((op) => op.receipts || []).length === 0 ? (
-              <div className="text-xs text-slate-300 p-4 rounded-xl bg-[#10151E] border border-[#2A3649]">
+              <div className="text-xs text-[var(--cc-text-muted)] p-4 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
                 No external receipts recorded yet. Receipts appear only after explicit on-screen approval and GET verification.
               </div>
             ) : (
@@ -922,15 +928,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 .map((rec) => (
                   <div
                     key={rec.receipt_id}
-                    className="p-3 rounded-xl bg-[#10151E] border border-[#2A3649] text-xs space-y-1"
+                    className="p-3 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs space-y-1"
                   >
-                    <div className="font-mono font-semibold text-slate-100">
-                      {rec.provider} • {rec.external_id}
+                    <div className="font-mono font-semibold text-[var(--cc-text)]">
+                      {rec.provider} · {rec.external_id}
                     </div>
-                    <div className="text-slate-300">
-                      Status: {rec.status} • GET Verified: {String(rec.verified_via_get)}
+                    <div className="text-[var(--cc-text-secondary)]">
+                      Status: {rec.status} · GET Verified: {String(rec.verified_via_get)}
                     </div>
-                    <div className="text-[11px] font-mono text-slate-400">
+                    <div className="text-[11px] font-mono text-[var(--cc-text-muted)]">
                       Observed: {rec.observed_at}
                     </div>
                   </div>
@@ -943,34 +949,40 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   );
 
   const railContent = (
-    <div className="flex flex-col h-full bg-[#18212E] text-slate-100">
-      <div className="p-3 border-b border-[#2A3649] flex items-center justify-between">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-          Recent Incidents
+    <div className="flex flex-col h-full bg-[var(--cc-surface)] text-[var(--cc-text)]">
+      <div className="p-3 border-b border-[var(--cc-border)] flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--cc-text-muted)]">
+          Session Incidents
         </h2>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={loadRecentIncidents}
+            aria-label="Refresh incidents"
+            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)] hover:text-[var(--cc-text)]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-2.5 border-b border-[var(--cc-border)]">
         <button
           type="button"
-          onClick={loadRecentIncidents}
-          aria-label="Refresh incidents"
-          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-[#10151E]"
+          onClick={() => {
+            onSelectIncident(null);
+            setMobileRailOpen(false);
+          }}
+          className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} aria-hidden="true" />
+          New Investigation
         </button>
       </div>
+
       <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {recentIncidents.length === 0 ? (
-          <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs text-slate-300 space-y-2">
-            <p>No active incidents yet. Try a live incident or describe an issue.</p>
-            <button
-              type="button"
-              onClick={() => {
-                onSelectIncident(null);
-                setMobileRailOpen(false);
-              }}
-              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-xs"
-            >
-              New Investigation
-            </button>
+          <div className="p-3 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text-muted)] text-center">
+            No incidents in this session yet.
           </div>
         ) : (
           recentIncidents.map((item) => {
@@ -983,89 +995,280 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   onSelectIncident(item.incident_id);
                   setMobileRailOpen(false);
                 }}
-                className={`w-full text-left p-2.5 rounded-lg border transition-colors ${
+                className={`w-full text-left p-2.5 rounded-xl border transition-colors ${
                   active
-                    ? 'bg-[#6366F1]/15 border-[#6366F1] text-white'
-                    : 'bg-[#10151E] border-[#2A3649] text-slate-200 hover:border-slate-500'
+                    ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)] text-[var(--cc-text)]'
+                    : 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)] text-[var(--cc-text-secondary)] hover:border-[var(--cc-border-strong)]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
-                  <span className="font-mono text-[11px] font-semibold text-[#818CF8] truncate">
+                  <span className="font-mono text-[11px] font-semibold text-[var(--cc-accent-fg)] truncate">
                     {item.incident_id}
                   </span>
-                  <span className="text-[11px] font-mono text-slate-300">{item.severity}</span>
+                  <span className="text-[11px] font-mono text-[var(--cc-text-muted)]">{item.severity}</span>
                 </div>
-                <div className="text-xs font-medium line-clamp-2">{item.title}</div>
-                <div className="text-[11px] font-mono text-slate-400 mt-1 truncate">
-                  {item.status} • rev {item.revision}
+                <div className="text-xs font-medium line-clamp-2 text-[var(--cc-text)]">{item.title}</div>
+                <div className="text-[11px] font-mono text-[var(--cc-text-muted)] mt-1 truncate">
+                  {item.status} · rev {item.revision}
                 </div>
               </button>
             );
           })
         )}
       </div>
-      <div className="p-2.5 border-t border-[#2A3649] space-y-1.5">
-        <button
-          type="button"
-          onClick={() => {
-            onSelectIncident(null);
-            setMobileRailOpen(false);
-          }}
-          className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold"
-        >
-          + New Issue
-        </button>
+
+      <div className="p-2.5 border-t border-[var(--cc-border)]">
         <button
           type="button"
           onClick={onNavigateIncidents}
-          className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium"
+          className="w-full min-h-[36px] px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] text-xs font-medium"
         >
-          All Incidents
+          View All Incidents
         </button>
       </div>
     </div>
   );
 
+  // Genuine 6-stage state derivation (no simulated timers)
+  const activeStage = useMemo(() => {
+    if (sendingTurn || launchingScenario !== null || incident?.status === 'INVESTIGATING' || incident?.status === 'VERIFYING') {
+      return 'in_progress';
+    }
+    if (incident?.status === 'RESOLVED' || incident?.status === 'ROOT_CAUSE_VERIFIED' || reportTrust?.policy_action === 'CONCLUDE') {
+      return 'verified_finding';
+    }
+    if (activeProposal) {
+      return 'proposed';
+    }
+    if (incident?.status === 'NEEDS_EVIDENCE' || reportTrust?.policy_action === 'ABSTAIN') {
+      return 'insufficient';
+    }
+    if (reportTrust?.gate_outcome === 'SUPPORTED_HYPOTHESIS' || independentVerification?.status === 'disputed') {
+      return 'suspected';
+    }
+    if (evidenceCards.length > 0 || artifacts.length > 0) {
+      return 'evidence_discovered';
+    }
+    return 'in_progress';
+  }, [sendingTurn, launchingScenario, incident?.status, reportTrust, activeProposal, independentVerification?.status, evidenceCards.length, artifacts.length]);
+
+  const composerBlock = (
+    <div className="w-full space-y-2.5">
+      {(turnError || attachmentError) && (
+        <div
+          role="alert"
+          className="p-2.5 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)] flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{turnError || attachmentError}</span>
+        </div>
+      )}
+
+      {attachments.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {attachments.map((att) => (
+            <span
+              key={att.attachment_id}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)]"
+            >
+              <Paperclip className="w-3 h-3 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              <span className="truncate max-w-[140px]">{att.filename}</span>
+              {att.pii_masked_count > 0 && (
+                <span className="text-[10px] font-mono text-[var(--cc-warning-fg)]">
+                  {att.pii_masked_count} PII masked
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => removeAttachment(att.attachment_id)}
+                aria-label={`Remove ${att.filename}`}
+                className="text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </span>
+          ))}
+          <span className="text-[11px] font-mono text-[var(--cc-text-muted)]">
+            {attachments.length}/{MAX_ATTACHMENTS} files
+          </span>
+        </div>
+      )}
+
+      <div className="rounded-2xl border border-[var(--cc-border-strong)] bg-[var(--cc-surface)] p-2.5 sm:p-3 shadow-[var(--cc-shadow-md)] space-y-2">
+        {incident && (
+          <div className="flex flex-wrap items-center gap-2 text-xs px-1 pb-1 border-b border-[var(--cc-border)]">
+            <div className="inline-flex items-center gap-1">
+              <Compass className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              <label htmlFor="steering-mode-select" className="text-[var(--cc-text-muted)]">
+                Mode:
+              </label>
+              <select
+                id="steering-mode-select"
+                value={steeringMode}
+                onChange={(e) => setSteeringMode(e.target.value as 'guide' | 'redirect')}
+                className="min-h-[28px] px-2 py-0.5 rounded-md bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
+              >
+                <option value="guide">Guide</option>
+                <option value="redirect">Redirect Hypothesis</option>
+              </select>
+            </div>
+
+            {artifacts.length > 0 && (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <label htmlFor="artifact-context-select" className="text-[var(--cc-text-muted)] shrink-0">
+                  Context:
+                </label>
+                <select
+                  id="artifact-context-select"
+                  value={selectedContextArtifactId}
+                  onChange={(e) => setSelectedContextArtifactId(e.target.value)}
+                  className="min-h-[28px] px-2 py-0.5 rounded-md bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)] max-w-full"
+                >
+                  <option value="">All scoped evidence</option>
+                  {artifacts.map((a) => (
+                    <option key={a.artifact_id} value={a.artifact_id}>
+                      {a.title} ({a.kind})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        )}
+
+        <label htmlFor="workspace-composer-input" className="sr-only">
+          Ask CauseCall about an incident
+        </label>
+        <textarea
+          ref={composerInputRef}
+          id="workspace-composer-input"
+          rows={incident ? 2 : 3}
+          value={composerText}
+          onChange={(e) => setComposerText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              handleUnifiedSubmit();
+            }
+          }}
+          placeholder={
+            canMutate
+              ? incident
+                ? 'Ask a follow-up, steer hypothesis, or attach redacted logs…'
+                : 'Describe the outage symptom or paste sanitized error logs…'
+              : 'Read-only guest mode — switch to Active session to investigate'
+          }
+          className="w-full px-2 py-1 bg-transparent border-0 focus:outline-none text-sm text-[var(--cc-text)] placeholder:text-[var(--cc-text-muted)] resize-none"
+        />
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".txt,.log,.json,.md,.csv,.pdf"
+              onChange={(e) => handleFilesSelected(e.target.files)}
+              className="hidden"
+              aria-label="Attach sanitized files"
+            />
+            <button
+              type="button"
+              disabled={uploadingFile || attachments.length >= MAX_ATTACHMENTS || !canMutate}
+              onClick={() => fileInputRef.current?.click()}
+              title="Attach up to 5 files (2 MB each, 10 MB total)"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-40"
+            >
+              <Paperclip className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              <span>{uploadingFile ? 'Uploading…' : 'Attach Logs'}</span>
+            </button>
+          </div>
+
+          {sendingTurn ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold"
+            >
+              <Square className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!composerText.trim() || !canMutate || launchingScenario !== null}
+              onClick={() => handleUnifiedSubmit()}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+            >
+              <Send className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{incident ? 'Send' : 'Investigate'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <p className="text-[11px] text-center text-[var(--cc-text-muted)]">
+        Synthetic data only · Audio &amp; text PII is scrubbed; voice never executes mutations without explicit on-screen approval.
+      </p>
+    </div>
+  );
+
   return (
     <div className="flex-1 flex min-h-0 max-w-full overflow-x-clip">
-      {/* Desktop Left Incident Rail (220px) */}
-      <aside aria-label="Incident list" className="hidden lg:block w-[220px] shrink-0 border-r border-[var(--cc-border)]">
-        {railContent}
-      </aside>
+      {/* Desktop Collapsible Left Incident Rail (248px when open) */}
+      {desktopRailOpen && (
+        <aside aria-label="Incident list" className="hidden lg:block w-[248px] shrink-0 border-r border-[var(--cc-border)]">
+          {railContent}
+        </aside>
+      )}
 
-      {/* Center Assistant-First Workspace */}
+      {/* Center Conversational Workspace */}
       <section aria-label="Incident workspace" className="flex-1 min-w-0 flex flex-col bg-[var(--cc-canvas)]">
-        {/* Sub-header */}
-        <div className="px-3 sm:px-4 py-2.5 border-b border-[var(--cc-border)] bg-[var(--cc-surface)]/80 flex flex-wrap items-center justify-between gap-2">
+        {/* Clean Sub-header */}
+        <div className="px-3 sm:px-5 py-2 border-b border-[var(--cc-border)] bg-[var(--cc-surface)]/75 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap min-w-0">
             <button
               type="button"
               onClick={() => setMobileRailOpen(true)}
-              className="lg:hidden min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--cc-canvas)] border border-[var(--cc-border)] text-xs"
+              className="lg:hidden min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
             >
-              <ListFilter className="w-4 h-4" aria-hidden="true" />
-              <span>Incidents</span>
+              <ListFilter className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>History{recentIncidents.length > 0 ? ` (${recentIncidents.length})` : ''}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDesktopRailOpen((v) => !v)}
+              aria-label={desktopRailOpen ? 'Collapse incident history' : 'Open incident history'}
+              className="hidden lg:inline-flex min-h-[34px] items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-text-secondary)]"
+            >
+              {desktopRailOpen ? (
+                <PanelLeftClose className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              ) : (
+                <PanelLeftOpen className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              )}
+              <span>History{recentIncidents.length > 0 ? ` (${recentIncidents.length})` : ''}</span>
             </button>
 
             {incident ? (
               <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <span className="font-mono text-xs font-bold text-[#818CF8]">
+                <span className="font-mono text-xs font-semibold text-[var(--cc-accent-fg)]">
                   {incident.incident_id}
                 </span>
-                <h1 className="text-sm sm:text-base font-semibold truncate max-w-md">
+                <h1 className="text-sm font-semibold text-[var(--cc-text)] truncate max-w-md">
                   {incident.title}
                 </h1>
                 <IncidentStatusBadge status={incident.status} />
                 <SeverityBadge severity={incident.severity} />
                 {paused && (
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-amber-950/90 text-amber-200 border border-[#F59E0B]/50">
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border border-[var(--cc-warning-border)]">
                     PAUSED
                   </span>
                 )}
               </div>
             ) : (
               <span className="text-xs font-medium text-[var(--cc-text-muted)]">
-                Assistant Workspace
+                Voice-First Investigation
               </span>
             )}
           </div>
@@ -1077,18 +1280,18 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   <button
                     type="button"
                     onClick={handleDraftProposal}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold"
+                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold"
                   >
-                    <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Draft Proposal</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={handleExportHandover}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium"
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
                 >
-                  <Download className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+                  <Download className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
                   <span>{handoverCopied ? 'Copied' : 'Handover'}</span>
                 </button>
               </>
@@ -1097,25 +1300,22 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
             <button
               type="button"
               onClick={() => setMobileInspectorOpen(true)}
-              className="lg:hidden min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs text-slate-200"
+              className="lg:hidden min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
             >
-              <FileSearch className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span>Evidence</span>
+              <FileSearch className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+              <span>Inspector</span>
             </button>
 
             <button
               type="button"
               onClick={() => setDesktopInspectorOpen((v) => !v)}
-              aria-label={
-                desktopInspectorOpen ? 'Collapse evidence inspector' : 'Expand evidence inspector'
-              }
-              title={desktopInspectorOpen ? 'Collapse evidence inspector' : 'Open evidence & trace inspector'}
-              className="hidden lg:inline-flex min-h-[40px] items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium"
+              aria-label={desktopInspectorOpen ? 'Collapse evidence inspector' : 'Expand evidence inspector'}
+              className="hidden lg:inline-flex min-h-[34px] items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] text-xs font-medium"
             >
               {desktopInspectorOpen ? (
-                <PanelRightClose className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+                <PanelRightClose className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
               ) : (
-                <PanelRightOpen className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+                <PanelRightOpen className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
               )}
               <span>Inspector</span>
             </button>
@@ -1123,97 +1323,119 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         </div>
 
         {/* Main Scroll Area */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
           {!incident ? (
-            <div className="max-w-3xl mx-auto my-2 sm:my-6 space-y-5">
-              {/* Assistant-First Landing Hero */}
-              <div className="rounded-2xl border border-[#2A3649] bg-[#18212E] text-slate-100 p-5 sm:p-7 space-y-4">
-                <div className="space-y-2">
-                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                    What happened?
-                  </h1>
-                  <p className="text-sm text-slate-300 leading-relaxed max-w-2xl">
-                    Ask CauseCall in voice or text, or attach redacted logs and snippets. Evidence is
-                    verified deterministically, and remediation actions always require your explicit
-                    on-screen approval.
-                  </p>
-                </div>
-
-                {/* Unified Voice Bar on Landing */}
+            <div className="max-w-3xl mx-auto w-full py-2 sm:py-6 flex flex-col items-center gap-7">
+              {/* Unboxed Voice-First Hero */}
+              <div className="w-full flex flex-col items-center text-center gap-4">
                 <VoiceLiveBar
                   session={session}
                   incidentId={null}
                   pendingProposal={null}
                   voiceStatusInfo={voiceStatusInfo}
                   languageHint={languageHint}
+                  variant="hero"
+                  investigatingExternal={sendingTurn || launchingScenario !== null}
                   onLanguageHintChange={setLanguageHint}
                   onVoiceStateChange={onVoiceStateChange}
                   onFallbackToText={(corrected) => setComposerText(corrected)}
                   onMicDenied={() => composerInputRef.current?.focus()}
                 />
 
-                {/* Try a Live Incident (Scenario A & B - purely symptom-based) */}
-                <div className="space-y-2 pt-1">
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-                      <span>Try a live incident</span>
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={onNavigateSandbox}
-                      className="text-xs text-[#818CF8] hover:underline inline-flex items-center gap-1"
-                    >
-                      <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Open Sandbox Controls</span>
-                    </button>
-                  </div>
+                <div className="space-y-2 max-w-xl">
+                  <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight text-[var(--cc-text)]">
+                    Every incident has a cause. Just ask.
+                  </h1>
+                  <p className="text-sm text-[var(--cc-text-muted)] leading-relaxed">
+                    Investigate live outages hands-free by voice or text, inspect pinned code &amp; log evidence, and verify fixes before closing.
+                  </p>
+                </div>
+              </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      disabled={launchingScenario !== null || sendingTurn}
-                      onClick={() => handleLaunchScenario('A')}
-                      className="text-left p-3.5 rounded-xl bg-[#10151E] hover:border-[#6366F1] border border-[#2A3649] transition-colors space-y-1 disabled:opacity-50"
-                    >
-                      <div className="text-xs font-semibold text-[#818CF8]">
-                        {launchingScenario === 'A'
-                          ? 'Starting Scenario A…'
-                          : 'Scenario A • Midnight transfer failure'}
-                      </div>
-                      <div className="text-xs text-slate-300 leading-snug">
-                        Same-day ₹45,000 transfer at 00:30 IST fails with a processing window error.
-                      </div>
-                    </button>
+              {/* Cohesive Centered Composer */}
+              {composerBlock}
 
-                    <button
-                      type="button"
-                      disabled={launchingScenario !== null || sendingTurn}
-                      onClick={() => handleLaunchScenario('B')}
-                      className="text-left p-3.5 rounded-xl bg-[#10151E] hover:border-[#6366F1] border border-[#2A3649] transition-colors space-y-1 disabled:opacity-50"
-                    >
-                      <div className="text-xs font-semibold text-[#818CF8]">
-                        {launchingScenario === 'B'
-                          ? 'Starting Scenario B…'
-                          : 'Scenario B • High-value block or fee mismatch'}
-                      </div>
-                      <div className="text-xs text-slate-300 leading-snug">
-                        ₹1,00,000 daytime transfer fails or applies an unexpected fee.
-                      </div>
-                    </button>
-                  </div>
+              {/* Curated Live Discovery Scenarios */}
+              <div className="w-full space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--cc-text-muted)] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+                    <span>Live Failure Scenarios</span>
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={onNavigateSandbox}
+                    className="text-xs font-medium text-[var(--cc-accent-fg)] hover:underline inline-flex items-center gap-1"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Customize in Sandbox</span>
+                  </button>
                 </div>
 
-                {/* Bring Your Own Issue (Scenario C custom SANITIZED incident creator) */}
-                <div className="pt-1 border-t border-[#2A3649]">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <button
+                    type="button"
+                    disabled={launchingScenario !== null || sendingTurn}
+                    onClick={() => handleLaunchScenario('A')}
+                    className="group text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-all space-y-2.5 shadow-[var(--cc-shadow-sm)] disabled:opacity-50"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">
+                        Scenario A · Midnight Settlement
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
+                        ₹45,000 @ 00:30 IST
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--cc-text)] leading-relaxed">
+                      <strong>Problem &amp; failure:</strong> Same-day transfer immediately rejects with a processing-window error during early morning hours.
+                    </p>
+                    <p className="text-[11px] text-[var(--cc-text-muted)] leading-relaxed">
+                      <strong>Investigate:</strong> Clock boundaries, gateway logs, runbooks &amp; handler code.
+                    </p>
+                    <div className="pt-1 flex items-center gap-1 text-xs font-semibold text-[var(--cc-accent-fg)]">
+                      <span>{launchingScenario === 'A' ? 'Starting investigation…' : 'Start Scenario A'}</span>
+                      <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={launchingScenario !== null || sendingTurn}
+                    onClick={() => handleLaunchScenario('B')}
+                    className="group text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-all space-y-2.5 shadow-[var(--cc-shadow-sm)] disabled:opacity-50"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">
+                        Scenario B · High-Value Transfer
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
+                        ₹1,00,000 @ 12:00 IST
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--cc-text)] leading-relaxed">
+                      <strong>Problem &amp; failure:</strong> Boundary daytime transfer hits an unexpected rejection or fee calculation mismatch.
+                    </p>
+                    <p className="text-[11px] text-[var(--cc-text-muted)] leading-relaxed">
+                      <strong>Investigate:</strong> Limit checks, fee calculation behavior &amp; transaction ledger.
+                    </p>
+                    <div className="pt-1 flex items-center gap-1 text-xs font-semibold text-[var(--cc-accent-fg)]">
+                      <span>{launchingScenario === 'B' ? 'Starting investigation…' : 'Start Scenario B'}</span>
+                      <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
+                    </div>
+                  </button>
+                </div>
+
+                {/* Bring Your Own Issue (Collapsible Inline Form) */}
+                <div className="pt-1">
                   <button
                     type="button"
                     onClick={() => setShowCustomCreator((v) => !v)}
                     aria-expanded={showCustomCreator}
-                    className="inline-flex items-center gap-2 text-xs font-semibold text-slate-200 hover:text-white py-1.5"
+                    className="inline-flex items-center gap-2 text-xs font-medium text-[var(--cc-text-secondary)] hover:text-[var(--cc-text)] py-1.5"
                   >
-                    <FilePlus2 className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-                    <span>Bring your own issue</span>
+                    <FilePlus2 className="w-4 h-4 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+                    <span>Bring your own sanitized incident</span>
                     {showCustomCreator ? (
                       <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
                     ) : (
@@ -1224,14 +1446,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   {showCustomCreator && (
                     <form
                       onSubmit={handleCreateCustomIncident}
-                      className="mt-3 p-4 rounded-xl bg-[#10151E] border border-[#2A3649] space-y-3"
+                      className="mt-2 p-4 rounded-2xl bg-[var(--cc-surface)] border border-[var(--cc-border)] space-y-3 shadow-[var(--cc-shadow-sm)]"
                     >
-                      <div className="text-[11px] text-slate-300">
-                        Use synthetic or sanitized details only. Uploaded text and form inputs are automatically PII-scrubbed.
+                      <div className="text-[11px] text-[var(--cc-text-muted)]">
+                        Synthetic or scrubbed details only — personal tokens are redacted automatically.
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                         <div className="sm:col-span-2">
-                          <label htmlFor="custom-inc-title" className="block text-xs text-slate-300 mb-1">
+                          <label htmlFor="custom-inc-title" className="block text-xs text-[var(--cc-text-secondary)] mb-1">
                             Symptom Summary
                           </label>
                           <input
@@ -1241,21 +1463,19 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                             onChange={(e) => setCustomTitle(e.target.value)}
                             maxLength={200}
                             placeholder="e.g., Checkout webhook returning 502 after deploy"
-                            className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[#18212E] border border-[#2A3649] text-xs text-slate-100"
+                            className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
                             required
                           />
                         </div>
                         <div>
-                          <label htmlFor="custom-inc-sev" className="block text-xs text-slate-300 mb-1">
+                          <label htmlFor="custom-inc-sev" className="block text-xs text-[var(--cc-text-secondary)] mb-1">
                             Severity
                           </label>
                           <select
                             id="custom-inc-sev"
                             value={customSeverity}
-                            onChange={(e) =>
-                              setCustomSeverity(e.target.value as 'P1' | 'P2' | 'P3' | 'P4')
-                            }
-                            className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[#18212E] border border-[#2A3649] text-xs text-slate-100"
+                            onChange={(e) => setCustomSeverity(e.target.value as 'P1' | 'P2' | 'P3' | 'P4')}
+                            className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
                           >
                             <option value="P1">P1 (Critical)</option>
                             <option value="P2">P2 (High)</option>
@@ -1265,7 +1485,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         </div>
                       </div>
                       <div>
-                        <label htmlFor="custom-inc-desc" className="block text-xs text-slate-300 mb-1">
+                        <label htmlFor="custom-inc-desc" className="block text-xs text-[var(--cc-text-secondary)] mb-1">
                           Observed Symptoms &amp; Context
                         </label>
                         <textarea
@@ -1274,14 +1494,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                           value={customDescription}
                           onChange={(e) => setCustomDescription(e.target.value)}
                           maxLength={2000}
-                          placeholder="Paste sanitized error messages, timestamps, or behavior..."
-                          className="w-full p-2.5 rounded-lg bg-[#18212E] border border-[#2A3649] text-xs text-slate-100"
+                          placeholder="Paste sanitized error messages, timestamps, or behavior…"
+                          className="w-full p-2.5 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
                           required
                         />
                       </div>
                       <div className="flex flex-wrap items-end justify-between gap-2">
                         <div className="flex-1 min-w-[180px]">
-                          <label htmlFor="custom-inc-trace" className="block text-xs text-slate-300 mb-1">
+                          <label htmlFor="custom-inc-trace" className="block text-xs text-[var(--cc-text-secondary)] mb-1">
                             Trace ID (optional)
                           </label>
                           <input
@@ -1291,18 +1511,16 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                             onChange={(e) => setCustomTraceId(e.target.value)}
                             maxLength={128}
                             placeholder="Optional trace reference"
-                            className="w-full min-h-[38px] px-3 py-1 rounded-lg bg-[#18212E] border border-[#2A3649] text-xs font-mono text-slate-100"
+                            className="w-full min-h-[38px] px-3 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text)]"
                           />
                         </div>
                         <button
                           type="submit"
                           disabled={launchingScenario !== null || !canMutate}
-                          className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold disabled:opacity-50"
+                          className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold disabled:opacity-50"
                         >
                           <Send className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>
-                            {launchingScenario === 'C' ? 'Creating…' : 'Create & Investigate'}
-                          </span>
+                          <span>{launchingScenario === 'C' ? 'Creating…' : 'Create & Investigate'}</span>
                         </button>
                       </div>
                     </form>
@@ -1311,47 +1529,83 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
               </div>
             </div>
           ) : (
-            <>
-              {/* Active Incident Context Banner + Steering Controls */}
-              <div className="rounded-xl border border-[#2A3649] bg-[#18212E] text-slate-100 p-3.5 text-xs space-y-2.5">
+            <div className="max-w-4xl mx-auto w-full space-y-4">
+              {/* Investigation State Classification Pill Bar */}
+              <div
+                aria-label="Investigation progress stage"
+                className="flex flex-wrap items-center gap-1.5 p-2 rounded-xl border border-[var(--cc-border)] bg-[var(--cc-surface)] text-[11px]"
+              >
+                {[
+                  { id: 'in_progress', label: 'Investigation in progress' },
+                  { id: 'evidence_discovered', label: 'Evidence discovered' },
+                  { id: 'suspected', label: 'Suspected root cause' },
+                  { id: 'verified_finding', label: 'Verified finding' },
+                  { id: 'insufficient', label: 'Insufficient evidence' },
+                  { id: 'proposed', label: 'Proposed correction' },
+                ].map((st) => {
+                  const isCurrent = activeStage === st.id;
+                  return (
+                    <span
+                      key={st.id}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium border transition-colors ${
+                        isCurrent
+                          ? st.id === 'verified_finding'
+                            ? 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)] font-semibold'
+                            : st.id === 'insufficient'
+                              ? 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)] font-semibold'
+                              : 'bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border-[var(--cc-accent-border)] font-semibold'
+                          : 'bg-transparent text-[var(--cc-text-muted)] border-transparent'
+                      }`}
+                    >
+                      {isCurrent ? (
+                        <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <HelpCircle className="w-3 h-3 shrink-0 opacity-40" aria-hidden="true" />
+                      )}
+                      <span>{st.label}</span>
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* Concise Incident Summary + Steering Controls */}
+              <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] text-[var(--cc-text)] p-4 text-xs space-y-3 shadow-[var(--cc-shadow-sm)]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-slate-300">
-                    Trace <strong className="text-slate-100">{incident.trace_id}</strong> • Bad SHA{' '}
-                    <strong className="text-[#818CF8]">{incident.bad_sha.slice(0, 12)}</strong>
+                  <span className="font-mono text-[var(--cc-text-muted)]">
+                    Trace <strong className="text-[var(--cc-text)]">{incident.trace_id}</strong> · Bad{' '}
+                    <strong className="text-[var(--cc-accent-fg)]">{incident.bad_sha.slice(0, 10)}</strong>
                     {incident.fixed_sha && (
                       <>
                         {' '}
-                        • Fixed SHA{' '}
-                        <strong className="text-[#22C55E]">{incident.fixed_sha.slice(0, 12)}</strong>
+                        · Fixed <strong className="text-[var(--cc-success-fg)]">{incident.fixed_sha.slice(0, 10)}</strong>
                       </>
                     )}
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
                     {routingDecision && (
-                      <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[#10151E] border border-[#2A3649] text-slate-200">
-                        route: {routingDecision.route}
+                      <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text-secondary)]">
+                        {routingDecision.route} · {routingDecision.model}
                       </span>
                     )}
                     {typeof latestMeasurements?.latency_ms === 'number' && (
-                      <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[#10151E] border border-[#2A3649] text-slate-200">
+                      <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text-secondary)]">
                         {latestMeasurements.latency_ms}ms
                         {typeof latestMeasurements.tokens === 'number'
-                          ? ` • ${latestMeasurements.tokens} tok`
+                          ? ` · ${latestMeasurements.tokens} tok`
                           : ''}
                       </span>
                     )}
-                    {incident.policy_action && (
-                      <VerificationBadge level={incident.policy_action} />
-                    )}
+                    {incident.policy_action && <VerificationBadge level={incident.policy_action} />}
                   </div>
                 </div>
 
-                <p className="text-slate-200 leading-relaxed">{incident.description}</p>
+                <p className="text-[var(--cc-text-secondary)] text-xs sm:text-sm leading-relaxed">
+                  {incident.description}
+                </p>
 
-                {/* Human Steering Bar: Pause / Resume / Stop */}
-                <div className="pt-2 border-t border-[#2A3649] flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-300">
-                    Human steering: guide, redirect, pause, resume, or stop active investigation.
+                <div className="pt-2.5 border-t border-[var(--cc-border)] flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--cc-text-muted)]">
+                    Steer investigation live or pause/stop active execution.
                   </span>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {!paused ? (
@@ -1359,7 +1613,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         type="button"
                         disabled={steeringBusy || !canMutate}
                         onClick={handlePause}
-                        className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-xs font-medium text-amber-200 disabled:opacity-40"
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs font-medium text-[var(--cc-warning-fg)] disabled:opacity-40"
                       >
                         <Pause className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Pause</span>
@@ -1369,7 +1623,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         type="button"
                         disabled={steeringBusy || !canMutate}
                         onClick={handleResume}
-                        className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-950 hover:bg-emerald-900 border border-[#22C55E]/50 text-xs font-semibold text-emerald-200 disabled:opacity-40"
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-success-soft)] border border-[var(--cc-success-border)] text-xs font-semibold text-[var(--cc-success-fg)] disabled:opacity-40"
                       >
                         <Play className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Resume</span>
@@ -1379,22 +1633,22 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                       type="button"
                       disabled={steeringBusy || (!sendingTurn && !canMutate)}
                       onClick={handleStop}
-                      className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-[#EF4444]/50 text-xs font-semibold text-rose-200 disabled:opacity-40"
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs font-semibold text-[var(--cc-danger-fg)] disabled:opacity-40"
                     >
-                      <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                      <Square className="w-3 h-3" aria-hidden="true" />
                       <span>Stop</span>
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Backend-Driven Live Activity Feed (strictly backend events, no fake timers/bars) */}
+              {/* Genuine Agent Activity Timeline */}
               {liveActivityFeed.length > 0 && (
-                <div className="rounded-xl border border-[#2A3649] bg-[#18212E] text-slate-100 p-3 space-y-2">
+                <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                      <Activity className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-                      <span>Live Activity</span>
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[var(--cc-text-muted)] flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+                      <span>Agent Activity Timeline</span>
                     </span>
                     <button
                       type="button"
@@ -1402,36 +1656,36 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         setInspectorTab('trace');
                         setDesktopInspectorOpen(true);
                       }}
-                      className="text-[11px] text-[#818CF8] hover:underline"
+                      className="text-[11px] font-medium text-[var(--cc-accent-fg)] hover:underline"
                     >
-                      Full Trace ({events.length})
+                      Inspect Full Trace ({events.length})
                     </button>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
+                  <ol className="flex flex-wrap gap-1.5">
                     {liveActivityFeed.map((evt) => {
                       const lat =
                         typeof evt.payload?.latency_ms === 'number'
-                          ? ` • ${evt.payload.latency_ms}ms`
+                          ? ` · ${evt.payload.latency_ms}ms`
                           : '';
                       return (
-                        <span
+                        <li
                           key={evt.event_id}
-                          className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-1 rounded bg-[#10151E] border border-[#2A3649] text-slate-200"
+                          className="inline-flex items-center gap-1 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text-secondary)]"
                         >
                           <span>{formatActivityLabel(evt)}</span>
-                          {lat && <span className="text-[#818CF8]">{lat}</span>}
-                        </span>
+                          {lat && <span className="text-[var(--cc-accent-fg)]">{lat}</span>}
+                        </li>
                       );
                     })}
-                  </div>
+                  </ol>
                 </div>
               )}
 
-              {/* Collapsible Independent Verification Card */}
+              {/* Independent Verification Summary */}
               {independentVerification &&
                 (independentVerification.invoked ||
                   independentVerification.status !== 'skipped') && (
-                  <div className="rounded-xl border border-[#2A3649] bg-[#18212E] text-slate-100 p-3.5 space-y-2">
+                  <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-3.5 space-y-2">
                     <button
                       type="button"
                       onClick={() => setVerificationExpanded((v) => !v)}
@@ -1439,43 +1693,43 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                       className="w-full flex items-center justify-between gap-2 text-left"
                     >
                       <div className="flex items-center gap-2 flex-wrap">
-                        <ShieldCheck className="w-4 h-4 text-[#22C55E]" aria-hidden="true" />
-                        <span className="text-xs font-semibold text-slate-100">
-                          Independent verification
+                        <ShieldCheck className="w-4 h-4 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                        <span className="text-xs font-semibold text-[var(--cc-text)]">
+                          Independent Verification
                         </span>
                         <span
-                          className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                          className={`text-[11px] font-mono px-2 py-0.5 rounded-md border ${
                             independentVerification.status === 'agreed'
-                              ? 'bg-emerald-950/90 text-emerald-200 border-[#22C55E]/50'
+                              ? 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)]'
                               : independentVerification.status === 'disputed' ||
                                   independentVerification.status === 'clarification_needed'
-                                ? 'bg-amber-950/90 text-amber-200 border-[#F59E0B]/50'
-                                : 'bg-[#10151E] text-slate-300 border-[#2A3649]'
+                                ? 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)]'
+                                : 'bg-[var(--cc-surface-alt)] text-[var(--cc-text-secondary)] border-[var(--cc-border)]'
                           }`}
                         >
                           {independentVerification.status}
                         </span>
                         {typeof independentVerification.latency_ms === 'number' && (
-                          <span className="text-[11px] font-mono text-slate-400">
+                          <span className="text-[11px] font-mono text-[var(--cc-text-muted)]">
                             {independentVerification.latency_ms}ms
                           </span>
                         )}
                       </div>
                       {verificationExpanded ? (
-                        <ChevronDown className="w-4 h-4 text-slate-300" aria-hidden="true" />
+                        <ChevronDown className="w-4 h-4 text-[var(--cc-text-muted)]" aria-hidden="true" />
                       ) : (
-                        <ChevronRight className="w-4 h-4 text-slate-300" aria-hidden="true" />
+                        <ChevronRight className="w-4 h-4 text-[var(--cc-text-muted)]" aria-hidden="true" />
                       )}
                     </button>
 
                     {verificationExpanded && (
-                      <div className="pt-2 border-t border-[#2A3649] text-xs space-y-2">
+                      <div className="pt-2.5 border-t border-[var(--cc-border)] text-xs space-y-2">
                         {independentVerification.findings.length > 0 && (
                           <div>
-                            <div className="text-[11px] font-semibold text-slate-300 mb-1">
+                            <div className="text-[11px] font-semibold text-[var(--cc-text-muted)] mb-1">
                               Findings
                             </div>
-                            <ul className="list-disc pl-4 space-y-0.5 text-slate-200">
+                            <ul className="list-disc pl-4 space-y-0.5 text-[var(--cc-text-secondary)]">
                               {independentVerification.findings.map((f, idx) => (
                                 <li key={idx}>{f}</li>
                               ))}
@@ -1484,10 +1738,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         )}
                         {independentVerification.disagreements.length > 0 && (
                           <div>
-                            <div className="text-[11px] font-semibold text-amber-300 mb-1">
+                            <div className="text-[11px] font-semibold text-[var(--cc-warning-fg)] mb-1">
                               Disagreements
                             </div>
-                            <ul className="list-disc pl-4 space-y-0.5 text-amber-200">
+                            <ul className="list-disc pl-4 space-y-0.5 text-[var(--cc-warning-fg)]">
                               {independentVerification.disagreements.map((d, idx) => (
                                 <li key={idx}>{d}</li>
                               ))}
@@ -1495,9 +1749,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                           </div>
                         )}
                         {independentVerification.clarification_question && (
-                          <div className="p-2 rounded bg-[#10151E] border border-[#2A3649] text-slate-200">
-                            <strong>Clarification:</strong>{' '}
-                            {independentVerification.clarification_question}
+                          <div className="p-2.5 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)]">
+                            <strong>Clarification:</strong> {independentVerification.clarification_question}
                           </div>
                         )}
                       </div>
@@ -1505,7 +1758,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   </div>
                 )}
 
-              {/* Action Proposal & Explicit On-Screen Approval Card */}
+              {/* Governed Remediation Proposal & Verification Card */}
               <ApprovalCard
                 incident={incident}
                 proposal={activeProposal}
@@ -1515,9 +1768,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 voiceFeedback={voiceFeedback}
                 onUpdated={() => loadIncidentBundle(incident.incident_id)}
                 onOpenSessionModal={onOpenSessionModal}
+                onOpenAuditDrawer={() => onOpenAuditDrawer(incident.incident_id)}
               />
 
-              {/* Streamed Artifacts */}
+              {/* Grounded Artifacts */}
               {artifacts.length > 0 && (
                 <div className="space-y-3">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--cc-text-muted)]">
@@ -1539,7 +1793,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 </div>
               )}
 
-              {/* Conversation Thread */}
+              {/* Investigation Conversation Thread */}
               {thread.length > 0 && (
                 <div className="space-y-3">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--cc-text-muted)]">
@@ -1548,32 +1802,30 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   {thread.map((msg) => (
                     <div
                       key={msg.id}
-                      className={`rounded-xl p-3.5 border text-sm space-y-2 ${
+                      className={`rounded-2xl p-4 border text-sm space-y-2 ${
                         msg.role === 'user'
-                          ? 'bg-[#18212E] text-slate-100 border-[#6366F1]/50 ml-0 sm:ml-8'
-                          : 'bg-[#121A26] text-slate-100 border-[#2A3649] mr-0 sm:mr-8'
+                          ? 'bg-[var(--cc-accent-soft)] text-[var(--cc-text)] border-[var(--cc-accent-border)] ml-0 sm:ml-10'
+                          : 'bg-[var(--cc-surface)] text-[var(--cc-text)] border-[var(--cc-border)] mr-0 sm:mr-10 shadow-[var(--cc-shadow-sm)]'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-mono font-semibold text-[#818CF8]">
-                          {msg.role === 'user' ? 'Operator' : 'CauseCall'}{' '}
-                          {msg.modality === 'voice' ? '(Voice)' : ''}
+                        <span className="font-mono font-semibold text-[var(--cc-accent-fg)]">
+                          {msg.role === 'user' ? 'Operator' : 'CauseCall'}
+                          {msg.modality === 'voice' ? ' (Voice)' : ''}
                         </span>
                         <div className="flex items-center gap-2">
                           {typeof msg.measurements?.latency_ms === 'number' && (
-                            <span className="font-mono text-[11px] text-slate-400">
+                            <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
                               {msg.measurements.latency_ms}ms
                             </span>
                           )}
-                          {msg.verificationLevel && (
-                            <VerificationBadge level={msg.verificationLevel} />
-                          )}
-                          <span className="font-mono text-slate-400">
+                          {msg.verificationLevel && <VerificationBadge level={msg.verificationLevel} />}
+                          <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
                             {new Date(msg.ts).toLocaleTimeString()}
                           </span>
                         </div>
                       </div>
-                      <p className="text-slate-100 text-sm whitespace-pre-wrap leading-relaxed">
+                      <p className="text-[var(--cc-text)] text-sm whitespace-pre-wrap leading-relaxed">
                         {msg.text}
                       </p>
                       {msg.artifacts && msg.artifacts.length > 0 && (
@@ -1592,216 +1844,67 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 </div>
               )}
               <div ref={threadEndRef} />
-            </>
+            </div>
           )}
         </div>
 
-        {/* Sticky Unified Voice + Chat + Attachment Composer */}
-        <div className="sticky bottom-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur px-3 sm:px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] space-y-2.5">
-          {incident && (
-            <VoiceLiveBar
-              session={session}
-              incidentId={incident.incident_id}
-              pendingProposal={activeProposal}
-              voiceStatusInfo={voiceStatusInfo}
-              languageHint={languageHint}
-              onLanguageHintChange={setLanguageHint}
-              onVoiceStateChange={onVoiceStateChange}
-              onUserTranscriptFinal={(text) => {
-                setThread((prev) => [
-                  ...prev,
-                  {
-                    id: `voice-u-${Date.now()}`,
-                    role: 'user',
-                    text,
-                    ts: new Date().toISOString(),
-                    modality: 'voice',
-                  },
-                ]);
-              }}
-              onAssistantTranscriptFinal={(text) => {
-                setThread((prev) => [
-                  ...prev,
-                  {
-                    id: `voice-a-${Date.now()}`,
-                    role: 'assistant',
-                    text,
-                    ts: new Date().toISOString(),
-                    modality: 'voice',
-                  },
-                ]);
-              }}
-              onProposalReadback={() => {
-                loadIncidentBundle(incident.incident_id);
-              }}
-              onConfirmationFeedback={(fb) => {
-                setVoiceFeedback(fb);
-              }}
-              onToolEvent={() => {
-                loadIncidentBundle(incident.incident_id);
-              }}
-              onFallbackToText={(corrected) => setComposerText(corrected)}
-              onMicDenied={() => composerInputRef.current?.focus()}
-            />
-          )}
-
-          {(turnError || attachmentError) && (
-            <div
-              role="alert"
-              className="p-2.5 rounded-lg bg-rose-950/70 border border-[#EF4444]/60 text-xs text-rose-200 flex items-center gap-2"
-            >
-              <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0" aria-hidden="true" />
-              <span>{turnError || attachmentError}</span>
-            </div>
-          )}
-
-          {/* Attached Files Strip */}
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              {attachments.map((att) => (
-                <span
-                  key={att.attachment_id}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#18212E] border border-[#2A3649] text-slate-200"
-                >
-                  <Paperclip className="w-3 h-3 text-[#818CF8]" aria-hidden="true" />
-                  <span className="truncate max-w-[140px]">{att.filename}</span>
-                  {att.pii_masked_count > 0 && (
-                    <span className="text-[10px] font-mono text-amber-300">
-                      {att.pii_masked_count} PII masked
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeAttachment(att.attachment_id)}
-                    aria-label={`Remove ${att.filename}`}
-                    className="text-slate-400 hover:text-white"
-                  >
-                    <X className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </span>
-              ))}
-              <span className="text-[11px] font-mono text-slate-400">
-                {attachments.length}/{MAX_ATTACHMENTS} files
-              </span>
-            </div>
-          )}
-
-          <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
-            <div className="flex-1 space-y-1.5 min-w-0">
-              {incident && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <div className="inline-flex items-center gap-1">
-                    <Compass className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-                    <label htmlFor="steering-mode-select" className="text-[var(--cc-text-muted)]">
-                      Mode:
-                    </label>
-                    <select
-                      id="steering-mode-select"
-                      value={steeringMode}
-                      onChange={(e) => setSteeringMode(e.target.value as 'guide' | 'redirect')}
-                      className="min-h-[30px] px-2 py-0.5 rounded bg-[#18212E] border border-[#2A3649] text-xs text-slate-200"
-                    >
-                      <option value="guide">Guide</option>
-                      <option value="redirect">Redirect Hypothesis</option>
-                    </select>
-                  </div>
-
-                  {artifacts.length > 0 && (
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <label htmlFor="artifact-context-select" className="text-[var(--cc-text-muted)] shrink-0">
-                        Context:
-                      </label>
-                      <select
-                        id="artifact-context-select"
-                        value={selectedContextArtifactId}
-                        onChange={(e) => setSelectedContextArtifactId(e.target.value)}
-                        className="min-h-[30px] px-2 py-0.5 rounded bg-[#18212E] border border-[#2A3649] text-xs text-slate-200 max-w-full"
-                      >
-                        <option value="">All scoped evidence</option>
-                        {artifacts.map((a) => (
-                          <option key={a.artifact_id} value={a.artifact_id}>
-                            {a.title} ({a.kind})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <label htmlFor="workspace-composer-input" className="sr-only">
-                Ask CauseCall about an incident
-              </label>
-              <textarea
-                ref={composerInputRef}
-                id="workspace-composer-input"
-                rows={2}
-                value={composerText}
-                onChange={(e) => setComposerText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    handleUnifiedSubmit();
-                  }
+        {/* Sticky Docked Voice + Composer ONLY when an active incident is selected */}
+        {incident && (
+          <div className="sticky bottom-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur-md px-3 sm:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+            <div className="max-w-4xl mx-auto w-full space-y-2.5">
+              <VoiceLiveBar
+                session={session}
+                incidentId={incident.incident_id}
+                pendingProposal={activeProposal}
+                voiceStatusInfo={voiceStatusInfo}
+                languageHint={languageHint}
+                variant="dock"
+                investigatingExternal={sendingTurn}
+                onLanguageHintChange={setLanguageHint}
+                onVoiceStateChange={onVoiceStateChange}
+                onUserTranscriptFinal={(text) => {
+                  setThread((prev) => [
+                    ...prev,
+                    {
+                      id: `voice-u-${Date.now()}`,
+                      role: 'user',
+                      text,
+                      ts: new Date().toISOString(),
+                      modality: 'voice',
+                    },
+                  ]);
                 }}
-                placeholder={
-                  canMutate
-                    ? incident
-                      ? 'Guide CauseCall, ask a follow-up, or redirect the investigation…'
-                      : 'What happened? Describe a symptom or paste sanitized error logs…'
-                    : 'Read-only guest mode — switch to Active session to investigate'
-                }
-                className="w-full p-2.5 rounded-xl bg-[#18212E] border border-[#2A3649] text-sm text-slate-100 placeholder:text-slate-400 resize-none"
+                onAssistantTranscriptFinal={(text) => {
+                  setThread((prev) => [
+                    ...prev,
+                    {
+                      id: `voice-a-${Date.now()}`,
+                      role: 'assistant',
+                      text,
+                      ts: new Date().toISOString(),
+                      modality: 'voice',
+                    },
+                  ]);
+                }}
+                onProposalReadback={() => {
+                  loadIncidentBundle(incident.incident_id);
+                }}
+                onConfirmationFeedback={(fb) => {
+                  setVoiceFeedback(fb);
+                }}
+                onToolEvent={() => {
+                  loadIncidentBundle(incident.incident_id);
+                }}
+                onFallbackToText={(corrected) => setComposerText(corrected)}
+                onMicDenied={() => composerInputRef.current?.focus()}
               />
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept=".txt,.log,.json,.md,.csv,.pdf"
-                onChange={(e) => handleFilesSelected(e.target.files)}
-                className="hidden"
-                aria-label="Attach sanitized files"
-              />
-              <button
-                type="button"
-                disabled={uploadingFile || attachments.length >= MAX_ATTACHMENTS || !canMutate}
-                onClick={() => fileInputRef.current?.click()}
-                title="Attach up to 5 files (2 MB each, 10 MB total)"
-                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#18212E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium disabled:opacity-40"
-              >
-                <Paperclip className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-                <span>{uploadingFile ? 'Uploading…' : 'Attach'}</span>
-              </button>
-
-              {sendingTurn ? (
-                <button
-                  type="button"
-                  onClick={handleStop}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold"
-                >
-                  <Square className="w-4 h-4" aria-hidden="true" />
-                  <span>Stop</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!composerText.trim() || !canMutate || launchingScenario !== null}
-                  onClick={() => handleUnifiedSubmit()}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold disabled:opacity-40"
-                >
-                  <Send className="w-4 h-4" aria-hidden="true" />
-                  <span>{incident ? 'Ask CauseCall' : 'Investigate'}</span>
-                </button>
-              )}
+              {composerBlock}
             </div>
           </div>
-        </div>
+        )}
       </section>
 
-      {/* Desktop Right Evidence & Audit Inspector (360px collapsible, collapsed by default) */}
+      {/* Desktop Right Evidence & Audit Inspector (360px collapsible, hidden by default) */}
       {desktopInspectorOpen && (
         <aside
           aria-label="Evidence and audit inspector"
@@ -1814,23 +1917,23 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       {/* Mobile Left Incidents Drawer */}
       {mobileRailOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden flex bg-black/75"
+          className="fixed inset-0 z-50 lg:hidden flex bg-[var(--cc-backdrop)] backdrop-blur-sm"
           onClick={() => setMobileRailOpen(false)}
           role="dialog"
           aria-modal="true"
-          aria-label="Incident rail"
+          aria-label="Incident history drawer"
         >
           <div
-            className="w-72 max-w-[85vw] h-full border-r border-[#2A3649] flex flex-col bg-[#18212E]"
+            className="w-72 max-w-[85vw] h-full border-r border-[var(--cc-border)] flex flex-col bg-[var(--cc-surface)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-3 border-b border-[#2A3649] flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-100">Incidents</span>
+            <div className="p-3 border-b border-[var(--cc-border)] flex items-center justify-between">
+              <span className="text-sm font-semibold text-[var(--cc-text)]">Incidents</span>
               <button
                 type="button"
                 onClick={() => setMobileRailOpen(false)}
                 aria-label="Close incidents drawer"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-slate-800"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)]"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
@@ -1843,25 +1946,25 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       {/* Mobile Bottom Sheet Inspector */}
       {mobileInspectorOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden flex items-end bg-black/75"
+          className="fixed inset-0 z-50 lg:hidden flex items-end bg-[var(--cc-backdrop)] backdrop-blur-sm"
           onClick={() => setMobileInspectorOpen(false)}
           role="dialog"
           aria-modal="true"
           aria-label="Evidence inspector sheet"
         >
           <div
-            className="w-full h-[78vh] rounded-t-2xl border-t border-[#2A3649] bg-[#18212E] flex flex-col overflow-hidden"
+            className="w-full h-[78vh] rounded-t-2xl border-t border-[var(--cc-border)] bg-[var(--cc-surface)] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 py-2.5 border-b border-[#2A3649] flex items-center justify-between">
-              <span className="text-sm font-semibold text-slate-100">
+            <div className="px-4 py-2.5 border-b border-[var(--cc-border)] flex items-center justify-between">
+              <span className="text-sm font-semibold text-[var(--cc-text)]">
                 Evidence &amp; Trace Inspector
               </span>
               <button
                 type="button"
                 onClick={() => setMobileInspectorOpen(false)}
                 aria-label="Close inspector sheet"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-slate-800"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)]"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>

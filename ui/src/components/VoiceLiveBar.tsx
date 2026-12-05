@@ -1,16 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DemoSessionInfo, ProposalRecord, VoiceState } from '../contracts';
 import { VoiceLiveStatusInfo } from '../api';
+import { resolveVoiceDisplayStatus, VoiceOrb } from './VoiceOrb';
 import {
   AlertTriangle,
   Check,
   Mic,
   MicOff,
-  Radio,
   Square,
-  Volume2,
   VolumeX,
-  WifiOff,
 } from 'lucide-react';
 
 export interface VoiceLiveBarProps {
@@ -19,6 +17,8 @@ export interface VoiceLiveBarProps {
   pendingProposal?: ProposalRecord | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
   languageHint?: string;
+  variant?: 'hero' | 'dock';
+  investigatingExternal?: boolean;
   onLanguageHintChange?: (lang: string) => void;
   onUserTranscriptFinal?: (text: string) => void;
   onAssistantTranscriptFinal?: (text: string) => void;
@@ -45,19 +45,6 @@ const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'tenglish', label: 'Tenglish' },
 ];
 
-const VOICE_STATE_LABELS: Record<VoiceState, string> = {
-  ready: 'Ready',
-  connecting: 'Connecting',
-  listening: 'Listening',
-  investigating: 'Investigating',
-  speaking: 'Speaking',
-  awaiting_approval: 'Awaiting approval',
-  reconnecting: 'Reconnecting',
-  error: 'Error',
-  stopped: 'Stopped',
-  unavailable: 'Unavailable',
-};
-
 const MAX_RECONNECT_ATTEMPTS = 2;
 
 export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
@@ -66,6 +53,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   pendingProposal,
   voiceStatusInfo,
   languageHint: controlledLang,
+  variant = 'dock',
+  investigatingExternal = false,
   onLanguageHintChange,
   onUserTranscriptFinal,
   onAssistantTranscriptFinal,
@@ -81,6 +70,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   );
   const [nativeLive, setNativeLive] = useState<boolean>(false);
   const [muted, setMuted] = useState(false);
+  const [interrupted, setInterrupted] = useState(false);
   const [rmsLevel, setRmsLevel] = useState(0);
   const [localLang, setLocalLang] = useState(controlledLang || '');
   const [userCaption, setUserCaption] = useState('');
@@ -120,16 +110,39 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const voiceStateRef = useRef<VoiceState>(voiceState);
   const reconnectCountRef = useRef(0);
   const manualStopRef = useRef(false);
+  const interruptTimerRef = useRef<number | null>(null);
+
+  const markInterrupted = useCallback(() => {
+    setInterrupted(true);
+    if (interruptTimerRef.current !== null) {
+      window.clearTimeout(interruptTimerRef.current);
+    }
+    interruptTimerRef.current = window.setTimeout(() => {
+      setInterrupted(false);
+      interruptTimerRef.current = null;
+    }, 1800);
+  }, []);
 
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
 
+  const effectiveState: VoiceState =
+    investigatingExternal && (voiceState === 'ready' || voiceState === 'listening')
+      ? 'investigating'
+      : voiceState;
+
+  const displayStatus = resolveVoiceDisplayStatus(effectiveState, {
+    interrupted,
+    nativeLive,
+    muted,
+  });
+
   useEffect(() => {
     voiceStateRef.current = voiceState;
     onVoiceStateChange?.(voiceState, nativeLive);
-    setLiveStatusAnnouncement(`Voice status: ${VOICE_STATE_LABELS[voiceState]}`);
-  }, [voiceState, nativeLive, onVoiceStateChange]);
+    setLiveStatusAnnouncement(`Voice status: ${displayStatus}`);
+  }, [voiceState, nativeLive, displayStatus, onVoiceStateChange]);
 
   useEffect(() => {
     if (voiceStatusInfo && !voiceStatusInfo.native_live_configured && voiceState === 'ready') {
@@ -137,19 +150,18 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       setNativeLive(false);
       setStatusReason(
         voiceStatusInfo.reason ||
-          'Native Gemini Live unavailable; use text composer below.'
+          'Live Gemini voice is currently paused; continue using text below.'
       );
     }
   }, [voiceStatusInfo, voiceState]);
 
-  // Immediately stop all queued/playing 24kHz PCM AudioBufferSourceNodes
   const stopPlaybackImmediately = useCallback(() => {
     activeSourcesRef.current.forEach((src) => {
       try {
         src.stop();
         src.disconnect();
       } catch {
-        // node may already be stopped
+        // node already stopped
       }
     });
     activeSourcesRef.current.clear();
@@ -218,6 +230,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const stopSession = useCallback(
     (finalState: VoiceState = 'stopped') => {
       manualStopRef.current = true;
+      setInterrupted(false);
       stopAudioCapture();
       stopPlaybackImmediately();
       if (wsRef.current) {
@@ -239,6 +252,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   useEffect(() => {
     return () => {
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+      }
       stopSession('stopped');
       if (playCtxRef.current) {
         playCtxRef.current.close().catch(() => {});
@@ -249,13 +265,14 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   const sendBargeIn = useCallback(() => {
     stopPlaybackImmediately();
+    markInterrupted();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'barge_in', speech_end_ms: Date.now() }));
     }
     if (nativeLive) {
       setVoiceState('listening');
     }
-  }, [nativeLive, stopPlaybackImmediately]);
+  }, [markInterrupted, nativeLive, stopPlaybackImmediately]);
 
   const startAudioCapture = useCallback(
     async (ws: WebSocket) => {
@@ -278,7 +295,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       } catch {
         setMicPermissionDenied(true);
         setStatusReason(
-          'Microphone permission denied. Switched to immediate text fallback — type your message below or allow mic access and retry.'
+          'Microphone permission denied. Switched to immediate text mode — type below or enable mic access and retry.'
         );
         onMicDenied?.();
         return;
@@ -297,11 +314,11 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         const pct = Math.min(100, Math.round(rms * 320));
         setRmsLevel(mutedRef.current ? 0 : pct);
         if (mutedRef.current || ws.readyState !== WebSocket.OPEN) return;
-        // Client-side barge-in (debounced): strong speech while assistant is speaking clears playback immediately
         const nowMs = Date.now();
         if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
           lastBargeInAt = nowMs;
           stopPlaybackImmediately();
+          markInterrupted();
           ws.send(JSON.stringify({ type: 'barge_in', speech_end_ms: nowMs }));
         }
         if (buffer.byteLength <= 65536) {
@@ -344,7 +361,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       proc.connect(ctx.destination);
       scriptNodeRef.current = proc;
     },
-    [onMicDenied, stopPlaybackImmediately]
+    [markInterrupted, onMicDenied, stopPlaybackImmediately]
   );
 
   const canUseVoice = Boolean(
@@ -355,17 +372,18 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   const connectVoice = useCallback(async () => {
     if (!session) {
-      setStatusReason('Session required before starting Live voice.');
+      setStatusReason('Session initializing — retry in a moment or type below.');
       setVoiceState('error');
       return;
     }
     if (!canUseVoice) {
-      setStatusReason('Guest read-only sessions cannot invoke Live voice. Start a Visitor or Reviewer session.');
+      setStatusReason('Guest read-only sessions cannot open Live voice. Switch to an Active session.');
       setVoiceState('unavailable');
       return;
     }
 
     manualStopRef.current = false;
+    setInterrupted(false);
     setStatusReason(null);
     setMeasuredAckMs(null);
     setVoiceState('connecting');
@@ -393,6 +411,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         const msg = JSON.parse(evt.data) as Record<string, any>;
         const t = String(msg.type || '');
         if (t === 'session_ready') {
+          setInterrupted(false);
           setNativeLive(Boolean(msg.native_live));
           setVoiceState((msg.state as VoiceState) || (msg.native_live ? 'listening' : 'unavailable'));
         } else if (t === 'fallback_notice') {
@@ -401,9 +420,13 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           setStatusReason(String(msg.reason || 'Native Gemini Live unavailable.'));
           stopAudioCapture();
         } else if (t === 'state_change' && msg.state) {
+          if (msg.state === 'speaking' || msg.state === 'listening') {
+            setInterrupted(false);
+          }
           setVoiceState(msg.state as VoiceState);
         } else if (t === 'playback_stop') {
           stopPlaybackImmediately();
+          markInterrupted();
           if (typeof msg.playback_stop_ms === 'number' && typeof msg.speech_end_ms === 'number') {
             setMeasuredAckMs(Math.max(0, msg.playback_stop_ms - msg.speech_end_ms));
           }
@@ -432,7 +455,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           onProposalReadback?.(msg);
         } else if (t === 'proposal_readback_invalidated') {
           stopPlaybackImmediately();
-          setStatusReason(String(msg.reason || 'Proposal readback interrupted; repeat readback before approving on screen.'));
+          markInterrupted();
+          setStatusReason(
+            String(msg.reason || 'Proposal readback interrupted; repeat readback before confirming on screen.')
+          );
           onConfirmationFeedback?.({
             accepted: false,
             intent: 'rejected',
@@ -486,12 +512,13 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     };
 
     ws.onerror = () => {
-      setStatusReason('WebSocket connection error; use text input or retry.');
+      setStatusReason('WebSocket connection error; continue in text mode or retry.');
     };
   }, [
     canUseVoice,
     effectiveLang,
     incidentId,
+    markInterrupted,
     onAssistantTranscriptFinal,
     onConfirmationFeedback,
     onProposalReadback,
@@ -527,167 +554,261 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     voiceState === 'awaiting_approval' ||
     voiceState === 'reconnecting';
 
-  const stateBadgeStyle =
-    voiceState === 'unavailable' || voiceState === 'error'
-      ? 'bg-amber-950/90 text-amber-200 border-[#F59E0B]/50'
-      : nativeLive
-        ? 'bg-emerald-950/90 text-emerald-200 border-[#22C55E]/50'
-        : 'bg-[#10151E] text-slate-200 border-[#2A3649]';
+  const statusPillCls =
+    displayStatus === 'Listening'
+      ? 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)]'
+      : displayStatus === 'Speaking' || displayStatus === 'Investigating' || displayStatus === 'Connecting'
+        ? 'bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border-[var(--cc-accent-border)]'
+        : displayStatus === 'Interrupted'
+          ? 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)]'
+          : displayStatus === 'Disconnected'
+            ? 'bg-[var(--cc-surface-alt)] text-[var(--cc-text-muted)] border-[var(--cc-border)]'
+            : 'bg-[var(--cc-surface)] text-[var(--cc-text-secondary)] border-[var(--cc-border)]';
+
+  const selectId = `voice-lang-select-${variant}`;
 
   return (
-    <div className="rounded-xl border border-[#2A3649] bg-[#18212E] p-3 space-y-2.5">
+    <div className={variant === 'hero' ? 'w-full flex flex-col items-center gap-4' : 'space-y-2'}>
       <div className="sr-only" aria-live="polite">
         {liveStatusAnnouncement}
       </div>
 
-      {/* Main Voice Control Row */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          {!isActive ? (
-            <button
-              type="button"
-              onClick={connectVoice}
-              disabled={!canUseVoice}
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold transition-colors disabled:opacity-40"
-            >
-              <Mic className="w-4 h-4" aria-hidden="true" />
-              <span>Start Live Voice</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => stopSession('stopped')}
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold transition-colors"
-            >
-              <Square className="w-4 h-4" aria-hidden="true" />
-              <span>Stop Voice</span>
-            </button>
-          )}
+      {variant === 'hero' ? (
+        <div className="flex flex-col items-center gap-3 text-center">
+          <VoiceOrb
+            status={displayStatus}
+            rmsLevel={rmsLevel}
+            muted={muted}
+            size="lg"
+            disabled={!isActive && !canUseVoice}
+            onClick={() => (isActive ? stopSession('stopped') : connectVoice())}
+            ariaLabel={
+              isActive
+                ? `Stop live voice session (currently ${displayStatus})`
+                : `Start live voice session (currently ${displayStatus})`
+            }
+          />
 
-          {isActive && (
-            <button
-              type="button"
-              onClick={() => setMuted((m) => !m)}
-              aria-pressed={muted}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs"
+          <div className="inline-flex flex-wrap items-center justify-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium ${statusPillCls}`}
             >
-              {muted ? <MicOff className="w-4 h-4 text-[#F59E0B]" aria-hidden="true" /> : <Mic className="w-4 h-4 text-[#22C55E]" aria-hidden="true" />}
-              <span>{muted ? 'Unmute' : 'Mute'}</span>
-            </button>
-          )}
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  displayStatus === 'Listening'
+                    ? 'bg-[var(--cc-success)]'
+                    : displayStatus === 'Disconnected'
+                      ? 'bg-[var(--cc-text-muted)]'
+                      : displayStatus === 'Interrupted'
+                        ? 'bg-[var(--cc-warning)]'
+                        : 'bg-[var(--cc-accent-fg)]'
+                }`}
+              />
+              <span>{displayStatus}</span>
+              {nativeLive && <span className="font-mono text-[10px] opacity-80">· Gemini Live</span>}
+            </span>
 
-          {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
-            <button
-              type="button"
-              onClick={sendBargeIn}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold"
-            >
-              <VolumeX className="w-4 h-4" aria-hidden="true" />
-              <span>Interrupt (Barge-In)</span>
-            </button>
-          )}
-
-          <span className={`inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded border ${stateBadgeStyle}`}>
-            {voiceState === 'unavailable' ? (
-              <WifiOff className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
-            ) : nativeLive ? (
-              <Radio className="w-3.5 h-3.5 text-[#22C55E]" aria-hidden="true" />
+            {!isActive ? (
+              <button
+                type="button"
+                onClick={connectVoice}
+                disabled={!canUseVoice}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+              >
+                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Start Voice</span>
+              </button>
             ) : (
-              <Volume2 className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMuted((m) => !m)}
+                  aria-pressed={muted}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
+                >
+                  {muted ? (
+                    <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                  )}
+                  <span>{muted ? 'Unmute' : 'Mute'}</span>
+                </button>
+                {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
+                  <button
+                    type="button"
+                    onClick={sendBargeIn}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-[var(--cc-warning-fg)] text-xs font-semibold"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Interrupt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => stopSession('stopped')}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
+                >
+                  <Square className="w-3 h-3" aria-hidden="true" />
+                  <span>End</span>
+                </button>
+              </>
             )}
-            <span>
-              {VOICE_STATE_LABELS[voiceState]} • {nativeLive ? 'Native Live' : 'Text Mode'}
-            </span>
-          </span>
 
-          <label htmlFor="voice-lang-select" className="sr-only">
-            Voice Language
-          </label>
-          <select
-            id="voice-lang-select"
-            value={effectiveLang}
-            onChange={(e) => setEffectiveLang(e.target.value)}
-            className="min-h-[36px] px-2 py-1 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs text-slate-200"
-          >
-            {LANGUAGE_OPTIONS.map((opt) => (
-              <option key={opt.value || 'auto'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Real RMS Audio Level Meter & Measured Ack Latency */}
-        <div className="flex items-center gap-2.5 flex-wrap" aria-label={`Microphone RMS level ${rmsLevel}%`}>
-          {measuredAckMs !== null && (
-            <span className="text-[11px] font-mono text-slate-300 px-2 py-0.5 rounded bg-[#10151E] border border-[#2A3649]">
-              Ack: {measuredAckMs}ms
-            </span>
-          )}
-          <span className="text-[11px] font-mono text-slate-300">Mic</span>
-          <div className="w-20 h-2.5 rounded-full bg-[#10151E] border border-[#2A3649] overflow-hidden">
-            <div
-              className="h-full bg-[#22C55E] transition-[width] duration-75"
-              style={{ width: `${rmsLevel}%` }}
-            />
+            <label htmlFor={selectId} className="sr-only">
+              Voice Language
+            </label>
+            <select
+              id={selectId}
+              value={effectiveLang}
+              onChange={(e) => setEffectiveLang(e.target.value)}
+              className="min-h-[36px] px-2.5 py-1 rounded-full bg-[var(--cc-surface)] border border-[var(--cc-border)] text-xs text-[var(--cc-text-secondary)]"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'auto'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
-          <span className="text-[11px] font-mono text-slate-300 w-8 text-right">{rmsLevel}%</span>
         </div>
-      </div>
+      ) : (
+        /* Docked single-line bar inside active incident conversation */
+        <div className="rounded-xl border border-[var(--cc-border)] bg-[var(--cc-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <VoiceOrb
+              status={displayStatus}
+              rmsLevel={rmsLevel}
+              muted={muted}
+              size="sm"
+              disabled={!isActive && !canUseVoice}
+              onClick={() => (isActive ? stopSession('stopped') : connectVoice())}
+              ariaLabel={isActive ? 'Stop voice session' : 'Start voice session'}
+            />
 
-      {/* Synthetic-only & Raw Audio Egress Disclosure */}
-      <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2 bg-[#10151E] px-3 py-1.5 rounded-lg border border-[#2A3649]">
-        <span>
-          <strong>Synthetic data only:</strong> Audio streams to Gemini Live before text PII scrubbing; approvals always require on-screen confirmation.
-        </span>
-      </div>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${statusPillCls}`}
+            >
+              <span>{displayStatus}</span>
+              {nativeLive && <span className="font-mono opacity-80">· Live</span>}
+            </span>
 
-      {/* Unavailable / Degraded / Mic Denied Guidance */}
+            {!isActive ? (
+              <button
+                type="button"
+                onClick={connectVoice}
+                disabled={!canUseVoice}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+              >
+                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Voice Call</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMuted((m) => !m)}
+                  aria-pressed={muted}
+                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-xs font-medium"
+                >
+                  {muted ? (
+                    <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                  )}
+                  <span>{muted ? 'Unmute' : 'Mute'}</span>
+                </button>
+                {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
+                  <button
+                    type="button"
+                    onClick={sendBargeIn}
+                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-[var(--cc-warning-fg)] text-xs font-semibold"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Interrupt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => stopSession('stopped')}
+                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
+                >
+                  <Square className="w-3 h-3" aria-hidden="true" />
+                  <span>Stop</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {measuredAckMs !== null && (
+              <span className="text-[11px] font-mono text-[var(--cc-text-muted)] px-2 py-0.5 rounded bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                Ack {measuredAckMs}ms
+              </span>
+            )}
+            <label htmlFor={selectId} className="sr-only">
+              Voice Language
+            </label>
+            <select
+              id={selectId}
+              value={effectiveLang}
+              onChange={(e) => setEffectiveLang(e.target.value)}
+              className="min-h-[34px] px-2 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text-secondary)]"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'auto'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+
       {(statusReason || micPermissionDenied) && (
-        <div className="p-2.5 rounded-lg bg-amber-950/60 border border-[#F59E0B]/50 text-xs text-amber-200 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-1">
+        <div className="w-full p-2.5 rounded-xl bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs text-[var(--cc-warning-fg)] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-0.5">
             <div>{statusReason}</div>
             {micPermissionDenied && (
-              <div className="text-slate-200">
-                To enable mic: click the lock/tune icon in your browser address bar, set Microphone to Allow, and retry — or continue typing below.
+              <div className="text-[var(--cc-text-secondary)]">
+                Allow Microphone access in your browser address bar to retry, or continue typing below.
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Live Captions + Transcript Review / Correction */}
       {(userCaption || assistantCaption) && (
-        <div className="space-y-2 text-xs bg-[#10151E] p-2.5 rounded-lg border border-[#2A3649]">
+        <div className="w-full space-y-2 text-xs bg-[var(--cc-surface)] p-3 rounded-xl border border-[var(--cc-border)]">
           {userCaption && (
             <div>
-              <span className="font-mono text-[#818CF8] font-semibold">You: </span>
-              <span className="text-slate-100">{userCaption}</span>
+              <span className="font-mono text-[var(--cc-accent-fg)] font-semibold">You: </span>
+              <span className="text-[var(--cc-text)]">{userCaption}</span>
             </div>
           )}
           {assistantCaption && (
             <div aria-live="polite">
-              <span className="font-mono text-[#22C55E] font-semibold">CauseCall: </span>
-              <span className="text-slate-100">{assistantCaption}</span>
+              <span className="font-mono text-[var(--cc-success-fg)] font-semibold">CauseCall: </span>
+              <span className="text-[var(--cc-text)]">{assistantCaption}</span>
             </div>
           )}
           {editableCaption && (
-            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#2A3649]">
-              <label htmlFor="voice-caption-correct" className="text-[11px] text-slate-300">
-                Review / correct transcript:
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--cc-border)]">
+              <label htmlFor={`voice-caption-correct-${variant}`} className="text-[11px] text-[var(--cc-text-muted)]">
+                Transcript:
               </label>
               <input
-                id="voice-caption-correct"
+                id={`voice-caption-correct-${variant}`}
                 value={editableCaption}
                 onChange={(e) => setEditableCaption(e.target.value)}
-                className="flex-1 min-w-[180px] min-h-[36px] px-2.5 py-1 rounded bg-[#18212E] border border-[#2A3649] text-xs text-slate-100"
+                className="flex-1 min-w-[180px] min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
               />
               {pendingProposal && wsRef.current?.readyState === WebSocket.OPEN && (
                 <button
                   type="button"
                   onClick={sendConfirmTranscript}
-                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#18212E] hover:bg-slate-800 text-emerald-300 border border-[#22C55E]/40 font-medium"
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border border-[var(--cc-success-border)] font-medium"
                 >
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
                   Check Readback Phrase
@@ -697,7 +818,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                 <button
                   type="button"
                   onClick={() => onFallbackToText(editableCaption)}
-                  className="min-h-[36px] px-2.5 py-1 rounded bg-[#18212E] hover:bg-slate-800 text-slate-200 border border-[#2A3649]"
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)]"
                 >
                   Copy to Text Composer
                 </button>

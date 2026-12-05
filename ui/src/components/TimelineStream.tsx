@@ -99,84 +99,83 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
   const getEventMeta = (type: string) => {
     switch (type) {
       case 'turn_started':
-        return { stage: 'TURN', label: 'Investigation Turn Started', color: 'text-indigo-300', bg: 'bg-indigo-950/35 border-indigo-500/30', icon: Activity };
+        return { stage: 'TURN', label: 'Investigation Turn Started', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Activity };
       case 'turn_paused':
-        return { stage: 'STEER', label: 'Investigation Paused', color: 'text-amber-300', bg: 'bg-amber-950/35 border-amber-500/30', icon: Clock };
+        return { stage: 'STEER', label: 'Investigation Paused', color: 'text-[var(--cc-warning-fg)]', bg: 'bg-[var(--cc-warning-soft)] border-[var(--cc-warning-border)]', icon: Clock };
       case 'turn_resumed':
-        return { stage: 'STEER', label: 'Investigation Resumed', color: 'text-emerald-300', bg: 'bg-emerald-950/35 border-emerald-500/30', icon: Activity };
+        return { stage: 'STEER', label: 'Investigation Resumed', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: Activity };
       case 'turn_cancelled':
-        return { stage: 'STEER', label: 'Investigation Stopped', color: 'text-rose-300', bg: 'bg-rose-950/35 border-rose-500/30', icon: XCircle };
+        return { stage: 'STEER', label: 'Investigation Stopped', color: 'text-[var(--cc-danger-fg)]', bg: 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)]', icon: XCircle };
       case 'investigation_redirected':
-        return { stage: 'STEER', label: 'Operator Steered Investigation', color: 'text-indigo-300', bg: 'bg-indigo-950/40 border-indigo-500/35', icon: Zap };
+        return { stage: 'STEER', label: 'Operator Steered Investigation', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Zap };
       case 'route_selected':
       case 'routing_decided':
       case 'plan_created':
-        return { stage: 'ROUTE', label: 'Adaptive Route Selected', color: 'text-purple-300', bg: 'bg-purple-950/40 border-purple-500/30', icon: Zap };
+        return { stage: 'ROUTE', label: 'Adaptive Route Selected', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Zap };
       case 'specialist_started':
       case 'adk_orchestration':
-        return { stage: 'INVESTIGATE', label: 'Specialist Dispatched', color: 'text-cyan-300', bg: 'bg-cyan-950/40 border-cyan-500/30', icon: Activity };
+        return { stage: 'INVESTIGATE', label: 'Specialist Dispatched', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: Activity };
       case 'independent_verification':
-        return { stage: 'VERIFY', label: 'Independent Verification', color: 'text-emerald-300', bg: 'bg-emerald-950/40 border-emerald-500/35', icon: ShieldCheck };
+        return { stage: 'VERIFY', label: 'Independent Verification', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: ShieldCheck };
       case 'ticket_masked':
       case 'masking_done':
-        return { stage: 'GUARD', label: 'PII Redaction & Injection Guard', color: 'text-sky-400', bg: 'bg-sky-950/40 border-sky-500/30', icon: ShieldCheck };
+        return { stage: 'GUARD', label: 'PII Redaction & Injection Guard', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: ShieldCheck };
       case 'leak_check_passed':
-        return { stage: 'GUARD', label: 'Output Sanitizer Passed', color: 'text-emerald-400', bg: 'bg-emerald-950/40 border-emerald-500/30', icon: ShieldCheck };
+        return { stage: 'GUARD', label: 'Output Sanitizer Passed', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: ShieldCheck };
       case 'agent_skipped':
-        return { stage: 'ROUTE', label: 'Specialist Pruned', color: 'text-slate-400', bg: 'bg-slate-900/80 border-slate-800', icon: Zap };
+        return { stage: 'ROUTE', label: 'Specialist Pruned', color: 'text-[var(--cc-text-muted)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: Zap };
       case 'specialist_spawned':
       case 'tool_started':
-        return { stage: 'TOOL', label: 'Read-Only Tool Started', color: 'text-cyan-400', bg: 'bg-slate-950/80 border-cyan-500/20', icon: Activity };
+        return { stage: 'TOOL', label: 'Read-Only Tool Started', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: Activity };
       case 'specialist_evidence':
       case 'card_added':
-        return { stage: 'EVIDENCE', label: 'Evidentiary Pointer Collected', color: 'text-indigo-400', bg: 'bg-indigo-950/35 border-indigo-500/25', icon: Search };
+        return { stage: 'EVIDENCE', label: 'Evidentiary Pointer Collected', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Search };
       case 'tool_completed':
       case 'tool_finished':
-        return { stage: 'TOOL', label: 'Tool Completed', color: 'text-teal-400', bg: 'bg-teal-950/30 border-teal-500/20', icon: CheckCircle2 };
+        return { stage: 'TOOL', label: 'Tool Completed', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: CheckCircle2 };
       case 'tool_failed':
-        return { stage: 'TOOL', label: 'Tool Failed', color: 'text-rose-400', bg: 'bg-rose-950/40 border-rose-500/30', icon: XCircle };
+        return { stage: 'TOOL', label: 'Tool Failed', color: 'text-[var(--cc-danger-fg)]', bg: 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)]', icon: XCircle };
       case 'evidence_verified':
       case 'verifier_result':
-        return { stage: 'VERIFY', label: 'Evidence Verified', color: 'text-emerald-400', bg: 'bg-emerald-950/45 border-emerald-500/35', icon: CheckCircle2 };
+        return { stage: 'VERIFY', label: 'Evidence Verified', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: CheckCircle2 };
       case 'evidence_rejected':
       case 'evidence_dropped':
       case 'tool_budget_rejected':
-        return { stage: 'VERIFY', label: 'Unverified Claim Dropped', color: 'text-rose-400', bg: 'bg-rose-950/45 border-rose-500/35', icon: XCircle };
+        return { stage: 'VERIFY', label: 'Unverified Claim Dropped', color: 'text-[var(--cc-danger-fg)]', bg: 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)]', icon: XCircle };
       case 'contradiction_detected':
       case 'contradiction_found':
-        return { stage: 'RECONCILE', label: 'Contradiction Flagged', color: 'text-amber-400', bg: 'bg-amber-950/45 border-amber-500/35', icon: AlertTriangle };
+        return { stage: 'RECONCILE', label: 'Contradiction Flagged', color: 'text-[var(--cc-warning-fg)]', bg: 'bg-[var(--cc-warning-soft)] border-[var(--cc-warning-border)]', icon: AlertTriangle };
       case 'hypotheses_ranked':
       case 'hypothesis_update':
-        return { stage: 'ANALYZE', label: 'Hypotheses Ranked', color: 'text-teal-300', bg: 'bg-teal-950/45 border-teal-500/35', icon: Layers };
+        return { stage: 'ANALYZE', label: 'Hypotheses Ranked', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Layers };
       case 'trust_evaluated':
       case 'trust_update':
-        return { stage: 'TRUST', label: 'Trust Gate Computed', color: 'text-violet-400', bg: 'bg-violet-950/45 border-violet-500/35', icon: Activity };
+        return { stage: 'TRUST', label: 'Trust Gate Computed', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Activity };
       case 'abstain':
-        return { stage: 'ABSTAIN', label: 'Principled Abstention', color: 'text-amber-400', bg: 'bg-amber-950/50 border-amber-500/40', icon: AlertTriangle };
+        return { stage: 'ABSTAIN', label: 'Principled Abstention', color: 'text-[var(--cc-warning-fg)]', bg: 'bg-[var(--cc-warning-soft)] border-[var(--cc-warning-border)]', icon: AlertTriangle };
       case 'report_ready':
-        return { stage: 'REPORT', label: 'Verified Report Ready', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: FileText };
+        return { stage: 'REPORT', label: 'Verified Report Ready', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: FileText };
       case 'proposal_ready':
-        return { stage: 'APPROVAL', label: 'Action Proposal Drafted', color: 'text-indigo-300', bg: 'bg-indigo-950/45 border-indigo-500/40', icon: ShieldCheck };
+        return { stage: 'APPROVAL', label: 'Action Proposal Drafted', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: ShieldCheck };
       case 'policy_halted':
-        return { stage: 'POLICY', label: 'Policy Gate Halted Action', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: ShieldCheck };
       case 'writeback_blocked':
-        return { stage: 'POLICY', label: 'Write-Back Blocked', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: XCircle };
+        return { stage: 'POLICY', label: 'Policy Gate Halted Action', color: 'text-[var(--cc-danger-fg)]', bg: 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)]', icon: ShieldCheck };
       case 'awaiting_approval':
       case 'awaiting_human':
-        return { stage: 'APPROVAL', label: 'Awaiting On-Screen Approval', color: 'text-amber-300', bg: 'bg-amber-950/40 border-amber-500/30', icon: Clock };
+        return { stage: 'APPROVAL', label: 'Awaiting On-Screen Approval', color: 'text-[var(--cc-warning-fg)]', bg: 'bg-[var(--cc-warning-soft)] border-[var(--cc-warning-border)]', icon: Clock };
       case 'decision_recorded':
       case 'decision':
-        return { stage: 'APPROVAL', label: 'Operator Decision Recorded', color: 'text-teal-400', bg: 'bg-teal-950/45 border-teal-500/35', icon: ShieldCheck };
+        return { stage: 'APPROVAL', label: 'Operator Decision Recorded', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: ShieldCheck };
       case 'action_executing':
       case 'operation_reserved':
-        return { stage: 'EXECUTE', label: 'Action Executing', color: 'text-indigo-300', bg: 'bg-indigo-950/45 border-indigo-500/35', icon: Activity };
+        return { stage: 'EXECUTE', label: 'Action Executing', color: 'text-[var(--cc-accent-fg)]', bg: 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent-border)]', icon: Activity };
       case 'effect_verified':
       case 'regression_completed':
       case 'incident_resolved':
       case 'write_back_done':
-        return { stage: 'VERIFIED', label: 'Effect & Regression Verified', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: CheckCircle2 };
+        return { stage: 'VERIFIED', label: 'Effect & Regression Verified', color: 'text-[var(--cc-success-fg)]', bg: 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)]', icon: CheckCircle2 };
       default:
-        return { stage: 'EVENT', label: type, color: 'text-slate-300', bg: 'bg-slate-900 border-slate-800', icon: Activity };
+        return { stage: 'EVENT', label: type, color: 'text-[var(--cc-text-secondary)]', bg: 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)]', icon: Activity };
     }
   };
 
@@ -252,92 +251,89 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
   };
 
   return (
-    <div className="bg-slate-900/90 border border-slate-800/90 rounded-xl p-4 flex flex-col shadow-xl">
+    <div className="bg-[var(--cc-surface)] border border-[var(--cc-border)] rounded-xl p-3.5 flex flex-col">
       {/* Header with Filter Pills */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-[var(--cc-border)] shrink-0">
         <div className="flex items-center gap-2">
-          <Activity className="w-4 h-4 text-teal-400" />
-          <h3 className="font-bold text-xs uppercase tracking-wider text-slate-200">
+          <Activity className="w-4 h-4 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+          <h3 className="font-semibold text-xs uppercase tracking-wider text-[var(--cc-text)]">
             Execution Trace Stream
           </h3>
-          <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-950 text-teal-300 border border-slate-800">
+          <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[var(--cc-surface-alt)] text-[var(--cc-accent-fg)] border border-[var(--cc-border)]">
             {filteredEvents.length} / {sortedEvents.length}
           </span>
           {isStreaming && (
-            <span className="flex items-center gap-1.5 text-[10px] text-teal-300 font-mono bg-teal-950/80 px-2 py-0.5 rounded border border-teal-500/30">
-              <span className="w-1.5 h-1.5 rounded-full bg-teal-400 animate-ping inline-block" />
-              STREAMING SSE
+            <span className="flex items-center gap-1.5 text-[10px] text-[var(--cc-success-fg)] font-mono bg-[var(--cc-success-soft)] px-2 py-0.5 rounded border border-[var(--cc-success-border)]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--cc-success)] inline-block" aria-hidden="true" />
+              LIVE SSE
             </span>
           )}
         </div>
 
         {/* Stream Filter Controls */}
-        <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[10px] font-medium">
-          <Filter className="w-3 h-3 text-slate-500 ml-1.5 mr-0.5" />
+        <div className="flex items-center gap-1 bg-[var(--cc-surface-alt)] p-0.5 rounded-lg border border-[var(--cc-border)] text-[10px] font-medium">
+          <Filter className="w-3 h-3 text-[var(--cc-text-muted)] ml-1.5 mr-0.5" aria-hidden="true" />
           <button
+            type="button"
             onClick={() => setFilterMode('all')}
             className={`px-2 py-1 rounded transition-colors ${
-              filterMode === 'all' ? 'bg-teal-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'
+              filterMode === 'all' ? 'bg-[var(--cc-accent)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
             All ({sortedEvents.length})
           </button>
           <button
+            type="button"
             onClick={() => setFilterMode('milestones')}
             className={`px-2 py-1 rounded transition-colors ${
-              filterMode === 'milestones' ? 'bg-teal-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'
+              filterMode === 'milestones' ? 'bg-[var(--cc-accent)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
             Key Stages
           </button>
           <button
+            type="button"
             onClick={() => setFilterMode('alerts')}
             className={`px-2 py-1 rounded transition-colors ${
-              filterMode === 'alerts' ? 'bg-amber-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'
+              filterMode === 'alerts' ? 'bg-[var(--cc-warning)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
-            Conflicts &amp; Drops
+            Alerts
           </button>
         </div>
       </div>
 
-      {/* Contradictions Alert Box (if any detected) */}
+      {/* Contradictions Alert Box */}
       {contradictions.length > 0 && (
-        <div className="mb-3 p-3 rounded-xl bg-amber-950/35 border border-amber-500/40 shrink-0 space-y-2">
+        <div className="mb-3 p-3 rounded-xl bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] shrink-0 space-y-2">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-xs font-bold text-amber-300">
-              <AlertTriangle className="w-4 h-4 text-amber-400" />
-              <span>Cross-Source Reality Contradictions Detected ({contradictions.length})</span>
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cc-warning-fg)]">
+              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+              <span>Contradictions Flagged ({contradictions.length})</span>
             </div>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/30">
-              4-WAY RECONCILER
-            </span>
           </div>
           <div className="grid grid-cols-1 gap-2">
             {contradictions.map((c, i) => (
-              <div key={i} className="text-xs bg-slate-950/80 p-2.5 rounded-lg border border-amber-500/25 text-slate-200 space-y-1">
+              <div key={i} className="text-xs bg-[var(--cc-surface)] p-2.5 rounded-lg border border-[var(--cc-warning-border)] text-[var(--cc-text)] space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/30">
+                  <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)]">
                     {c.kind}
                   </span>
-                  <div className="flex items-center gap-2 text-[10px] font-mono text-slate-400">
-                    {c.card_a && <span>Ref: {c.card_a}{c.card_b ? ` vs ${c.card_b}` : ''}</span>}
-                    <span className="text-teal-400">
-                      {c.deterministic ? '• Deterministic Python Check' : '• Semantic Pro Check'}
-                    </span>
-                  </div>
+                  <span className="text-[10px] font-mono text-[var(--cc-text-muted)]">
+                    {c.deterministic ? 'Deterministic Check' : 'Semantic Check'}
+                  </span>
                 </div>
-                <p className="text-[11px] leading-relaxed text-slate-300">{c.note}</p>
+                <p className="text-[11px] leading-relaxed text-[var(--cc-text-secondary)]">{c.note}</p>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      {/* Events Log (No Truncation, Sorted by Sequence) */}
+      {/* Events Log */}
       <div ref={containerRef} className="overflow-y-auto space-y-2 pr-1 max-h-[380px]">
         {filteredEvents.length === 0 ? (
-          <div className="text-center py-10 text-slate-500 text-xs bg-slate-950/40 rounded-lg border border-slate-800/60">
+          <div className="text-center py-8 text-[var(--cc-text-muted)] text-xs bg-[var(--cc-surface-alt)] rounded-lg border border-[var(--cc-border)]">
             {sortedEvents.length === 0
               ? 'Start an investigation in the Workspace to view real-time execution events.'
               : 'No events match the active filter.'}
@@ -350,28 +346,27 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
             return (
               <div
                 key={`${e.seq}-${e.type}`}
-                className={`p-2.5 rounded-lg border text-xs transition-all duration-150 ${meta.bg}`}
+                className={`p-2.5 rounded-lg border text-xs ${meta.bg}`}
               >
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-950/90 text-slate-400 border border-slate-800">
+                    <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-[var(--cc-surface)] text-[var(--cc-text-muted)] border border-[var(--cc-border)]">
                       #{String(e.seq).padStart(2, '0')}
                     </span>
-                    <span className="font-mono text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-950/70 text-teal-400 border border-teal-500/20">
+                    <span className="font-mono text-[9px] font-bold px-1.5 py-0.5 rounded bg-[var(--cc-surface)] text-[var(--cc-accent-fg)] border border-[var(--cc-border)]">
                       {meta.stage}
                     </span>
-                    <Icon className={`w-3.5 h-3.5 ${meta.color} shrink-0`} />
+                    <Icon className={`w-3.5 h-3.5 ${meta.color} shrink-0`} aria-hidden="true" />
                     <span className={`font-semibold text-xs ${meta.color}`}>
                       {meta.label}
                     </span>
                   </div>
-                  <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                  <span className="text-[10px] font-mono text-[var(--cc-text-muted)] shrink-0">
                     {e.ts ? new Date(e.ts).toLocaleTimeString() : `seq:${e.seq}`}
                   </span>
                 </div>
 
-                {/* Full Readable Event Detail (Never Truncated) */}
-                <div className="text-[11px] text-slate-200 font-mono leading-relaxed pl-2 border-l-2 border-slate-700/70 ml-1 mt-1.5 break-words">
+                <div className="text-[11px] text-[var(--cc-text-secondary)] font-mono leading-relaxed pl-2 border-l-2 border-[var(--cc-border-strong)] ml-1 mt-1.5 break-words">
                   {renderEventDetail(e)}
                 </div>
               </div>

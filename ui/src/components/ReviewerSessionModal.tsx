@@ -75,20 +75,20 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--cc-backdrop)] backdrop-blur-sm p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="session-modal-title"
     >
       <div
-        className="w-full max-w-md rounded-xl bg-[#18212E] border border-[#2A3649] shadow-2xl overflow-hidden"
+        className="w-full max-w-md rounded-2xl bg-[var(--cc-surface)] border border-[var(--cc-border)] shadow-[var(--cc-shadow-lg)] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-[#2A3649] bg-[#10151E] flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-[var(--cc-border)] bg-[var(--cc-surface-alt)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <KeyRound className="w-5 h-5 text-[#818CF8]" aria-hidden="true" />
-            <h2 id="session-modal-title" className="text-base font-semibold text-slate-100">
+            <KeyRound className="w-5 h-5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+            <h2 id="session-modal-title" className="text-base font-semibold text-[var(--cc-text)]">
               Session, Budgets &amp; Diagnostics
             </h2>
           </div>
@@ -96,7 +96,7 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close session dialog"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface)] hover:text-[var(--cc-text)]"
           >
             <X className="w-5 h-5" aria-hidden="true" />
           </button>
@@ -104,10 +104,10 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
 
         <div className="p-5 space-y-4 text-sm max-h-[82vh] overflow-y-auto">
           {session && (
-            <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs space-y-1.5">
+            <div className="p-3.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-slate-300 font-medium">Current Role:</span>
-                <span className="font-mono text-[#818CF8] font-semibold">
+                <span className="text-[var(--cc-text-secondary)] font-medium">Current Role:</span>
+                <span className="font-mono text-[var(--cc-accent-fg)] font-semibold">
                   {session.role === 'reviewer'
                     ? 'Active (Full Reviewer)'
                     : session.role === 'visitor'
@@ -115,41 +115,41 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                       : 'Guest (Read-Only)'}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-slate-300">
+              <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                 <span>Tenant Scope:</span>
-                <span className="font-mono">{session.tenant_id}</span>
+                <span className="font-mono text-[var(--cc-text)]">{session.tenant_id}</span>
               </div>
-              <div className="flex items-center justify-between text-slate-300">
+              <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                 <span>Turns &amp; Voice Budget:</span>
-                <span className="font-mono">
-                  {session.quota_turns_remaining} turns • {session.quota_voice_seconds_remaining}s voice
+                <span className="font-mono text-[var(--cc-text)]">
+                  {session.quota_turns_remaining} turns · {session.quota_voice_seconds_remaining}s voice
                 </span>
               </div>
               {typeof session.tool_calls_limit === 'number' && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>Tool Calls:</span>
-                  <span className="font-mono">
+                  <span className="font-mono text-[var(--cc-text)]">
                     {session.tool_calls_used ?? 0} / {session.tool_calls_limit}
                   </span>
                 </div>
               )}
               {typeof session.argon_calls_limit === 'number' && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>Independent Verification Calls:</span>
-                  <span className="font-mono">
+                  <span className="font-mono text-[var(--cc-text)]">
                     {session.argon_calls_used ?? 0} / {session.argon_calls_limit}
                   </span>
                 </div>
               )}
               {typeof session.attachments_count === 'number' && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>Session Attachments:</span>
-                  <span className="font-mono">{session.attachments_count} / 5</span>
+                  <span className="font-mono text-[var(--cc-text)]">{session.attachments_count} / 5</span>
                 </div>
               )}
-              <div className="flex items-center justify-between text-slate-300">
+              <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                 <span>Session Expiry:</span>
-                <span className="font-mono">
+                <span className="font-mono text-[var(--cc-text)]">
                   {new Date(session.idle_expires_at || session.expires_at).toLocaleTimeString()}
                 </span>
               </div>
@@ -157,24 +157,24 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
           )}
 
           {(persistenceLabel || voiceModeLabel || voiceModelLabel || onOpenAudit) && (
-            <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs space-y-1.5">
-              <div className="font-semibold text-slate-200 mb-1">System Diagnostics</div>
+            <div className="p-3.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs space-y-1.5">
+              <div className="font-semibold text-[var(--cc-text)] mb-1">System Diagnostics</div>
               {persistenceLabel && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>State Store:</span>
-                  <span className="font-mono">{persistenceLabel}</span>
+                  <span className="font-mono text-[var(--cc-text)]">{persistenceLabel}</span>
                 </div>
               )}
               {voiceModeLabel && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>Voice Transport:</span>
-                  <span className="font-mono">{voiceModeLabel}</span>
+                  <span className="font-mono text-[var(--cc-text)]">{voiceModeLabel}</span>
                 </div>
               )}
               {voiceModelLabel && (
-                <div className="flex items-center justify-between text-slate-300">
+                <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
                   <span>Live Model:</span>
-                  <span className="font-mono">{voiceModelLabel}</span>
+                  <span className="font-mono text-[var(--cc-text)]">{voiceModelLabel}</span>
                 </div>
               )}
               {onOpenAudit && (
@@ -185,7 +185,7 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                       onClose();
                       onOpenAudit();
                     }}
-                    className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-[#818CF8]"
+                    className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-accent-border)] text-xs font-semibold text-[var(--cc-accent-fg)]"
                   >
                     <ShieldCheck className="w-4 h-4" aria-hidden="true" />
                     <span>Open Cryptographic Audit Ledger</span>
@@ -195,14 +195,13 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
             </div>
           )}
 
-          <p className="text-xs text-slate-300 leading-relaxed">
+          <p className="text-xs text-[var(--cc-text-muted)] leading-relaxed">
             Visitor &amp; Reviewer modes unlock scoped investigation, live voice, attachments, and explicit on-screen action approvals.
-            Guest mode allows read-only inspection without mutations.
           </p>
 
           <div className="space-y-3">
             <div>
-              <label htmlFor="reviewer-label-input" className="block text-xs font-medium text-slate-200 mb-1">
+              <label htmlFor="reviewer-label-input" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
                 Operator Label
               </label>
               <input
@@ -211,14 +210,14 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                 value={reviewerLabel}
                 onChange={(e) => setReviewerLabel(e.target.value)}
                 maxLength={64}
-                className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-slate-100 text-sm"
+                className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-sm"
                 placeholder="visitor"
               />
             </div>
 
             <div>
-              <label htmlFor="access-code-input" className="block text-xs font-medium text-slate-200 mb-1">
-                Reviewer Access Code (optional for Visitor / if unset on server)
+              <label htmlFor="access-code-input" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
+                Reviewer Access Code (optional for Visitor)
               </label>
               <input
                 ref={inputRef}
@@ -228,14 +227,14 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                 onChange={(e) => setAccessCode(e.target.value)}
                 autoComplete="off"
                 maxLength={128}
-                className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-slate-100 text-sm"
+                className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-sm"
                 placeholder="Enter access code if required"
               />
             </div>
           </div>
 
           {error && (
-            <div className="p-3 rounded-lg bg-rose-950/70 border border-[#EF4444]/60 text-xs text-rose-200" role="alert">
+            <div className="p-3 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)]" role="alert">
               {error}
             </div>
           )}
@@ -245,7 +244,7 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
               type="button"
               disabled={loading}
               onClick={() => handleSubmit('visitor')}
-              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-xs transition-colors disabled:opacity-50"
+              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold text-xs transition-colors disabled:opacity-50"
             >
               <ShieldCheck className="w-4 h-4" aria-hidden="true" />
               {loading ? 'Starting…' : 'Visitor Session'}
@@ -254,16 +253,16 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
               type="button"
               disabled={loading}
               onClick={() => handleSubmit('reviewer')}
-              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-100 border border-[#6366F1]/50 font-semibold text-xs transition-colors disabled:opacity-50"
+              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-accent-border)] font-semibold text-xs transition-colors disabled:opacity-50"
             >
-              <KeyRound className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+              <KeyRound className="w-4 h-4 text-[var(--cc-accent-fg)]" aria-hidden="true" />
               Reviewer
             </button>
             <button
               type="button"
               disabled={loading}
               onClick={() => handleSubmit('guest')}
-              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] font-medium text-xs transition-colors disabled:opacity-50"
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] font-medium text-xs transition-colors disabled:opacity-50"
             >
               <UserCheck className="w-4 h-4" aria-hidden="true" />
               Guest

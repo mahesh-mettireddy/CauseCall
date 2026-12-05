@@ -68,7 +68,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       const rev = await getSandboxRevision();
       setRevisionInfo(rev);
     } catch {
-      // Non-blocking if sandbox endpoint not mounted yet
+      // Non-blocking
     }
   }, []);
 
@@ -141,62 +141,122 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       {/* Synthetic-Only Banner */}
       <div
         role="note"
-        className="rounded-xl border border-[#F59E0B]/50 bg-amber-950/50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100"
+        className="rounded-2xl border border-[var(--cc-warning-border)] bg-[var(--cc-warning-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--cc-text)]"
       >
         <div className="flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0" aria-hidden="true" />
+          <AlertTriangle className="w-4 h-4 text-[var(--cc-warning-fg)] shrink-0" aria-hidden="true" />
           <span>
-            <strong>SYNTHETIC DATA ONLY:</strong> Isolated{' '}
-            <code className="font-mono text-amber-200">transfers-demo-app</code> sandbox. No real financial operations or customer PII.
+            <strong className="text-[var(--cc-warning-fg)]">SYNTHETIC DATA ONLY:</strong> Isolated{' '}
+            <code className="font-mono text-[var(--cc-text)]">transfers-demo-app</code> sandbox. No real financial operations or customer PII.
           </span>
         </div>
         {revisionInfo && (
-          <span className="inline-flex items-center gap-1.5 font-mono px-2.5 py-0.5 rounded bg-[#10151E] text-slate-200 border border-[#2A3649]">
-            <GitCommit className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-            Active Artifact: <strong className={revisionInfo.artifact_id === 'fixed' ? 'text-[#22C55E]' : 'text-[#F59E0B]'}>{revisionInfo.artifact_id}</strong> ({revisionInfo.runtime_sha.slice(0, 10)})
+          <span className="inline-flex items-center gap-1.5 font-mono px-2.5 py-0.5 rounded-md bg-[var(--cc-surface)] text-[var(--cc-text)] border border-[var(--cc-border)]">
+            <GitCommit className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+            Active Artifact:{' '}
+            <strong className={revisionInfo.artifact_id === 'fixed' ? 'text-[var(--cc-success-fg)]' : 'text-[var(--cc-warning-fg)]'}>
+              {revisionInfo.artifact_id}
+            </strong>{' '}
+            ({revisionInfo.runtime_sha.slice(0, 10)})
           </span>
         )}
       </div>
 
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-semibold text-slate-100">Transfers Sandbox</h1>
-          <p className="text-xs sm:text-sm text-slate-300 mt-0.5">
-            Vary transfer parameters and injected UTC/IST clock boundaries to observe real failures, traces, and before/after regression outcomes.
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[var(--cc-text)]">
+            Transfers Sandbox
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--cc-text-muted)] mt-0.5">
+            Vary transfer parameters and injected UTC/IST clock boundaries to trigger authentic failures and test fixes.
           </p>
         </div>
         <button
           type="button"
           disabled={isGuest}
           onClick={() => setResetModalOpen(true)}
-          className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#18212E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium disabled:opacity-40"
+          className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-40"
         >
-          <RotateCcw className="w-4 h-4 text-[#F59E0B]" aria-hidden="true" />
+          <RotateCcw className="w-4 h-4 text-[var(--cc-warning-fg)]" aria-hidden="true" />
           <span>Reset Session Data</span>
         </button>
       </div>
 
       {isGuest && (
-        <div className="p-3 rounded-xl bg-amber-950/60 border border-[#F59E0B]/50 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="p-3 rounded-xl bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs text-[var(--cc-warning-fg)] flex flex-wrap items-center justify-between gap-2">
           <span>Guest read-only mode cannot submit new sandbox transactions.</span>
           <button
             type="button"
             onClick={onOpenSessionModal}
-            className="min-h-[36px] px-3 py-1 rounded bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold"
+            className="min-h-[36px] px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold"
           >
-            Start Reviewer Session
+            Start Active Session
           </button>
         </div>
       )}
 
+      {/* Curated Scenario Presets */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            setAmountMinor(4500000);
+            setTransferType('same_day');
+            setTier('standard');
+            setClockCase('early_morning_ist');
+          }}
+          className="text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-colors space-y-2 shadow-[var(--cc-shadow-sm)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">Scenario A · Preset Loaded</span>
+            <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">₹45,000 @ 00:30 IST</span>
+          </div>
+          <div className="text-xs text-[var(--cc-text)] font-medium">
+            Midnight Same-Day Settlement Rejection
+          </div>
+          <div className="text-xs text-[var(--cc-text-secondary)] leading-relaxed">
+            <strong>Observable failure:</strong> Early-morning transfer stops with a window rejection instead of queuing or settling.
+          </div>
+          <div className="text-[11px] text-[var(--cc-text-muted)]">
+            <strong>Investigate:</strong> Window checks, UTC vs IST clock conversion, and runbook policy.
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setAmountMinor(10000000);
+            setTransferType('same_day');
+            setTier('standard');
+            setClockCase('midday_ist');
+          }}
+          className="text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-colors space-y-2 shadow-[var(--cc-shadow-sm)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">Scenario B · Preset Loaded</span>
+            <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">₹1,00,000 @ 12:00 IST</span>
+          </div>
+          <div className="text-xs text-[var(--cc-text)] font-medium">
+            High-Value Daytime Limit &amp; Fee Discrepancy
+          </div>
+          <div className="text-xs text-[var(--cc-text-secondary)] leading-relaxed">
+            <strong>Observable failure:</strong> Boundary-amount transfer applies an anomalous fee or stalls under cap checks.
+          </div>
+          <div className="text-[11px] text-[var(--cc-text-muted)]">
+            <strong>Investigate:</strong> Threshold boundaries, fee rounding behavior, and service handler code.
+          </div>
+        </button>
+      </div>
+
       {/* Transaction Execution Form */}
       <form
         onSubmit={handleExecute}
-        className="rounded-xl border border-[#2A3649] bg-[#18212E] p-4 sm:p-5 space-y-4"
+        className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-4 sm:p-5 space-y-4 shadow-[var(--cc-shadow-sm)]"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-            <FlaskConical className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+          <h2 className="text-sm font-semibold text-[var(--cc-text)] flex items-center gap-2">
+            <FlaskConical className="w-4 h-4 text-[var(--cc-accent-fg)]" aria-hidden="true" />
             <span>Synthetic Transfer Parameters</span>
           </h2>
           <div className="flex flex-wrap gap-1.5">
@@ -208,7 +268,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 setTier('standard');
                 setClockCase('early_morning_ist');
               }}
-              className="min-h-[36px] px-2.5 py-1 rounded bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-[11px] font-mono text-[#818CF8]"
+              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-[11px] font-mono text-[var(--cc-accent-fg)]"
             >
               Scenario A: ₹45,000 @ 00:30 IST
             </button>
@@ -220,7 +280,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 setTier('standard');
                 setClockCase('midday_ist');
               }}
-              className="min-h-[36px] px-2.5 py-1 rounded bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-[11px] font-mono text-slate-200"
+              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-[11px] font-mono text-[var(--cc-text-secondary)]"
             >
               Scenario B: ₹1,00,000 @ 12:00 IST
             </button>
@@ -229,30 +289,31 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <div>
-            <label htmlFor="sb-amount-minor" className="block text-xs font-medium text-slate-200 mb-1">
+            <label htmlFor="sb-amount-minor" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
               Amount (minor units / paise) — {formatInrFromMinor(amountMinor || 0)}
             </label>
             <input
               id="sb-amount-minor"
+              aria-label="Amount in minor units (paise)"
               type="number"
               min={1}
               max={1000000000}
               value={amountMinor}
               onChange={(e) => setAmountMinor(Number(e.target.value))}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm font-mono text-slate-100"
+              className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-sm font-mono text-[var(--cc-text)]"
               required
             />
           </div>
 
           <div>
-            <label htmlFor="sb-transfer-type" className="block text-xs font-medium text-slate-200 mb-1">
+            <label htmlFor="sb-transfer-type" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
               Transfer Type
             </label>
             <select
               id="sb-transfer-type"
               value={transferType}
               onChange={(e) => setTransferType(e.target.value as SandboxTransferRequest['transfer_type'])}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm text-slate-100"
+              className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-sm text-[var(--cc-text)]"
             >
               <option value="same_day">same_day</option>
               <option value="standard">standard</option>
@@ -262,14 +323,14 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
           </div>
 
           <div>
-            <label htmlFor="sb-tier" className="block text-xs font-medium text-slate-200 mb-1">
+            <label htmlFor="sb-tier" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
               Service Tier
             </label>
             <select
               id="sb-tier"
               value={tier}
               onChange={(e) => setTier(e.target.value as SandboxTransferRequest['tier'])}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm text-slate-100"
+              className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-sm text-[var(--cc-text)]"
             >
               <option value="standard">standard (1.25%)</option>
               <option value="express">express (2.00%)</option>
@@ -277,14 +338,14 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
           </div>
 
           <div className="sm:col-span-2">
-            <label htmlFor="sb-clock-case" className="block text-xs font-medium text-slate-200 mb-1">
+            <label htmlFor="sb-clock-case" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
               Deterministic Injected Clock Boundary
             </label>
             <select
               id="sb-clock-case"
               value={clockCase}
               onChange={(e) => setClockCase(e.target.value as SandboxTransferRequest['clock_case'])}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm text-slate-100"
+              className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-sm text-[var(--cc-text)]"
             >
               <option value="early_morning_ist">
                 early_morning_ist — 00:30 IST / 19:00 UTC (Midnight window)
@@ -300,7 +361,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
           </div>
 
           <div>
-            <label htmlFor="sb-idem-key" className="block text-xs font-medium text-slate-200 mb-1">
+            <label htmlFor="sb-idem-key" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
               Idempotency Key (optional)
             </label>
             <div className="flex gap-1.5">
@@ -310,12 +371,12 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 value={idempotencyKey}
                 onChange={(e) => setIdempotencyKey(e.target.value)}
                 placeholder="auto-generated if blank"
-                className="flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs font-mono text-slate-100"
+                className="flex-1 min-w-0 min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text)]"
               />
               <button
                 type="button"
                 onClick={() => setIdempotencyKey(`idem-${Date.now().toString(36)}`)}
-                className="min-h-[44px] px-2.5 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-xs text-slate-200"
+                className="min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)] font-medium"
               >
                 New
               </button>
@@ -324,7 +385,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
 
           {clockCase === 'custom' && (
             <div className="sm:col-span-3">
-              <label htmlFor="sb-clock-override" className="block text-xs font-medium text-slate-200 mb-1">
+              <label htmlFor="sb-clock-override" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
                 Custom Clock Override (ISO-8601 UTC)
               </label>
               <input
@@ -332,22 +393,22 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 type="text"
                 value={clockOverrideUtc}
                 onChange={(e) => setClockOverrideUtc(e.target.value)}
-                className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm font-mono text-slate-100"
+                className="w-full min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-sm font-mono text-[var(--cc-text)]"
               />
             </div>
           )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <span className="text-xs text-slate-300">
-            Note: Fixed artifact selection is strictly governed by the Action Approval &amp; Verification flow in Workspace.
+          <span className="text-xs text-[var(--cc-text-muted)]">
+            Fixed artifact selection is governed by explicit on-screen approval and verification inside Workspace.
           </span>
           <div className="flex items-center gap-2">
             {executing && (
               <button
                 type="button"
                 onClick={() => abortRef.current?.abort()}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 text-slate-200 text-xs font-medium"
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -355,7 +416,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             <button
               type="submit"
               disabled={executing || isGuest}
-              className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] text-white text-sm font-semibold transition-colors disabled:opacity-40"
+              className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-sm font-semibold transition-colors disabled:opacity-40"
             >
               <Play className="w-4 h-4" aria-hidden="true" />
               <span>{executing ? 'Executing Transfer…' : 'Execute Sandbox Transfer'}</span>
@@ -365,13 +426,13 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       </form>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-950/70 border border-[#EF4444]/60 text-xs text-rose-200">
+        <div role="alert" className="p-3 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)]">
           {error}
         </div>
       )}
 
       {resetNotice && (
-        <div role="status" className="p-3 rounded-xl bg-emerald-950/60 border border-[#22C55E]/50 text-xs text-emerald-200">
+        <div role="status" className="p-3 rounded-xl bg-[var(--cc-success-soft)] border border-[var(--cc-success-border)] text-xs text-[var(--cc-success-fg)]">
           {resetNotice}
         </div>
       )}
@@ -380,26 +441,26 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       {result && (
         <section
           aria-label="Sandbox execution result"
-          className="rounded-xl border border-[#2A3649] bg-[#18212E] p-4 sm:p-5 space-y-4"
+          className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-4 sm:p-5 space-y-4 shadow-[var(--cc-shadow-sm)]"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2A3649] pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cc-border)] pb-3">
             <div className="flex items-center gap-2 flex-wrap">
               {result.ok ? (
-                <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded bg-emerald-950/90 text-emerald-200 border border-[#22C55E]/50">
-                  <CheckCircle2 className="w-4 h-4 text-[#22C55E]" aria-hidden="true" />
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded-md bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border border-[var(--cc-success-border)]">
+                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
                   <span>SUCCEEDED (HTTP {result.http_status})</span>
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded bg-rose-950/90 text-rose-200 border border-[#EF4444]/50">
-                  <XCircle className="w-4 h-4 text-[#EF4444]" aria-hidden="true" />
+                <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded-md bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)] border border-[var(--cc-danger-border)]">
+                  <XCircle className="w-4 h-4" aria-hidden="true" />
                   <span>FAILED (HTTP {result.http_status})</span>
                 </span>
               )}
-              <span className="font-mono text-xs text-slate-200">
-                {result.transfer_id} • {result.status}
+              <span className="font-mono text-xs text-[var(--cc-text)]">
+                {result.transfer_id} · {result.status}
               </span>
               {result.deduplicated && (
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-950 text-indigo-200 border border-[#6366F1]/50">
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border border-[var(--cc-accent-border)]">
                   Deduplicated Incident
                 </span>
               )}
@@ -409,7 +470,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               <button
                 type="button"
                 onClick={() => onInvestigateIncident(result.incident_id!)}
-                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold"
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold"
               >
                 <span>Investigate Incident ({result.incident_id})</span>
                 <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -417,40 +478,40 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             )}
           </div>
 
-          <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs bg-[#10151E] p-3.5 rounded-xl border border-[#2A3649]">
+          <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs bg-[var(--cc-surface-alt)] p-3.5 rounded-xl border border-[var(--cc-border)]">
             <div>
-              <dt className="text-slate-400">Trace ID</dt>
-              <dd className="font-mono text-[#818CF8] font-semibold mt-0.5 break-all">{result.trace_id}</dd>
+              <dt className="text-[var(--cc-text-muted)]">Trace ID</dt>
+              <dd className="font-mono text-[var(--cc-accent-fg)] font-semibold mt-0.5 break-all">{result.trace_id}</dd>
             </div>
             <div>
-              <dt className="text-slate-400">Artifact &amp; SHA</dt>
-              <dd className="font-mono text-slate-100 mt-0.5">
-                {result.artifact_id} • {result.runtime_sha.slice(0, 12)}
+              <dt className="text-[var(--cc-text-muted)]">Artifact &amp; SHA</dt>
+              <dd className="font-mono text-[var(--cc-text)] mt-0.5">
+                {result.artifact_id} · {result.runtime_sha.slice(0, 12)}
               </dd>
             </div>
             <div>
-              <dt className="text-slate-400">Amount &amp; Fee</dt>
-              <dd className="font-mono text-slate-100 mt-0.5">
+              <dt className="text-[var(--cc-text-muted)]">Amount &amp; Fee</dt>
+              <dd className="font-mono text-[var(--cc-text)] mt-0.5">
                 {formatInrFromMinor(result.amount_minor)} (fee {formatInrFromMinor(result.fee_minor)})
               </dd>
             </div>
             <div>
-              <dt className="text-slate-400 flex items-center gap-1">
+              <dt className="text-[var(--cc-text-muted)] flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5" aria-hidden="true" /> Evaluated Clock
               </dt>
-              <dd className="font-mono text-slate-200 mt-0.5">
+              <dd className="font-mono text-[var(--cc-text-secondary)] mt-0.5">
                 {result.evaluated_clock_ist} / {result.evaluated_clock_utc}
               </dd>
             </div>
           </dl>
 
           {!result.ok && (
-            <div className="p-3.5 rounded-xl bg-rose-950/40 border border-[#EF4444]/50 text-xs space-y-1.5">
-              <div className="font-mono font-semibold text-rose-200">
+            <div className="p-3.5 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs space-y-1.5">
+              <div className="font-mono font-semibold text-[var(--cc-danger-fg)]">
                 {result.error_code || 'EXECUTION_ERROR'}: {result.error_message}
               </div>
               {(result.culprit_file || result.log_ids.length > 0) && (
-                <div className="font-mono text-slate-200 flex flex-wrap gap-4">
+                <div className="font-mono text-[var(--cc-text-secondary)] flex flex-wrap gap-4">
                   {result.culprit_file && (
                     <span>
                       Location: {result.culprit_file}
@@ -468,20 +529,20 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       {/* Scoped Disposable Reset Confirmation Modal */}
       {resetModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--cc-backdrop)] backdrop-blur-sm p-4"
           onClick={() => setResetModalOpen(false)}
           role="dialog"
           aria-modal="true"
           aria-labelledby="reset-modal-title"
         >
           <div
-            className="w-full max-w-md rounded-xl bg-[#18212E] border border-[#2A3649] p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-md rounded-2xl bg-[var(--cc-surface)] border border-[var(--cc-border)] p-5 space-y-4 shadow-[var(--cc-shadow-lg)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-[#F59E0B]">
+              <div className="flex items-center gap-2 text-[var(--cc-warning-fg)]">
                 <ShieldAlert className="w-5 h-5" aria-hidden="true" />
-                <h2 id="reset-modal-title" className="text-base font-semibold text-slate-100">
+                <h2 id="reset-modal-title" className="text-base font-semibold text-[var(--cc-text)]">
                   Confirm Scoped Sandbox Reset
                 </h2>
               </div>
@@ -489,20 +550,20 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 type="button"
                 onClick={() => setResetModalOpen(false)}
                 aria-label="Cancel reset"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)]"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
-            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            <p className="text-xs sm:text-sm text-[var(--cc-text-secondary)] leading-relaxed">
               This resets only disposable synthetic sandbox transactions and artifacts for your current scoped session
-              ({session?.tenant_id || 'current tenant'}). Global production or sibling tenant data is never affected.
+              ({session?.tenant_id || 'current tenant'}). Sibling sessions and configuration are never affected.
             </p>
             <div className="flex justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setResetModalOpen(false)}
-                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs font-medium"
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
               >
                 Cancel
               </button>
@@ -511,7 +572,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 type="button"
                 disabled={resetting}
                 onClick={handleConfirmReset}
-                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
               >
                 {resetting ? 'Resetting…' : 'Confirm Scoped Reset'}
               </button>

@@ -208,21 +208,21 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[var(--cc-canvas)] text-[var(--cc-text)] overflow-x-clip">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[#4F46E5] focus:text-white focus:font-semibold"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--cc-accent)] focus:text-white focus:font-semibold"
       >
         Skip to main content
       </a>
 
-      {/* Clean Assistant-First Navigation Header (no raw flags/diagnostics dumped on landing) */}
-      <header className="sticky top-0 z-40 border-b border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-4 lg:px-6 h-16 flex items-center justify-between gap-2 lg:gap-3">
+      {/* Precision Navigation Header */}
+      <header className="sticky top-0 z-40 border-b border-[var(--cc-border)] bg-[var(--cc-canvas)]/92 backdrop-blur-md">
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 lg:px-6 h-14 flex items-center justify-between gap-2 lg:gap-3">
           {/* Brand + Mobile Menu Button */}
           <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-border)]"
+              className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[var(--cc-text)]"
             >
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
@@ -235,14 +235,14 @@ export default function App() {
               }}
               className="flex items-center gap-2.5 text-left rounded-lg focus-visible:outline-none"
             >
-              <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center text-white shrink-0 border border-[#818CF8]/40">
-                <Layers className="w-5 h-5" aria-hidden="true" />
+              <div className="w-8 h-8 rounded-lg bg-[var(--cc-accent)] flex items-center justify-center text-white shrink-0">
+                <Layers className="w-4 h-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">
-                <span className="font-bold text-base sm:text-lg tracking-tight block leading-tight">
+                <span className="font-semibold text-base tracking-tight block leading-none text-[var(--cc-text)]">
                   CauseCall
                 </span>
-                <span className="text-xs text-[var(--cc-text-muted)] truncate hidden lg:block">
+                <span className="text-[11px] text-[var(--cc-text-muted)] truncate hidden xl:block mt-0.5">
                   Every incident has a cause. Just ask.
                 </span>
               </div>
@@ -264,31 +264,31 @@ export default function App() {
                   type="button"
                   aria-selected={active}
                   onClick={() => setActiveView(id)}
-                  className={`min-h-[40px] inline-flex items-center gap-1.5 lg:gap-2 px-3 lg:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                     active
-                      ? 'bg-[#4F46E5] text-white'
+                      ? 'bg-[var(--cc-accent)] text-white shadow-[var(--cc-shadow-sm)]'
                       : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-surface-alt)]'
                   }`}
                 >
-                  <Icon className="w-4 h-4" aria-hidden="true" />
+                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Compact Session Timer/Budget Pill + Theme Toggle */}
+          {/* Compact Session Budget Pill + Theme Toggle */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setIsSessionModalOpen(true)}
               title="Manage session, budgets, and diagnostics"
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[var(--cc-surface)] hover:opacity-90 border border-[var(--cc-border)] text-xs font-medium whitespace-nowrap"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-text)] whitespace-nowrap"
             >
               {session ? (
-                <Clock className="w-3.5 h-3.5 text-[#818CF8] shrink-0" aria-hidden="true" />
+                <Clock className="w-3.5 h-3.5 text-[var(--cc-accent-fg)] shrink-0" aria-hidden="true" />
               ) : (
-                <KeyRound className="w-4 h-4 text-[#818CF8] shrink-0" aria-hidden="true" />
+                <KeyRound className="w-3.5 h-3.5 text-[var(--cc-accent-fg)] shrink-0" aria-hidden="true" />
               )}
               <span className="hidden sm:inline font-mono text-[11px]">{sessionPillText}</span>
               <span className="sm:hidden font-mono text-[11px]">
@@ -300,7 +300,7 @@ export default function App() {
               type="button"
               onClick={() => setLightTheme((v) => !v)}
               aria-label={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}
-              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg bg-[var(--cc-surface)] hover:opacity-90 border border-[var(--cc-border)]"
+              className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)]"
             >
               {lightTheme ? <Moon className="w-4 h-4" aria-hidden="true" /> : <Sun className="w-4 h-4" aria-hidden="true" />}
             </button>
@@ -350,23 +350,23 @@ export default function App() {
       {/* Mobile Navigation Drawer */}
       {mobileNavOpen && (
         <div
-          className="fixed inset-0 z-50 md:hidden flex bg-black/75"
+          className="fixed inset-0 z-50 md:hidden flex bg-[var(--cc-backdrop)] backdrop-blur-sm"
           onClick={() => setMobileNavOpen(false)}
           role="dialog"
           aria-modal="true"
           aria-label="Mobile navigation"
         >
           <div
-            className="w-72 max-w-[85vw] h-full bg-[#18212E] text-slate-100 border-r border-[#2A3649] p-4 flex flex-col gap-3"
+            className="w-72 max-w-[85vw] h-full bg-[var(--cc-surface)] text-[var(--cc-text)] border-r border-[var(--cc-border)] p-4 flex flex-col gap-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-[#2A3649] pb-3">
-              <span className="font-bold text-base text-white">CauseCall</span>
+            <div className="flex items-center justify-between border-b border-[var(--cc-border)] pb-3">
+              <span className="font-semibold text-base text-[var(--cc-text)]">CauseCall</span>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
                 aria-label="Close navigation menu"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-slate-800"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)]"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
@@ -382,10 +382,10 @@ export default function App() {
                       setActiveView(id);
                       setMobileNavOpen(false);
                     }}
-                    className={`min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-semibold ${
+                    className={`min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium ${
                       active
-                        ? 'bg-[#4F46E5] text-white'
-                        : 'text-slate-200 hover:bg-[#10151E]'
+                        ? 'bg-[var(--cc-accent)] text-white font-semibold'
+                        : 'text-[var(--cc-text-secondary)] hover:bg-[var(--cc-surface-alt)]'
                     }`}
                   >
                     <Icon className="w-4 h-4" aria-hidden="true" />
@@ -394,14 +394,14 @@ export default function App() {
                 );
               })}
             </div>
-            <div className="mt-auto pt-3 border-t border-[#2A3649] space-y-2">
+            <div className="mt-auto pt-3 border-t border-[var(--cc-border)] space-y-2">
               <button
                 type="button"
                 onClick={() => {
                   setMobileNavOpen(false);
                   setIsSessionModalOpen(true);
                 }}
-                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs font-medium text-slate-200 text-left"
+                className="w-full min-h-[42px] px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-text)] text-left"
               >
                 Session &amp; Diagnostics
               </button>

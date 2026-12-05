@@ -701,9 +701,31 @@ export async function verifyIncidentClose(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ artifact_id: 'fixed', ...payload }),
     },
-    30000
+    45000
   );
   return parseJsonOrThrow(res, 'Verification and close failed');
+}
+
+export interface IncidentReportExportResponse {
+  report?: Record<string, any>;
+  gcs_export?: {
+    configured?: boolean;
+    bucket?: string;
+    uri?: string;
+    exported?: boolean;
+  } | null;
+}
+
+export async function exportIncidentReport(
+  incidentId: string,
+  exportGcs = true
+): Promise<IncidentReportExportResponse> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/report?export_gcs=${exportGcs ? 'true' : 'false'}`,
+    {},
+    20000
+  );
+  return parseJsonOrThrow(res, 'Failed to export redacted incident report');
 }
 
 export interface ScopedAuditBundle {
