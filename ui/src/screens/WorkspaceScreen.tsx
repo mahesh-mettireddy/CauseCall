@@ -343,7 +343,21 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     transcript: string;
   } | null>(null);
   const [handoverCopied, setHandoverCopied] = useState(false);
-  const [languageHint, setLanguageHint] = useState('');
+  const [languageHint, setLanguageHint] = useState(() => {
+    try {
+      return window.sessionStorage.getItem('causecall_voice_lang') || '';
+    } catch {
+      return '';
+    }
+  });
+  const handleLanguageHintChange = useCallback((lang: string) => {
+    setLanguageHint(lang);
+    try {
+      window.sessionStorage.setItem('causecall_voice_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const turnAbortRef = useRef<AbortController | null>(null);
   const userStoppedRef = useRef(false);
@@ -1463,7 +1477,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   languageHint={languageHint}
                   variant="hero"
                   investigatingExternal={sendingTurn || launchingScenario !== null}
-                  onLanguageHintChange={setLanguageHint}
+                  onLanguageHintChange={handleLanguageHintChange}
                   onVoiceStateChange={onVoiceStateChange}
                   onFallbackToText={(corrected) => setComposerText(corrected)}
                   onMicDenied={() => composerInputRef.current?.focus()}
