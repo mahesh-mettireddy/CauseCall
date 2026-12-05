@@ -1,7 +1,7 @@
 """
 engine/telemetry.py
 -------------------
-Lightweight telemetry and ROI metrics for TriagePilot investigations.
+Lightweight telemetry and ROI metrics for CauseCall investigations.
 
 This module is intentionally pure Python — no LLM calls, no I/O, no
 external dependencies beyond the standard library.  It is safe to import

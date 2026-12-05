@@ -1,7 +1,7 @@
 """
 engine/orchestrator.py
 ----------------------
-End-to-end 12-step pipeline orchestrator for TriagePilot.
+End-to-end 12-step pipeline orchestrator for CauseCall.
 
 Coordinates the complete analysis workflow:
   1. Ingest & Deterministic PII Scrubbing (masking.py)

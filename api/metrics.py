@@ -28,7 +28,7 @@ from pydantic import BaseModel
 
 from engine.telemetry import TelemetrySnapshot, compute_roi, get_telemetry_store
 
-logger = logging.getLogger("triagepilot.api.metrics")
+logger = logging.getLogger("causecall.api.metrics")
 
 router = APIRouter(prefix="/api/metrics", tags=["metrics"])
 

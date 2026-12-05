@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "CauseCall",
   "branch": "feat/causecall-release",
-  "timestamp_utc": "2026-12-05T11:12:24Z",
+  "timestamp_utc": "2026-12-05T11:36:56Z",
   "overall_local_gate": "PASS",
   "overall_cloud_deployment": "NOT_DEPLOYED",
   "overall_manual_voice_uat": "PENDING_MANUAL",
@@ -10,14 +10,14 @@
     "root_pytest": {
       "command": ".\\.venv\\Scripts\\python.exe -m pytest -q --import-mode=importlib",
       "status": "PASS",
-      "total": 326,
-      "passed": 326,
+      "total": 324,
+      "passed": 324,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "warnings": 1,
-      "warning_note": "ParallelAgent deprecation warning in legacy baseline test eval/tests/test_live_adk_a2a.py",
-      "duration_seconds": 203.99
+      "warnings": 0,
+      "duration_seconds": 184.87,
+      "notes": "Zero paid model calls enforced via PYTEST_CURRENT_TEST + CAUSECALL_EVAL_MODE=1 / CAUSECALL_MAX_EVAL_MODEL_CALLS=0; ADK & Pi integrations retired cleanly."
     },
     "sandbox_service_pytest": {
       "command": "Push-Location transfers-demo-app; ..\\.venv\\Scripts\\python.exe -m pytest -q",
@@ -27,11 +27,12 @@
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "duration_seconds": 1.84
+      "duration_seconds": 1.92
     },
     "security_reliability_benchmarks": {
       "command": ".\\.venv\\Scripts\\python.exe evals\\run_benchmarks.py",
       "status": "PASS",
+      "mode": "offline_executed_assertions_zero_paid_calls",
       "total": 25,
       "passed": 25,
       "failed": 0,
@@ -43,7 +44,7 @@
       }
     },
     "bounded_live_vertex_ablation": {
-      "command": "GOOGLE_GENAI_USE_VERTEXAI=true GOOGLE_CLOUD_PROJECT=causecall GOOGLE_CLOUD_LOCATION=global GEMINI_TEXT_MODEL=gemini-4-hydrogen GEMINI_PRO_MODEL=gemini-4-argon TRIAGEPILOT_MODEL_TIMEOUT_SECONDS=90 run_matched_ablation_async(scenarios=['S01','S11'])",
+      "command": "Preserved from prior bounded Vertex run (evidence/live-vertex-eval.json); not re-run per credit-preservation policy.",
       "status": "PASS",
       "artifact": "evidence/live-vertex-eval.json",
       "provider": "vertex_ai",
@@ -92,7 +93,7 @@
       "duration_seconds": 8.22
     },
     "live_smoke_e2e": {
-      "command": ".\\.venv\\Scripts\\python.exe scripts\\smoke_e2e.py --out evidence\\smoke-e2e-local.json",
+      "command": "CAUSECALL_EVAL_MODE=1 CAUSECALL_MAX_EVAL_MODEL_CALLS=0 .\\.venv\\Scripts\\python.exe scripts\\smoke_e2e.py --out evidence\\smoke-e2e-local.json",
       "status": "PASS",
       "artifact": "evidence/smoke-e2e-local.json",
       "total": 14,
@@ -100,13 +101,13 @@
       "failed": 0
     },
     "playwright_browser_qa": {
-      "command": ".\\.venv\\Scripts\\python.exe scripts\\run_browser_qa.py --out-dir evidence\\screenshots",
+      "command": "CAUSECALL_EVAL_MODE=1 CAUSECALL_MAX_EVAL_MODEL_CALLS=0 .\\.venv\\Scripts\\python.exe scripts\\run_browser_qa.py --out-dir evidence\\screenshots",
       "status": "PASS",
       "artifact": "evidence/screenshots/browser-qa-report.json",
       "viewports": {
         "1440x900": {
           "status": "PASS",
-          "shell_load_ms": 1680,
+          "shell_load_ms": 1412,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
@@ -115,7 +116,7 @@
         },
         "768x1024": {
           "status": "PASS",
-          "shell_load_ms": 461,
+          "shell_load_ms": 500,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
@@ -123,20 +124,13 @@
         },
         "360x800": {
           "status": "PASS",
-          "shell_load_ms": 705,
+          "shell_load_ms": 786,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
           "keyboard_tab_focus": true
         }
       }
-    },
-    "secret_and_license_scan": {
-      "command": ".\\.venv\\Scripts\\python.exe scripts\\secret_license_scan.py",
-      "status": "PASS",
-      "tracked_files_scanned": 318,
-      "allowlisted_test_canaries": 9,
-      "findings": 0
     },
     "syntax_and_config_checks": {
       "docker_compose_config": "PASS",
@@ -147,11 +141,10 @@
       "command": ".\\.venv\\Scripts\\python.exe scripts\\preflight_check.py --json-out evidence\\preflight-status.json",
       "status": "BLOCKED",
       "artifact": "evidence/preflight-status.json",
-      "pass": 6,
-      "blocked": 7,
+      "pass": 7,
+      "blocked": 6,
       "blocked_items": [
         "docker_daemon_stopped",
-        "gcloud_version_probe_timed_out_under_parallel_load",
         "gemini_vertex_env_vars_not_set_in_default_shell",
         "firestore_env_vars_not_set_in_default_shell",
         "jira_credentials_absent",

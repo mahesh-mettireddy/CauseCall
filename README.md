@@ -472,9 +472,9 @@ CauseCall is verified using an automated, multi-tiered testing strategy:
 All verification outcomes are reported directly from executed test runs:
 
 - **Local Automated Test Suite**:
-  - `pytest -q --import-mode=importlib`: **326 passed, 0 failed, 0 skipped, 1 warning** (`ParallelAgent` deprecation in legacy baseline test) in `203.99s`.
-  - Sandbox test suite (`transfers-demo-app`): **6 passed, 0 failed** in `1.84s` (verifying clock injection, `Decimal ROUND_HALF_UP`, active-state regression, and tenant-scoped logs).
-  - Security & reliability benchmarks (`evals/run_benchmarks.py`): **25/25 passed** (`PII Egress 8/8`, `SSRF Block 9/9`, `Telemetry/ROI Determinism 4/4`, `Deterministic Baseline & Failover 4/4`).
+  - `pytest -q --import-mode=importlib`: **324 passed, 0 failed, 0 skipped, 0 warnings** in `184.87s` (deterministic/mocked; `PYTEST_CURRENT_TEST` + `CAUSECALL_EVAL_MODE=1` enforce zero accidental paid API calls).
+  - Sandbox test suite (`transfers-demo-app`): **6 passed, 0 failed** in `1.92s` (verifying clock injection, `Decimal ROUND_HALF_UP`, active-state regression, and tenant-scoped logs).
+  - Security & reliability benchmarks (`evals/run_benchmarks.py`): **25/25 passed** (`PII Egress 8/8`, `SSRF Block 9/9`, `Telemetry/ROI Determinism 4/4`, `Deterministic Baseline & Failover 4/4`; offline executed assertions with `CAUSECALL_MAX_EVAL_MODEL_CALLS=0`).
 - **Bounded Live Vertex AI Evaluation (`evidence/live-vertex-eval.json`)**:
   - Executed `S01` + `S11` matched 3-arm pipeline against `vertex_ai` (`project=causecall`, `location=global`, `gemini-4-hydrogen` & `gemini-4-argon`):
     - **Arm A (Hydrogen Routine Pass, budget capped at 8, no Argon escalation)**: `root_cause_hit_rate=0.5`, `false_conclusion_rate=0.5`, `citation_validity=0.967`, `avg_latency_ms=24518.53`, `avg_tokens=3521.0`, `avg_cost_usd=$0.000517`, `goldfish_invoked=false` (`S01` missed root cause under Hydrogen-only budget constraint).
@@ -492,7 +492,7 @@ All verification outcomes are reported directly from executed test runs:
   - Edit-invalidates-proposal security enforcement (`HTTP 409`)
   - Single-use challenge approval with replay rejection (`HTTP 409`)
   - Model Context Protocol (MCP) `initialize` and 9 `tools/list` tools plus unauth `401`
-- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **PASS** across all viewports (`1440x900` `1680ms`, `768x1024` `461ms`, `360x800` `705ms`), zero console/page errors, zero horizontal overflow, keyboard Tab navigation verified.
+- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **PASS** across all viewports (`1440x900` `1412ms`, `768x1024` `500ms`, `360x800` `786ms`), zero console/page errors, zero horizontal overflow, keyboard Tab navigation verified.
 - **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`318` tracked files scanned, `9` allowlisted test canaries, `0` findings; MIT `LICENSE` and `NOTICE` preserved).
 - **External / Manual Verification Status**:
   - **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` (15-case human protocol ready; automated WS/barge-in/non-mutation checks pass against mock Gemini Live client).

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T11:12:03.180077+00:00",
-  "base_url": "http://127.0.0.1:51568",
-  "run_id": "8b13d979",
+  "timestamp_utc": "2026-12-05T11:36:35.848592+00:00",
+  "base_url": "http://127.0.0.1:61474",
+  "run_id": "cc0b293c",
   "summary": {
     "total": 14,
     "passed": 14,
@@ -13,7 +13,7 @@
     {
       "step": "healthz",
       "status": "PASS",
-      "duration_ms": 15,
+      "duration_ms": 9,
       "details": {
         "http_status": 200,
         "body": {
@@ -24,7 +24,7 @@
     {
       "step": "readyz",
       "status": "PASS",
-      "duration_ms": 864,
+      "duration_ms": 613,
       "details": {
         "http_status": 200,
         "body": {
@@ -62,7 +62,7 @@
     {
       "step": "a2a_agent_card",
       "status": "PASS",
-      "duration_ms": 9,
+      "duration_ms": 4,
       "details": {
         "http_status": 200,
         "name": "CauseCall Autonomous Incident Analyst",
@@ -73,7 +73,7 @@
     {
       "step": "unauthenticated_write_blocked",
       "status": "PASS",
-      "duration_ms": 874,
+      "duration_ms": 548,
       "details": {
         "http_status": 401
       }
@@ -81,7 +81,7 @@
     {
       "step": "demo_session",
       "status": "PASS",
-      "duration_ms": 13,
+      "duration_ms": 9,
       "details": {
         "http_status": 200,
         "role": "reviewer",
@@ -97,13 +97,13 @@
           "mcp:call",
           "voice:live"
         ],
-        "session_id": "ses-41057689c6e9c066"
+        "session_id": "ses-a34bda6f9172894d"
       }
     },
     {
       "step": "sandbox_artifacts",
       "status": "PASS",
-      "duration_ms": 1829,
+      "duration_ms": 1642,
       "details": {
         "http_status": 200,
         "artifacts_count": 2
@@ -112,25 +112,25 @@
     {
       "step": "sandbox_transaction_early_morning_ist",
       "status": "PASS",
-      "duration_ms": 666,
+      "duration_ms": 633,
       "details": {
         "http_status": 200,
         "sandbox_http_status": 400,
         "tx_ok": false,
-        "transfer_id": "TXN-SBX-5A697A41",
-        "trace_id": "trace-TXN-SBX-5A697A41",
+        "transfer_id": "TXN-SBX-B6EA6EA7",
+        "trace_id": "trace-TXN-SBX-B6EA6EA7",
         "artifact_id": "bad",
         "runtime_sha": "f5c00263fa10c7177a59c7a06b90bfc651e18f4b",
         "error_code": "CutoffExceededException",
-        "incident_id": "INC-67c2a74fee"
+        "incident_id": "INC-25b1449183"
       }
     },
     {
       "step": "incident_created_and_listed",
       "status": "PASS",
-      "duration_ms": 14,
+      "duration_ms": 11,
       "details": {
-        "incident_id": "INC-67c2a74fee",
+        "incident_id": "INC-25b1449183",
         "revision": 1,
         "status": "DETECTED"
       }
@@ -138,16 +138,17 @@
     {
       "step": "turn_and_sse_stream",
       "status": "PASS",
-      "duration_ms": 20519,
+      "duration_ms": 13987,
       "details": {
         "turn_http_status": 200,
-        "turn_id": "turn-a0c3695fd4",
+        "turn_id": "turn-e21e447ad5",
         "new_revision": 3,
-        "sse_live_count": 4,
+        "sse_live_count": 5,
         "sse_replay_count": 7,
         "event_types": [
           "turn_started",
           "route_selected",
+          "specialist_started",
           "specialist_started",
           "specialist_started"
         ]
@@ -156,10 +157,10 @@
     {
       "step": "proposal_create",
       "status": "PASS",
-      "duration_ms": 20,
+      "duration_ms": 13,
       "details": {
         "http_status": 201,
-        "proposal_id": "PROP-e147597d02",
+        "proposal_id": "PROP-59921c2bd8",
         "action_revision": 1,
         "status": "pending"
       }
@@ -167,10 +168,10 @@
     {
       "step": "proposal_edit_invalidation",
       "status": "PASS",
-      "duration_ms": 27,
+      "duration_ms": 20,
       "details": {
         "edit_http_status": 200,
-        "new_proposal_id": "PROP-2822808ca4",
+        "new_proposal_id": "PROP-0c34b4c959",
         "new_action_revision": 2,
         "stale_approve_status": 409
       }
@@ -178,7 +179,7 @@
     {
       "step": "proposal_reject",
       "status": "PASS",
-      "duration_ms": 11,
+      "duration_ms": 8,
       "details": {
         "http_status": 200,
         "proposal_status": "rejected"
@@ -187,10 +188,10 @@
     {
       "step": "proposal_approve_and_operation_receipts",
       "status": "PASS",
-      "duration_ms": 3510,
+      "duration_ms": 1514,
       "details": {
         "approve_http_status": 200,
-        "operation_id": "OP-143e103069",
+        "operation_id": "OP-7d069173fb",
         "operation_status": "COMPLETED",
         "effects": {
           "sandbox_stage": "VERIFIED"
@@ -202,7 +203,7 @@
     {
       "step": "mcp_initialize_and_tools_list",
       "status": "PASS",
-      "duration_ms": 3197,
+      "duration_ms": 1402,
       "details": {
         "init_status": 200,
         "tools_status": 200,

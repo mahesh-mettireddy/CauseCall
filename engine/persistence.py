@@ -17,12 +17,17 @@ class InvestigationStore:
     """Persist reports and ordered events when Firestore is enabled.
 
     Local development remains process-local by default. Production must opt in
-    explicitly with TRIAGEPILOT_PERSISTENCE=firestore and a project setting.
+    explicitly with CAUSECALL_PERSISTENCE=firestore (or TRIAGEPILOT_PERSISTENCE)
+    and a project setting.
     """
 
     def __init__(self) -> None:
         self._db: Any = None
-        self.requested_mode = os.getenv("TRIAGEPILOT_PERSISTENCE", "memory").lower()
+        self.requested_mode = (
+            os.getenv("CAUSECALL_PERSISTENCE")
+            or os.getenv("TRIAGEPILOT_PERSISTENCE")
+            or "memory"
+        ).lower()
         self.mode = "memory"
         self.error: str | None = None
         if self.requested_mode == "firestore":

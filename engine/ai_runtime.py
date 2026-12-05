@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -42,7 +43,11 @@ def _get_vertex_location() -> str:
 
 
 def _get_model_timeout_seconds() -> float:
-    raw = (os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS") or "90").strip()
+    raw = (
+        os.getenv("CAUSECALL_MODEL_TIMEOUT_SECONDS")
+        or os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS")
+        or "90"
+    ).strip()
     try:
         return max(1.0, float(raw))
     except ValueError:
@@ -74,24 +79,83 @@ def build_thinking_config(
 
 def _candidate_models(requested_model: str) -> list[str]:
     """
-    Build an ordered chain of candidate Gemini models starting with `requested_model`,
-    followed by any configured fallback model (`TRIAGEPILOT_FALLBACK_MODEL`) and
-    active Gemini 4 sibling model without calling third-party providers.
+    Build a bounded model list starting with `requested_model`.
+    Avoid cross-tier fallback multiplication (never auto-escalate Hydrogen -> Argon on error);
+    only honor an explicit fallback env override when configured.
     """
-    env_fallback = (os.getenv("TRIAGEPILOT_FALLBACK_MODEL") or "").strip()
+    env_fallback = (
+        os.getenv("CAUSECALL_FALLBACK_MODEL")
+        or os.getenv("TRIAGEPILOT_FALLBACK_MODEL")
+        or ""
+    ).strip()
     candidates: list[str] = [requested_model]
     if env_fallback and env_fallback not in candidates:
         candidates.append(env_fallback)
-    low = requested_model.lower()
-    next_level = (
-        [get_flash_model(), "gemini-4-hydrogen"]
-        if ("pro" in low or "argon" in low)
-        else [get_pro_model(), "gemini-4-argon"]
-    )
-    for m in next_level:
-        if m and m not in candidates:
-            candidates.append(m)
     return candidates
+
+
+_EVAL_BUDGET_LOCK = threading.Lock()
+_EVAL_MODEL_CALLS_USED = 0
+
+
+def reset_eval_model_calls() -> None:
+    """Reset the process-wide evaluation/test model call counter."""
+    global _EVAL_MODEL_CALLS_USED
+    with _EVAL_BUDGET_LOCK:
+        _EVAL_MODEL_CALLS_USED = 0
+
+
+def get_eval_model_calls_used() -> int:
+    """Return how many live model invocations have occurred under the process guard."""
+    with _EVAL_BUDGET_LOCK:
+        return _EVAL_MODEL_CALLS_USED
+
+
+def get_eval_model_budget() -> Optional[int]:
+    """
+    Return the active evaluation-wide model invocation budget (`None` if unrestricted in live service mode).
+
+    Safety rules:
+      - Inside pytest (`PYTEST_CURRENT_TEST`), paid model calls default to 0 (`blocked`)
+        unless `CAUSECALL_ALLOW_PAID_PYTEST=true`.
+      - When `CAUSECALL_EVAL_MODE=true/1` or `CAUSECALL_MAX_EVAL_MODEL_CALLS` is set,
+        defaults additional paid allowance to 0 unless explicitly raised with
+        `CAUSECALL_ALLOW_PAID_EVAL=true`.
+    """
+    in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    allow_pytest = os.getenv("CAUSECALL_ALLOW_PAID_PYTEST", "").strip().lower() in {"1", "true", "yes"}
+    if in_pytest and not allow_pytest:
+        return 0
+
+    eval_mode = os.getenv("CAUSECALL_EVAL_MODE", "").strip().lower() in {"1", "true", "yes"}
+    allow_eval = os.getenv("CAUSECALL_ALLOW_PAID_EVAL", "").strip().lower() in {"1", "true", "yes"}
+    raw_max = os.getenv("CAUSECALL_MAX_EVAL_MODEL_CALLS")
+
+    if eval_mode and not allow_eval:
+        return 0
+    if raw_max is not None and raw_max.strip() != "":
+        try:
+            limit = max(0, int(raw_max.strip()))
+            return limit if (allow_eval or limit == 0 or not eval_mode) else 0
+        except ValueError:
+            return 0
+    if eval_mode:
+        return 0
+    return None
+
+
+def _try_reserve_model_call(operation: str, model: str) -> tuple[bool, Optional[str]]:
+    """Atomically reserve one call against the evaluation-wide budget before SDK execution."""
+    global _EVAL_MODEL_CALLS_USED
+    budget = get_eval_model_budget()
+    with _EVAL_BUDGET_LOCK:
+        if budget is not None and _EVAL_MODEL_CALLS_USED >= budget:
+            return False, (
+                f"Evaluation model invocation budget ({budget}) exhausted or disabled "
+                f"before {operation} on {model}"
+            )
+        _EVAL_MODEL_CALLS_USED += 1
+        return True, None
 
 
 @dataclass(frozen=True)
@@ -224,9 +288,24 @@ class AIRuntime:
         config: Any,
         operation: str,
     ) -> str | None:
-        bounded_prompt = prompt[: int(os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))]
+        max_chars = int(os.getenv("CAUSECALL_MAX_MODEL_INPUT_CHARS") or os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))
+        bounded_prompt = prompt[:max_chars]
         if len(prompt) > len(bounded_prompt):
             logger.warning("Model input exceeded configured size and was truncated")
+        if get_eval_model_budget() == 0:
+            self.calls.append({
+                "operation": operation,
+                "model": model,
+                "provider": self._status.provider,
+                "mode": "fallback",
+                "latency_ms": 0,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "outcome": "budget_blocked",
+                "fallback_reason": f"Evaluation model invocation budget (0) blocked {operation}",
+            })
+            increment_metric("model_fallbacks")
+            return None
         client = self.client()
         if client is None:
             self.calls.append({
@@ -248,6 +327,23 @@ class AIRuntime:
         last_error = "unknown"
 
         for idx, active_model in enumerate(candidates):
+            allowed, budget_reason = _try_reserve_model_call(operation, active_model)
+            if not allowed:
+                last_error = budget_reason or "Evaluation model invocation budget exhausted"
+                self.calls.append({
+                    "operation": operation,
+                    "model": active_model,
+                    "provider": self._status.provider,
+                    "mode": "fallback",
+                    "latency_ms": 0,
+                    "tokens": 0,
+                    "cost_usd": 0.0,
+                    "outcome": "budget_blocked",
+                    "fallback_reason": last_error,
+                })
+                increment_metric("model_fallbacks")
+                return None
+
             def call(m: str = active_model) -> Any:
                 return client.models.generate_content(
                     model=m,
@@ -343,7 +439,23 @@ class AIRuntime:
         config: Any,
         operation: str,
     ) -> str | None:
-        bounded_prompt = prompt[: int(os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))]
+        max_chars = int(os.getenv("CAUSECALL_MAX_MODEL_INPUT_CHARS") or os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))
+        bounded_prompt = prompt[:max_chars]
+        allowed, budget_reason = _try_reserve_model_call(operation, model)
+        if not allowed:
+            self.calls.append({
+                "operation": operation,
+                "model": model,
+                "provider": self._status.provider,
+                "mode": "fallback",
+                "latency_ms": 0,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "outcome": "budget_blocked",
+                "fallback_reason": budget_reason,
+            })
+            increment_metric("model_fallbacks")
+            return None
         client = self.client()
         if client is None or not image_bytes:
             self.calls.append({

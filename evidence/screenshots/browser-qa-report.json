@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T11:12:24.373063+00:00",
-  "base_url": "http://127.0.0.1:51568",
+  "timestamp_utc": "2026-12-05T11:36:56.947188+00:00",
+  "base_url": "http://127.0.0.1:61474",
   "out_dir": "evidence\\screenshots",
   "status": "PASS",
   "viewports": [
     {
       "viewport": "1440x900",
       "status": "PASS",
-      "shell_load_ms": 1680,
+      "shell_load_ms": 1412,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -61,7 +61,7 @@
     {
       "viewport": "768x1024",
       "status": "PASS",
-      "shell_load_ms": 461,
+      "shell_load_ms": 500,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -110,7 +110,7 @@
     {
       "viewport": "360x800",
       "status": "PASS",
-      "shell_load_ms": 705,
+      "shell_load_ms": 786,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],

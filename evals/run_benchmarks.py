@@ -218,6 +218,10 @@ def bench_failover() -> BenchmarkResult:
 # Runner
 # ---------------------------------------------------------------------------
 def main() -> int:
+    # Hard-enforce zero paid model API invocations during offline deterministic benchmark execution
+    os.environ["CAUSECALL_EVAL_MODE"] = "1"
+    os.environ.setdefault("CAUSECALL_MAX_EVAL_MODEL_CALLS", "0")
+
     benchmarks: list[Callable[[], BenchmarkResult]] = [
         bench_pii_egress,
         bench_ssrf_block,
@@ -229,7 +233,9 @@ def main() -> int:
     all_passed = all(r.ok for r in results)
 
     print("\n" + "=" * 60)
-    print("CauseCall / TriagePilot — Security & Reliability Benchmark")
+    print("CauseCall — Deterministic Security & Reliability Benchmark")
+    print("Mode: Offline executed assertions (0 paid live-model calls)")
+    print("Note: Bounded live Vertex evaluation is tracked separately in evidence/live-vertex-eval.json")
     print("=" * 60)
     for r in results:
         print(r.report())

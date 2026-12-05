@@ -1,12 +1,12 @@
 """
 engine/voice.py
 ---------------
-Full-duplex open-source voice pipeline for TriagePilot.
+Full-duplex open-source voice pipeline for CauseCall.
 
 STT — 4-tier descending chain (POST /api/voice/transcribe):
   T1: Groq whisper-large-v3-turbo          (GROQ_API_KEY)
   T2: HF Inference Router whisper-large-v3-turbo  (HF_TOKEN)
-  T3: Gemini 2.5 Flash multimodal          (GEMINI_API_KEY)
+  T3: Gemini multimodal                    (GEMINI_API_KEY / Vertex)
   T4: Browser passthrough text             (zero-key fallback)
 
 TTS — spoken executive brief (POST /api/voice/speak):
@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-logger = logging.getLogger("triagepilot.voice")
+logger = logging.getLogger("causecall.voice")
 
 __all__ = [
     "VoiceTranscriptResult",
@@ -225,7 +225,7 @@ class VoiceTranscriber:
                 response_mime_type="application/json",
                 temperature=0.0,
             )
-            model = runtime.status.models[0] if runtime.status.models else "gemini-2.5-flash"
+            model = runtime.status.models[0] if runtime.status.models else "gemini-4-hydrogen"
             raw = await runtime.generate_multimodal_json(
                 model=model,
                 prompt="Transcribe the attached audio.",

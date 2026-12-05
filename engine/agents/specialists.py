@@ -46,7 +46,7 @@ from engine.schemas import (
     VerificationStatus,
 )
 from engine.ai_runtime import get_flash_model
-from engine.tool_budget import ToolBudget, budgeted_adapters
+from engine.tool_budget import ToolBudget, ToolBudgetExceeded, budgeted_adapters
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,12 @@ class HistoryAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("HistoryAgent.similar_tickets stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "HistoryAgent", "tool": "similar_tickets", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("HistoryAgent.similar_tickets failed: %s", exc)
 
@@ -161,6 +167,12 @@ class HistoryAgent:
                     )
                     cards.append(card)
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+            except ToolBudgetExceeded as exc:
+                logger.info("HistoryAgent.known_errors stopped on tool budget: %s", exc)
+                await _emit(queue, _make_event(seq, "tool_finished", {
+                    "agent": "HistoryAgent", "tool": "known_errors", "cards": len(cards), "budget_exhausted": True
+                }))
+                return cards
             except Exception as exc:
                 logger.warning("HistoryAgent.known_errors failed: %s", exc)
 
@@ -197,6 +209,12 @@ class HistoryAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("HistoryAgent.recent_changes stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "HistoryAgent", "tool": "recent_changes", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("HistoryAgent.recent_changes failed: %s", exc)
 
@@ -275,6 +293,8 @@ class KnowledgeAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "KnowledgeAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("KnowledgeAgent.search_docs stopped on tool budget: %s", exc)
         except Exception as exc:
             logger.warning("KnowledgeAgent.search_docs failed: %s", exc)
 
@@ -349,6 +369,12 @@ class LogsAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("LogsAgent.query_logs stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "LogsAgent", "tool": "query_logs", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("LogsAgent.query_logs failed: %s", exc)
 
@@ -385,8 +411,18 @@ class LogsAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("LogsAgent.digest_signatures stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("LogsAgent.digest_signatures failed: %s", exc)
+
+        await _emit(queue, _make_event(seq, "tool_finished", {
+            "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards)
+        }))
 
         # 3. Trace lookup if trace IDs / TXN IDs in entities
         txn_ids = entities.get("transaction_ids", [])
@@ -417,15 +453,18 @@ class LogsAgent:
                     )
                     cards.append(card)
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+            except ToolBudgetExceeded as exc:
+                logger.info("LogsAgent.trace_lookup stopped on tool budget: %s", exc)
+                await _emit(queue, _make_event(seq, "tool_finished", {
+                    "agent": "LogsAgent", "tool": "trace_lookup", "cards": len(cards), "budget_exhausted": True
+                }))
+                return cards
             except Exception as exc:
                 logger.warning("LogsAgent.trace_lookup failed: %s", exc)
             await _emit(queue, _make_event(seq, "tool_finished", {
-                "agent": "LogsAgent", "tool": "trace_lookup"
+                "agent": "LogsAgent", "tool": "trace_lookup", "cards": len(cards)
             }))
 
-        await _emit(queue, _make_event(seq, "tool_finished", {
-            "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards)
-        }))
         return cards
 
 
@@ -520,6 +559,12 @@ class CodeAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "CodeAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("CodeAgent.search_code stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "CodeAgent", "tool": "search_code", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("CodeAgent.search_code failed: %s", exc)
 
@@ -552,6 +597,12 @@ class CodeAgent:
                                     c.observed_at = commit_date
                                 if commit_sha and not commit_sha.startswith("stub"):
                                     c.pointer["commit_sha"] = commit_sha
+                except ToolBudgetExceeded as exc:
+                    logger.info("CodeAgent.git_log stopped on tool budget: %s", exc)
+                    await _emit(queue, _make_event(seq, "tool_finished", {
+                        "agent": "CodeAgent", "tool": "git_log", "budget_exhausted": True
+                    }))
+                    break
                 except Exception as exc:
                     logger.warning("CodeAgent.git_log failed: %s", exc)
 
@@ -656,6 +707,9 @@ class RecordAgent:
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "RecordAgent"}))
                 else:
                     logger.info("RecordAgent: no record found for %s in scenario %s", txn_id, scenario_id)
+            except ToolBudgetExceeded as exc:
+                logger.info("RecordAgent.get_transfer_record(%s) stopped on tool budget: %s", txn_id, exc)
+                break
             except Exception as exc:
                 logger.warning("RecordAgent.get_transfer_record(%s) failed: %s", txn_id, exc)
 

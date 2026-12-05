@@ -4,7 +4,7 @@ engine/planner.py
 Step 2 of the 12-step pipeline: Intake & Intelligent Router.
 
 Responsibilities:
-  1. Classify TicketDTO into one of 10 TicketClasses using gemini-2.5-flash
+  1. Classify TicketDTO into one of 10 TicketClasses using gemini-4-hydrogen
      (with structured JSON output).  Falls back to deterministic keyword
      classification if GOOGLE_API_KEY is absent or the API call fails.
   2. Extract UTC timestamps, TXN IDs, amounts, and other entities.
@@ -192,7 +192,7 @@ class Planner:
     """
     Classifies a TicketDTO and returns an AgentRoutingPlan.
 
-    Uses gemini-2.5-flash for LLM classification when GOOGLE_API_KEY is set.
+    Uses gemini-4-hydrogen for LLM classification when live Gemini inference is configured.
     Falls back to deterministic keyword matching otherwise.
     """
 
@@ -347,13 +347,13 @@ class Planner:
         return None, {}
 
     # ------------------------------------------------------------------
-    # LLM classification (gemini-2.5-flash)
+    # LLM classification (gemini-4-hydrogen)
     # ------------------------------------------------------------------
 
     async def _llm_classify(
         self, text: str
     ) -> tuple[TicketClass, Severity, dict[str, Any]]:
-        """Call gemini-2.5-flash to classify *text*. Falls back on any error."""
+        """Call the configured fast Gemini model to classify *text*. Falls back on any error."""
         try:
             from google.genai import types  # type: ignore[import]
 

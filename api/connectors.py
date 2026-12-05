@@ -22,7 +22,7 @@ from causecall.auth import authenticate_request
 from causecall.store import get_state_store
 from engine.live_connectors import ConnectorError, pull_github_issues, pull_live_status, pull_osv_cves
 
-logger = logging.getLogger("triagepilot.api.connectors")
+logger = logging.getLogger("causecall.api.connectors")
 
 router = APIRouter(prefix="/api/connectors/live", tags=["connectors"])
 

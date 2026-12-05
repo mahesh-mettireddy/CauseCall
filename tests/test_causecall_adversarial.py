@@ -632,3 +632,101 @@ async def test_goldfish_audit_findings_regressions(tmp_path: Path, monkeypatch: 
     assert abl["dataset_split"]["held_out_test_hit_rate"] is None
     s11_c = next(r for r in abl["per_scenario"]["config_c"] if r["scenario_id"] == "S11")
     assert s11_c["cause_reproduced"] is None
+
+
+@pytest.mark.asyncio
+async def test_eval_budget_no_fallback_multiplication_and_specialist_short_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import importlib.util
+    from engine.ai_runtime import (
+        AIRuntime,
+        _candidate_models,
+        get_eval_model_budget,
+        get_eval_model_calls_used,
+        reset_eval_model_calls,
+    )
+    from engine.agents.specialists import CodeAgent, LogsAgent
+    from engine.schemas import AgentRoutingPlan, TicketClass, TicketDTO
+    from engine.tool_budget import BudgetedAdapter, ToolBudget
+
+    # 1. No cross-tier Hydrogen -> Argon fallback multiplication
+    monkeypatch.delenv("CAUSECALL_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("TRIAGEPILOT_FALLBACK_MODEL", raising=False)
+    assert _candidate_models("gemini-4-hydrogen") == ["gemini-4-hydrogen"]
+
+    # 2. Ordinary pytest / eval defaults paid budget to 0 and never touches client SDK
+    reset_eval_model_calls()
+    assert get_eval_model_budget() == 0
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza" + "DummyTestKeyForMockingOnly123456")
+    rt = AIRuntime()
+    sdk_calls = []
+
+    class _FakeModels:
+        @staticmethod
+        def generate_content(**kwargs):
+            sdk_calls.append(kwargs)
+            return type("Resp", (), {"text": '{"ok": true}', "usage_metadata": None})()
+
+    rt._client = type("FakeClient", (), {"models": _FakeModels()})()
+    out_blocked = await rt.generate_json(
+        model="gemini-4-hydrogen",
+        prompt="hello",
+        config={},
+        operation="unit_budget_test",
+    )
+    assert out_blocked is None
+    assert len(sdk_calls) == 0
+    assert rt.calls[-1]["outcome"] == "budget_blocked"
+
+    # 3. Explicit budget allowance = 1 permits 1 mocked call, then blocks call #2
+    monkeypatch.setenv("CAUSECALL_ALLOW_PAID_PYTEST", "true")
+    monkeypatch.setenv("CAUSECALL_ALLOW_PAID_EVAL", "true")
+    monkeypatch.setenv("CAUSECALL_MAX_EVAL_MODEL_CALLS", "1")
+    reset_eval_model_calls()
+    assert get_eval_model_budget() == 1
+    out1 = await rt.generate_json(model="gemini-4-hydrogen", prompt="p1", config={}, operation="op1")
+    out2 = await rt.generate_json(model="gemini-4-hydrogen", prompt="p2", config={}, operation="op2")
+    assert out1 == '{"ok": true}'
+    assert out2 is None
+    assert len(sdk_calls) == 1
+    assert get_eval_model_calls_used() == 1
+    assert rt.calls[-1]["outcome"] == "budget_blocked"
+
+    # 4. LogsAgent short-circuits immediately on ToolBudgetExceeded without cascading failures
+    class _DummyLogs:
+        @staticmethod
+        def query_logs(*args, **kwargs):
+            return []
+
+        @staticmethod
+        def digest_signatures(*args, **kwargs):
+            return []
+
+        @staticmethod
+        def trace_lookup(*args, **kwargs):
+            return []
+
+    budget = ToolBudget(1)
+    logs_agent = LogsAgent(BudgetedAdapter(_DummyLogs(), budget, "LogsAgent"))
+    dto = TicketDTO(
+        id="TKT-BUD",
+        scenario_id="S11",
+        created_at="2026-12-05T00:00:00Z",
+        text="check TXN-100001",
+    )
+    plan = AgentRoutingPlan(
+        ticket_class=TicketClass.INSUFFICIENT_INFO,
+        severity=Severity.P3,
+        extracted_entities={"transaction_ids": ["TXN-100001"]},
+        active_agents=["LogsAgent"],
+        max_tool_calls=1,
+    )
+    await logs_agent.run(dto, plan, [0], None)
+    # Only digest_signatures hits the exhausted budget and immediately returns before trace_lookup
+    assert len(budget.rejections) == 1
+    assert budget.rejections[0]["tool"] == "digest_signatures"
+
+    # 5. ADK & Pi modules are retired
+    assert importlib.util.find_spec("engine.adk_orchestration") is None
+    assert importlib.util.find_spec("engine.pi_harness") is None

@@ -3,7 +3,7 @@ engine/agents/report_agent.py
 -----------------------------
 Step 8 of the 12-step pipeline: Report Generator.
 
-Uses gemini-2.5-flash (or deterministic fallback) to produce:
+Uses gemini-4-hydrogen (or deterministic fallback) to produce:
   - Developer root-cause brief (summary)
   - Customer-safe reply draft (passed through leakcheck.py)
   - Jira bug draft with GitHub line permalinks
@@ -474,7 +474,7 @@ async def generate_report(
 
     Builds the deterministic verified report first, then (when Vertex AI / GenAI
     is configured and the investigation concludes) polishes the executive summary
-    and customer reply via gemini-2.5-flash before re-running the deterministic
+    and customer reply via gemini-4-hydrogen before re-running the deterministic
     leak check and report-hash binding.
     """
     report = _build_report_deterministic(

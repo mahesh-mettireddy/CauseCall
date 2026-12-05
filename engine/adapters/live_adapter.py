@@ -1,7 +1,7 @@
 """
 engine/adapters/live_adapter.py
 -------------------------------
-Production-grade Live Connectors for TriagePilot's 6 Hexagonal Ports.
+Production-grade Live Connectors for CauseCall's 6 Hexagonal Ports.
 
 Connects the neuro-symbolic triage pipeline to:
   1. Live Target Codebase (`transfers-demo-app/app`) via an isolated Git mirror
@@ -132,7 +132,7 @@ def ensure_live_git_repo() -> Path:
     # Fallback: copy transfers-demo-app and git init
     shutil.copytree(_DEMO_APP_DIR, _LIVE_REPO_DIR, dirs_exist_ok=True)
     subprocess.run(["git", "init"], cwd=str(_LIVE_REPO_DIR), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["git", "config", "user.email", "dev@triagepilot.io"], cwd=str(_LIVE_REPO_DIR), check=False)
+    subprocess.run(["git", "config", "user.email", "dev@causecall.local"], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "config", "user.name", "live-developer"], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "add", "."], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "commit", "-m", "chore: initial baseline"], cwd=str(_LIVE_REPO_DIR), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -175,7 +175,7 @@ def sync_live_workspace(commit_message: Optional[str] = None) -> dict[str, Any]:
         if all_touched or repo.is_dirty(untracked_files=True):
             with repo.config_writer() as cw:
                 cw.set_value("user", "name", "live-developer")
-                cw.set_value("user", "email", "dev@triagepilot.io")
+                cw.set_value("user", "email", "dev@causecall.local")
             repo.git.add(A=True)
             msg = commit_message
             if not msg:
@@ -1027,10 +1027,10 @@ class LiveWriteAdapter(FixtureWriteAdapter):
 
         _ensure_live_dirs()
         inv_id = jira_draft.get("investigation_id", "unknown")
-        title = jira_draft.get("title", "[TriagePilot] Verified Root Cause Issue")
+        title = jira_draft.get("title", "[CauseCall] Verified Root Cause Issue")
         body = jira_draft.get("description", "")
         report_hash = jira_draft.get("report_hash", "")
-        labels = jira_draft.get("labels", ["triagepilot"])
+        labels = jira_draft.get("labels", ["causecall"])
 
         digest = hashlib.sha256(f"live:{inv_id}:{report_hash}:{title}:{body}".encode("utf-8")).hexdigest()[:6].upper()
         issue_key = f"ISS-{digest}"
@@ -1056,7 +1056,7 @@ class LiveWriteAdapter(FixtureWriteAdapter):
                 }
 
         gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
-        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/TriagePilot").strip()
+        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/causecall").strip()
 
         if gh_token and "/" in gh_repo:
             try:
@@ -1067,7 +1067,7 @@ class LiveWriteAdapter(FixtureWriteAdapter):
                         "Authorization": f"Bearer {gh_token}",
                         "Accept": "application/vnd.github+json",
                         "Content-Type": "application/json",
-                        "User-Agent": "TriagePilot-Enterprise",
+                        "User-Agent": "CauseCall-Enterprise",
                     },
                     method="POST",
                 )

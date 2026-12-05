@@ -1064,6 +1064,11 @@ class GeminiLiveSessionBridge:
 
         client = self._injected_client
         if client is None:
+            from engine.ai_runtime import get_eval_model_budget
+
+            if get_eval_model_budget() == 0:
+                self._emit_unavailable("Live Voice API calls disabled under zero paid-eval budget.")
+                return False
             if not self.provider_config.configured:
                 self._emit_unavailable(self.provider_config.reason or "Gemini Live is not configured.")
                 return False

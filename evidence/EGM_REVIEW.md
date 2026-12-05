@@ -101,13 +101,14 @@
 
 ---
 
-## Final Post-Round-3 Verification Summary (All Critical & High Issues Resolved)
+## Final Post-Round-3 & Focused Hardening Verification Summary
 
-1. **`pytest -q --import-mode=importlib` (root)**: **`326 passed, 0 failed, 0 skipped, 1 warning`** (`203.99s`).
-2. **`transfers-demo-app` `pytest -q`**: **`6 passed, 0 failed`** (`1.84s`).
-3. **`evals/run_benchmarks.py`**: **`25/25 PASS`**.
-4. **Bounded Live Vertex AI Ablation (`evidence/live-vertex-eval.json`)**: `provider=vertex_ai` (`gemini-4-hydrogen` / `gemini-4-argon`), `mode_a` hit `0.5` ($0.000517), `mode_b` hit `1.0` ($0.00353), `mode_c` hit `1.0` ($0.003943, `S01 goldfish=agreed`, `S11 goldfish=disputed`).
-5. **UI Production Build**: `tsc -b && vite build` exit `0` (`1590` modules, `344.25 kB` JS, `48.25 kB` CSS, `8.22s`).
-6. **Live Smoke E2E (`scripts/smoke_e2e.py`)**: **`14/14 PASS`**.
-7. **Playwright QA (`scripts/run_browser_qa.py`)**: **`PASS`** across `1440x900`, `768x1024`, `360x800`, zero console/page errors, zero overflow.
-8. **Secret & License Scan (`scripts/secret_license_scan.py`)**: **`0` findings** (`318` files scanned).
+1. **Focused Hardening Goldfish Audit (`f1eaa235-d97c-439c-bee7-e6a27dbc31e8`, post-`ff66c60`)**: Verified zero `CRITICAL`/`HIGH` defects across paid-call budget guard (`engine/ai_runtime.py`, `tests/conftest.py`), no cross-tier fallback multiplication, `ToolBudgetExceeded` short-circuit in all 5 specialists, ADK/Pi retirement, and offline benchmark honesty. Resolved the remaining `MEDIUM` (`CAUSECALL_*` primary env vars in `observability.py`, `persistence.py`, `ai_runtime.py`) and `LOW` (`budget > 0` retry re-reservation inside fallback loop, `GeminiLiveSessionBridge.start` unmocked budget check, docstring cleanup).
+2. **`pytest -q --import-mode=importlib` (root)**: **`324 passed, 0 failed, 0 skipped, 0 warnings`** (`184.87s`, deterministic/mocked; `engine.adk_orchestration` & `engine.pi_harness` retired).
+3. **`transfers-demo-app` `pytest -q`**: **`6 passed, 0 failed`** (`1.92s`).
+4. **`evals/run_benchmarks.py`**: **`25/25 PASS`** (offline executed security/reliability assertions, zero paid model calls).
+5. **Bounded Live Vertex AI Ablation (`evidence/live-vertex-eval.json`)**: Preserved without re-running (`provider=vertex_ai`, `gemini-4-hydrogen` / `gemini-4-argon`, `mode_a` hit `0.5` `$0.000517`, `mode_b` hit `1.0` `$0.00353`, `mode_c` hit `1.0` `$0.003943`, `S01 goldfish=agreed`, `S11 goldfish=disputed`).
+6. **UI Production Build**: `tsc -b && vite build` exit `0` (`1590` modules, `344.25 kB` JS, `48.25 kB` CSS).
+7. **Live Smoke E2E (`scripts/smoke_e2e.py`)**: **`14/14 PASS`** (`CAUSECALL_EVAL_MODE=1`, `CAUSECALL_MAX_EVAL_MODEL_CALLS=0`).
+8. **Playwright QA (`scripts/run_browser_qa.py`)**: **`PASS`** across `1440x900` (`1412ms`), `768x1024` (`500ms`), `360x800` (`786ms`), zero console/page errors, zero overflow.
+9. **Secret & License Scan (`scripts/secret_license_scan.py`)**: Clean (`0` findings).

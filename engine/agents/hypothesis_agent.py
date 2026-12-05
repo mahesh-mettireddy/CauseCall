@@ -3,7 +3,7 @@ engine/agents/hypothesis_agent.py
 ---------------------------------
 Step 6 of the 12-step pipeline: Hypothesis & Semantic Reconciler.
 
-Uses gemini-2.5-pro (or keyword fallback) to:
+Uses gemini-4-argon (or keyword fallback) to:
   1. Compare verified DOC cards vs verified CODE cards to detect
      BEHAVIOUR_MISMATCH and SCOPE_MISMATCH.
   2. Output <= 4 Hypothesis objects citing verified card_ids only.
@@ -326,7 +326,7 @@ async def _llm_hypotheses(
     human_context: Optional[Any] = None,
     model_override: Optional[str] = None,
 ) -> tuple[list[Hypothesis], list[Contradiction]]:
-    """Use gemini-2.5-pro to generate hypotheses from verified evidence."""
+    """Use gemini-4-argon (or Hydrogen override) to generate hypotheses from verified evidence."""
     runtime = get_ai_runtime()
     if not runtime.status.configured:
         return _fallback_hypotheses(verified_cards, contradictions, human_context=human_context)

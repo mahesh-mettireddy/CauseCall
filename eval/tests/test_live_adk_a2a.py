@@ -2,7 +2,7 @@
 eval/tests/test_live_adk_a2a.py
 -------------------------------
 Comprehensive integration tests for:
-  1. Google ADK (`ParallelAgent`) swarm registration & topology introspection
+  1. LangGraph sole-orchestrator registration & legacy ADK/Pi retirement
   2. Google A2A (Agent2Agent) Protocol v0.2 (`/.well-known/agent.json`, `/a2a`, `/a2a/tasks/send`)
   3. Live Service Connectors (`engine/adapters/live_adapter.py`) & True Live Bug-Hunt Flow:
      - Injecting a real code modification into `transfers-demo-app/app/fees/calculator.py`
@@ -17,7 +17,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from api.main import app
-from engine.adk_orchestration import ADK_AVAILABLE, build_adk_specialist_swarm, describe_adk_swarm
+from engine.agents.specialists import describe_langgraph_swarm
 from engine.adapters.live_adapter import (
     execute_live_demo_transaction,
     get_connectors_health,
@@ -31,17 +31,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEMO_CALC = _REPO_ROOT / "transfers-demo-app" / "app" / "fees" / "calculator.py"
 
 
-def test_adk_swarm_is_active_and_describes_parallel_agent() -> None:
-    """Google ADK must be active and expose a ParallelAgent with 5 budgeted sub-agents."""
-    assert ADK_AVAILABLE is True
-    swarm = build_adk_specialist_swarm()
-    assert swarm is not None
-    assert swarm.name == "TriagePilotSpecialistSwarm"
-    assert len(swarm.sub_agents) == 5
+def test_langgraph_swarm_is_sole_orchestrator() -> None:
+    """LangGraph owns specialist orchestration and legacy ADK/Pi integrations are retired."""
+    import importlib.util
 
-    desc = describe_adk_swarm(["CodeAgent", "LogsAgent", "RecordAgent"])
-    assert desc["adk_available"] is True
-    assert desc["orchestrator_type"] == "ParallelAgent"
+    assert importlib.util.find_spec("engine.adk_orchestration") is None
+    assert importlib.util.find_spec("engine.pi_harness") is None
+
+    desc = describe_langgraph_swarm(["CodeAgent", "LogsAgent", "RecordAgent"])
+    assert desc["orchestrator"] == "LangGraph"
+    assert desc["adk_available"] is False
+    assert desc["langgraph_available"] is True
     assert desc["total_budget_calls"] == 12
     assert len(desc["sub_agents"]) == 5
     active_map = {a["name"]: a["active_for_ticket"] for a in desc["sub_agents"]}

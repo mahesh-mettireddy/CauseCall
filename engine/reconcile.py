@@ -14,7 +14,7 @@ Contradiction objects:
   CHANGE_MISMATCH:  Recent change touched the suspected module
 
 Semantic mismatches (BEHAVIOUR_MISMATCH, SCOPE_MISMATCH) are handled by
-the HypothesisAgent in Phase 4b using gemini-2.5-pro.
+the HypothesisAgent in Phase 4b using the configured reasoning model.
 """
 
 from __future__ import annotations
