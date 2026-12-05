@@ -258,6 +258,8 @@ if [[ ${#SANDBOX_SECRETS[@]} -gt 0 ]]; then
   SANDBOX_ARGS+=("--set-secrets=${SANDBOX_SECRETS_CSV}")
 fi
 run_gcloud "${SANDBOX_ARGS[@]}"
+run_gcloud run services update-traffic "${SANDBOX_SERVICE_NAME}" \
+  --to-latest --region="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   SANDBOX_URL="https://${SANDBOX_SERVICE_NAME}-dryrun.a.run.app"
@@ -357,6 +359,7 @@ else
   MAIN_URL="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)")"
   echo "[*] Locking CAUSECALL_CORS_ORIGINS to ${MAIN_URL}..."
   run_gcloud run services update "${MAIN_SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --update-env-vars="CAUSECALL_CORS_ORIGINS=${MAIN_URL}" >/dev/null
+  run_gcloud run services update-traffic "${MAIN_SERVICE_NAME}" --to-latest --region="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null
   NEW_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   NEW_SANDBOX_REV="$(gcloud run services describe "${SANDBOX_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then

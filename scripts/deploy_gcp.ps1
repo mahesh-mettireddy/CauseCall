@@ -344,6 +344,10 @@ try {
 } finally {
     Remove-Item -Path $SandboxEnvFile -Force -ErrorAction SilentlyContinue
 }
+Invoke-Gcloud @(
+    "run", "services", "update-traffic", $SandboxServiceName,
+    "--to-latest", "--region=$Region", "--project=$ProjectId", "--quiet"
+) | Out-Null
 
 $SandboxUrl = if ($DryRun) {
     "https://${SandboxServiceName}-dryrun.a.run.app"
@@ -476,6 +480,10 @@ if (-not $DryRun) {
     } finally {
         Remove-Item -Path $CorsFile -Force -ErrorAction SilentlyContinue
     }
+    Invoke-Gcloud @(
+        "run", "services", "update-traffic", $MainServiceName,
+        "--to-latest", "--region=$Region", "--project=$ProjectId", "--quiet"
+    ) | Out-Null
     $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
     if ($AllowUnauthenticated) {
         Write-Host "[*] Probing $MainUrl/readyz..." -ForegroundColor Yellow

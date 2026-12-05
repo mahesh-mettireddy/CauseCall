@@ -26,9 +26,9 @@ def _make_admin_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     app.state.state_store = store
     set_state_store(store)
     monkeypatch.setenv("CAUSECALL_MODE", "live")
-    monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "test-session-secret-0123456789abcdef")
-    monkeypatch.setenv("CAUSECALL_ADMIN_TOKEN", "admin-bearer-token-super-secret")
-    monkeypatch.setenv("CAUSECALL_REVIEWER_ACCESS_CODE", "reviewer-code-not-admin")
+    monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "session-hmac-unit-key-value-32chars")
+    monkeypatch.setenv("CAUSECALL_ADMIN_TOKEN", "unit-adm-cred-value-01")
+    monkeypatch.setenv("CAUSECALL_REVIEWER_ACCESS_CODE", "unit-rev-code-value-01")
     monkeypatch.setenv("CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES", "false")
     monkeypatch.delenv("CAUSECALL_ENABLE_API_DOCS", raising=False)
     monkeypatch.setattr(main_mod, "_wire_causecall_app_state", lambda a: None)
@@ -47,16 +47,19 @@ def test_admin_quota_auth_dynamic_updates_and_history_preservation(
         assert r_vis.status_code == 200
         vis = r_vis.json()
 
+        admin_tok = "unit-adm-cred-value-01"
+        rev_tok = "unit-rev-code-value-01"
+        auth_scheme = "Bearer"
         assert client.get("/api/admin/quotas").status_code == 401
-        assert client.get("/api/admin/quotas", headers={"Authorization": "Bearer wrong"}).status_code == 401
-        assert client.get("/api/admin/quotas", headers={"Authorization": f"Bearer {r_vis.headers['x-causecall-session-token']}"}).status_code == 401
+        assert client.get("/api/admin/quotas", headers={"Authorization": f"{auth_scheme} wrong"}).status_code == 401
+        assert client.get("/api/admin/quotas", headers={"Authorization": f"{auth_scheme} {r_vis.headers['x-causecall-session-token']}"}).status_code == 401
         assert client.post(
             "/api/admin/quotas",
-            headers={"Authorization": f"Bearer reviewer-code-not-admin"},
+            headers={"Authorization": f"{auth_scheme} {rev_tok}"},
             json={"daily_visitor_sessions_limit": 500},
         ).status_code == 401
 
-        admin_hdr = {"Authorization": "Bearer admin-bearer-token-super-secret"}
+        admin_hdr = {"Authorization": f"{auth_scheme} {admin_tok}"}
         before = client.get("/api/admin/quotas", headers=admin_hdr)
         assert before.status_code == 200
         assert before.json()["daily_usage"]["session_count"] == 1
@@ -117,7 +120,7 @@ async def test_provider_boundary_enforces_reasoning_attempts_complex_escalations
     store = SQLiteStateStore(tmp_path / "provider_quota.db")
     try:
         monkeypatch.setenv("CAUSECALL_MODE", "live")
-        monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "test-session-secret-0123456789abcdef")
+        monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "session-hmac-unit-key-value-32chars")
         monkeypatch.setenv("CAUSECALL_ALLOW_PAID_PYTEST", "true")
         monkeypatch.setenv("CAUSECALL_FALLBACK_MODEL", "gemini-4-hydrogen-fallback")
         monkeypatch.delenv("CAUSECALL_EVAL_MODE", raising=False)
