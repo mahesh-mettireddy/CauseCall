@@ -79,7 +79,7 @@ def _allowed_origins() -> set[str]:
     raw = (
         os.getenv("CAUSECALL_CORS_ORIGINS")
         or os.getenv("TRIAGEPILOT_CORS_ORIGINS")
-        or "http://localhost:5173,http://localhost:8080"
+        or "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173,http://127.0.0.1:8080"
     )
     origins: set[str] = set()
     for part in raw.split(","):
@@ -110,24 +110,42 @@ def _resolve_state_store(app: Any) -> Optional[StateStore]:
         return None
 
 
-def _extract_session_id(websocket: WebSocket) -> Optional[str]:
+def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Optional[DemoSessionInfo]:
+    """Authenticate WebSocket using signed cookie/token first, with local session_id test fallback."""
     qp = websocket.query_params
-    sid = (qp.get("session_id") or qp.get("token") or "").strip()
-    if sid:
-        return sid
-    cookie_sid = (
-        websocket.cookies.get("causecall_session")
-        or websocket.cookies.get("session_id")
-        or ""
-    ).strip()
-    if cookie_sid:
-        return cookie_sid
+    qp_sid = (qp.get("session_id") or "").strip()
+    qp_token = (qp.get("token") or "").strip()
+    cookie_token = (websocket.cookies.get("causecall_session") or "").strip()
+    cookie_sid = (websocket.cookies.get("session_id") or "").strip()
+    hdr_token = (websocket.headers.get("x-causecall-session-token") or "").strip()
     hdr_sid = (websocket.headers.get("x-causecall-session") or "").strip()
-    if hdr_sid:
-        return hdr_sid
     auth_hdr = (websocket.headers.get("authorization") or "").strip()
-    if auth_hdr.lower().startswith("bearer "):
-        return auth_hdr[7:].strip()
+    bearer_token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+
+    signed_candidate = bearer_token or hdr_token or cookie_token or qp_token
+    if signed_candidate and "." in signed_candidate and store is not None:
+        try:
+            from causecall.auth import authenticate_token  # type: ignore[import]
+
+            session = authenticate_token(signed_candidate, store)
+            if qp_sid and qp_sid != session.session_id:
+                return None
+            return session
+        except Exception:
+            return None
+
+    # Local/unit-test compatibility when raw session_id is supplied without signed cookie/token
+    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
+    resolver = getattr(websocket.app.state, "voice_session_resolver", None)
+    raw_sid = qp_sid or qp_token or cookie_token or cookie_sid or hdr_sid or bearer_token
+    if not raw_sid:
+        return None
+    if not is_local and not callable(resolver):
+        return None
+    if store is not None:
+        return store.get_session(raw_sid)
+    if callable(resolver):
+        return resolver(raw_sid)
     return None
 
 
@@ -253,19 +271,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
 
     # 2. Scoped session validation & tenant binding
     store = _resolve_state_store(websocket.app)
-    session_id = _extract_session_id(websocket)
-    if not session_id:
-        await websocket.close(code=1008)
-        return
-
-    session: Optional[DemoSessionInfo] = None
-    if store is not None:
-        session = store.get_session(session_id)
-    else:
-        # Allow optional injected test session resolver when store isn't mounted yet
-        resolver = getattr(websocket.app.state, "voice_session_resolver", None)
-        if callable(resolver):
-            session = resolver(session_id)
+    session = _resolve_ws_session(websocket, store)
 
     if session is None or _is_session_expired(session):
         await websocket.close(code=1008)

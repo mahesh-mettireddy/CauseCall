@@ -9,8 +9,21 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8080',
         changeOrigin: true,
+        ws: true,
       },
       '/healthz': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+      '/readyz': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+      '/mcp': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      },
+      '/.well-known': {
         target: 'http://localhost:8080',
         changeOrigin: true,
       },
