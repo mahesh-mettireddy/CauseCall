@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-05T05:20:00.817977+00:00",
+  "base_url": "http://127.0.0.1:59506",
+  "out_dir": "evidence\\screenshots",
+  "status": "PASS",
+  "viewports": [
+    {
+      "viewport": "1440x900",
+      "status": "PASS",
+      "shell_load_ms": 853,
+      "stuck_spinner": false,
+      "console_errors": [],
+      "page_errors": [],
+      "screens": {
+        "Workspace": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 1440,
+            "clientWidth": 1440
+          },
+          "screenshot": "1440x900-workspace.png"
+        },
+        "Incidents": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 1440,
+            "clientWidth": 1440
+          },
+          "screenshot": "1440x900-incidents.png"
+        },
+        "Sandbox": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 1440,
+            "clientWidth": 1440
+          },
+          "screenshot": "1440x900-sandbox.png"
+        }
+      },
+      "keyboard_tab_focus": {
+        "ok": true,
+        "focused_sequence": [
+          "BUTTON:Reviewer",
+          "BUTTON:Audit Ledger",
+          "BUTTON:Switch to light theme",
+          "BUTTON:Reset Session Data",
+          "BUTTON:Preset: \u20b945,000 @ 00:30 IST (C",
+          "BUTTON:Preset: \u20b91,00,000 @ 12:00 IST "
+        ]
+      },
+      "sandbox_execution": {
+        "ok": true,
+        "notes": "Sandbox UI transaction output rendered",
+        "screenshot": "1440x900-sandbox-executed.png"
+      }
+    },
+    {
+      "viewport": "768x1024",
+      "status": "PASS",
+      "shell_load_ms": 393,
+      "stuck_spinner": false,
+      "console_errors": [],
+      "page_errors": [],
+      "screens": {
+        "Workspace": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 768,
+            "clientWidth": 768
+          },
+          "screenshot": "768x1024-workspace.png"
+        },
+        "Incidents": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 768,
+            "clientWidth": 768
+          },
+          "screenshot": "768x1024-incidents.png"
+        },
+        "Sandbox": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 768,
+            "clientWidth": 768
+          },
+          "screenshot": "768x1024-sandbox.png"
+        }
+      },
+      "keyboard_tab_focus": {
+        "ok": true,
+        "focused_sequence": [
+          "BUTTON:Reviewer",
+          "BUTTON:Audit Ledger",
+          "BUTTON:Switch to light theme",
+          "BUTTON:Reset Session Data",
+          "BUTTON:Preset: \u20b945,000 @ 00:30 IST (C",
+          "BUTTON:Preset: \u20b91,00,000 @ 12:00 IST "
+        ]
+      },
+      "sandbox_execution": null
+    },
+    {
+      "viewport": "360x800",
+      "status": "PASS",
+      "shell_load_ms": 683,
+      "stuck_spinner": false,
+      "console_errors": [],
+      "page_errors": [],
+      "screens": {
+        "Workspace": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 360,
+            "clientWidth": 360
+          },
+          "screenshot": "360x800-workspace.png"
+        },
+        "Incidents": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 360,
+            "clientWidth": 360
+          },
+          "screenshot": "360x800-incidents.png"
+        },
+        "Sandbox": {
+          "navigated": true,
+          "overflow": {
+            "ok": true,
+            "scrollWidth": 360,
+            "clientWidth": 360
+          },
+          "screenshot": "360x800-sandbox.png"
+        }
+      },
+      "keyboard_tab_focus": {
+        "ok": true,
+        "focused_sequence": [
+          "BODY:Skip to main content\nCauseCall",
+          "A:Skip to main content",
+          "BUTTON:Open navigation menu",
+          "BUTTON:",
+          "BUTTON:",
+          "BUTTON:Reset Session Data"
+        ]
+      },
+      "sandbox_execution": null
+    }
+  ]
+}

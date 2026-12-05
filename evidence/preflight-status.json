@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-05T05:10:17.327965+00:00",
+  "offline": false,
+  "repo_root": "C:\\Users\\Admin\\Dev\\causecall-d",
+  "summary": {
+    "pass": 6,
+    "blocked": 7,
+    "skipped": 0,
+    "overall": "BLOCKED"
+  },
+  "checks": {
+    "python": {
+      "status": "PASS",
+      "version": "3.11.11",
+      "executable": "C:\\Users\\Admin\\Dev\\causecall\\.venv\\Scripts\\python.exe",
+      "modules": {
+        "fastapi": true,
+        "pydantic": true,
+        "httpx": true,
+        "google.genai": true,
+        "langgraph": true,
+        "mcp": true,
+        "pytest": true,
+        "yaml": true
+      },
+      "missing_modules": []
+    },
+    "playwright": {
+      "status": "PASS",
+      "package_installed": true,
+      "browser_cache_found": true,
+      "notes": "Playwright Python package and browser cache present"
+    },
+    "node": {
+      "status": "PASS",
+      "node_version": "v22.19.0",
+      "npm_version": "10.9.3"
+    },
+    "git": {
+      "status": "PASS",
+      "version": "git version 2.51.0.windows.1",
+      "branch": "test/release",
+      "head_sha": "7cbefea1b2e0d165b0bd8091ebd99677a2e57e38"
+    },
+    "docker": {
+      "status": "BLOCKED",
+      "cli_installed": true,
+      "cli_version": "Docker version 29.9.3, build 5457199",
+      "daemon_running": false,
+      "server_version": null,
+      "notes": "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
+    },
+    "gcloud": {
+      "status": "BLOCKED",
+      "installed": false,
+      "notes": "gcloud CLI not found in PATH"
+    },
+    "github_cli": {
+      "status": "PASS",
+      "installed": true,
+      "version": "gh version 2.106.0 (2026-11-25)",
+      "authenticated": true,
+      "account_summary": "\u2713 Logged in to github.com account mahesh-mettireddy (keyring)"
+    },
+    "adc": {
+      "status": "PASS",
+      "present": true,
+      "credential_type": "authorized_user",
+      "has_quota_project": true
+    },
+    "gemini_vertex_live": {
+      "api_key_present": false,
+      "use_vertexai": false,
+      "project_configured": false,
+      "location": "us-central1",
+      "text_model": "gemini-2.5-flash",
+      "live_model": "gemini-live-2.5-flash-native-audio",
+      "status": "BLOCKED",
+      "notes": "Missing configuration: GEMINI_API_KEY (or Vertex AI config)"
+    },
+    "firestore": {
+      "state_backend": "sqlite",
+      "project_configured": false,
+      "adc_present": true,
+      "status": "BLOCKED",
+      "notes": "FIRESTORE_PROJECT / GOOGLE_CLOUD_PROJECT and ADC required for Firestore"
+    },
+    "jira": {
+      "status": "BLOCKED",
+      "configured": {
+        "JIRA_BASE_URL": false,
+        "JIRA_PROJECT": false,
+        "JIRA_EMAIL": false,
+        "JIRA_API_TOKEN": false
+      },
+      "missing_vars": [
+        "JIRA_BASE_URL",
+        "JIRA_PROJECT",
+        "JIRA_EMAIL",
+        "JIRA_API_TOKEN"
+      ],
+      "notes": "Jira sandbox credentials not configured"
+    },
+    "github_token": {
+      "GITHUB_TOKEN_present": false,
+      "GITHUB_REPO_configured": false,
+      "GITHUB_SANDBOX_REPO_configured": false,
+      "status": "BLOCKED",
+      "notes": "GITHUB_TOKEN not set in environment"
+    },
+    "reviewer_access_code": {
+      "status": "BLOCKED",
+      "configured": false
+    }
+  }
+}

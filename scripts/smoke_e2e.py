@@ -88,15 +88,17 @@ def _collect_sse_events(
     stop_event: threading.Event,
     collected: list[dict[str, Any]],
     last_event_id: str | None = None,
+    follow: bool = False,
     max_seconds: float = 10.0,
 ) -> None:
     headers = {"Accept": "text/event-stream"}
     if last_event_id is not None:
         headers["Last-Event-ID"] = last_event_id
     deadline = time.monotonic() + max_seconds
+    url = f"/api/incidents/{incident_id}/events" + ("?follow=true" if follow else "")
     try:
         with httpx.Client(base_url=base_url, cookies=cookies, timeout=httpx.Timeout(max_seconds, read=2.0)) as client:
-            with client.stream("GET", f"/api/incidents/{incident_id}/events", headers=headers) as resp:
+            with client.stream("GET", url, headers=headers) as resp:
                 if resp.status_code != 200:
                     collected.append({"event": "_http_error", "status_code": resp.status_code})
                     return
@@ -329,7 +331,8 @@ def run_smoke(
             try:
                 r_list = client.get("/api/incidents")
                 r_get = client.get(f"/api/incidents/{incident_id}")
-                incident = r_get.json() if r_get.status_code == 200 else {}
+                raw_inc = r_get.json() if r_get.status_code == 200 else {}
+                incident = raw_inc.get("incident") if isinstance(raw_inc.get("incident"), dict) else raw_inc
                 incident_revision = int(incident.get("revision", 1))
                 listed_ids = [item.get("incident_id") for item in (r_list.json() if r_list.status_code == 200 else []) if isinstance(item, dict)]
                 ok = r_list.status_code == 200 and r_get.status_code == 200 and incident_id in listed_ids
@@ -357,6 +360,7 @@ def run_smoke(
                     "cookies": client.cookies,
                     "stop_event": stop_sse,
                     "collected": sse_events,
+                    "follow": True,
                     "max_seconds": min(timeout, 15.0),
                 },
                 daemon=True,
@@ -392,7 +396,8 @@ def run_smoke(
 
                 r_get = client.get(f"/api/incidents/{incident_id}")
                 if r_get.status_code == 200:
-                    incident = r_get.json()
+                    raw_inc = r_get.json()
+                    incident = raw_inc.get("incident") if isinstance(raw_inc.get("incident"), dict) else raw_inc
                     incident_revision = int(incident.get("revision", incident_revision))
 
                 all_events = sse_events or replay_events
@@ -562,7 +567,9 @@ def run_smoke(
             try:
                 r_inc = client.get(f"/api/incidents/{incident_id}")
                 if r_inc.status_code == 200:
-                    incident_revision = int(r_inc.json().get("revision", incident_revision))
+                    raw_inc = r_inc.json()
+                    inc_obj = raw_inc.get("incident") if isinstance(raw_inc.get("incident"), dict) else raw_inc
+                    incident_revision = int(inc_obj.get("revision", incident_revision))
                 r_p3 = _create_proposal("P1", "lead-payments", "p3-approve")
                 p3 = r_p3.json() if r_p3.content else {}
                 r_app = client.post(

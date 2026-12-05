@@ -8,7 +8,8 @@ services:
       - PORT=8081
       - SANDBOX_DEFAULT_ARTIFACT=${SANDBOX_DEFAULT_ARTIFACT:-bad}
       - SANDBOX_SHARED_SECRET=${SANDBOX_SHARED_SECRET:-dev-sandbox-secret}
-      - SANDBOX_DB_PATH=/app/data/sandbox.db
+      - SANDBOX_SQLITE_PATH=/app/data/sandbox.db
+      - SANDBOX_LOGS_PATH=/app/data/sandbox_logs.jsonl
     volumes:
       - sandbox_data:/app/data
     healthcheck:
