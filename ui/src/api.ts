@@ -2,8 +2,10 @@ import {
   CanonicalEventEnvelope,
   DemoSessionInfo,
   IncidentRecord,
+  IndependentVerificationSummary,
   OperationRecord,
   ProposalRecord,
+  RoutingDecision,
   SandboxRegressionResult,
   SandboxTransactionResult,
   SandboxTransferRequest,
@@ -17,6 +19,9 @@ import {
   ReportOutput,
   ScenarioMeta,
   SSEEvent,
+  SteeringAction,
+  TurnMeasurements,
+  UploadedAttachment,
 } from './types';
 
 const API_BASE = '/api';
@@ -174,6 +179,7 @@ export interface VoiceLiveStatusInfo {
   audio_output_sample_rate: number;
   max_frame_bytes: number;
   default_voice_quota_seconds: number;
+  supported_languages?: string[];
   synthetic_only: boolean;
   disclosure: string;
 }
@@ -204,10 +210,12 @@ export async function getVoiceLiveStatus(signal?: AbortSignal): Promise<VoiceLiv
 }
 
 export async function createDemoSession(payload: {
-  mode: 'reviewer' | 'guest';
+  mode: 'visitor' | 'reviewer' | 'guest';
   access_code?: string;
   reviewer_label?: string;
 }): Promise<DemoSessionInfo> {
+  const defaultLabel =
+    payload.mode === 'visitor' ? 'visitor' : payload.mode === 'guest' ? 'guest' : 'reviewer';
   const res = await fetchWithTimeout(
     `${API_BASE}/demo/session`,
     {
@@ -216,12 +224,19 @@ export async function createDemoSession(payload: {
       body: JSON.stringify({
         mode: payload.mode,
         access_code: payload.access_code || undefined,
-        reviewer_label: payload.reviewer_label || 'reviewer',
+        reviewer_label: payload.reviewer_label || defaultLabel,
       }),
     },
     10000
   );
   const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Session initialization failed');
+  setStoredSession(info);
+  return info;
+}
+
+export async function getDemoSession(signal?: AbortSignal): Promise<DemoSessionInfo> {
+  const res = await fetchWithTimeout(`${API_BASE}/demo/session`, { signal }, 8000);
+  const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Failed to refresh session');
   setStoredSession(info);
   return info;
 }
@@ -295,6 +310,141 @@ export interface TurnResponsePayload {
   proposal_id?: string | null;
   artifacts: TypedArtifact[];
   abstention_reason?: string | null;
+  routing?: RoutingDecision | null;
+  independent_verification?: IndependentVerificationSummary | null;
+  measurements?: TurnMeasurements;
+}
+
+export async function createIncident(
+  payload: {
+    title: string;
+    description: string;
+    severity?: 'P1' | 'P2' | 'P3' | 'P4';
+    trace_id?: string;
+    bad_sha?: string;
+    owner_team?: string;
+  },
+  signal?: AbortSignal
+): Promise<IncidentRecord> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        severity: 'P2',
+        owner_team: 'team-payments',
+        ...payload,
+      }),
+    },
+    15000
+  );
+  return parseJsonOrThrow<IncidentRecord>(res, 'Failed to create incident');
+}
+
+export async function uploadIngestFile(
+  file: File,
+  signal?: AbortSignal
+): Promise<UploadedAttachment> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetchWithTimeout(
+    `${API_BASE}/ingest/upload`,
+    {
+      method: 'POST',
+      body: form,
+      signal,
+    },
+    20000
+  );
+  const raw = await parseJsonOrThrow<Record<string, any>>(res, `Failed to upload ${file.name}`);
+  return {
+    attachment_id: String(
+      raw.attachment_id ||
+        `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+    ),
+    filename: String(raw.filename || file.name),
+    format: String(raw.format || 'text'),
+    char_count: Number(raw.char_count || 0),
+    pii_masked_count: Number(raw.pii_masked_count || 0),
+    preview: String(raw.preview || ''),
+    scrubbed_content: typeof raw.scrubbed_content === 'string' ? raw.scrubbed_content : undefined,
+    size_bytes: file.size,
+  };
+}
+
+export async function attachFilesToIncident(
+  incidentId: string,
+  attachments: UploadedAttachment[],
+  signal?: AbortSignal
+): Promise<{ attached: number; attachment_ids: string[] }> {
+  const attachmentIds = attachments.map((a) => a.attachment_id);
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/attachments`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        attachment_ids: attachmentIds,
+        attachments: attachments.map((a) => ({
+          attachment_id: a.attachment_id,
+          filename: a.filename,
+          format: a.format,
+          char_count: a.char_count,
+          pii_masked_count: a.pii_masked_count,
+          preview: a.preview,
+          scrubbed_content: a.scrubbed_content,
+        })),
+      }),
+    },
+    15000
+  );
+  if (res.status === 404 || res.status === 405) {
+    return { attached: 0, attachment_ids: attachmentIds };
+  }
+  const raw = await parseJsonOrThrow<Record<string, any>>(res, 'Failed to attach files to incident');
+  return {
+    attached: Number(raw.attached ?? attachments.length),
+    attachment_ids: Array.isArray(raw.attachment_ids) ? raw.attachment_ids : attachmentIds,
+  };
+}
+
+export async function pauseIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/pause`,
+    { method: 'POST', signal },
+    10000
+  );
+  return parseJsonOrThrow(res, 'Failed to pause investigation');
+}
+
+export async function resumeIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/resume`,
+    { method: 'POST', signal },
+    10000
+  );
+  return parseJsonOrThrow(res, 'Failed to resume investigation');
+}
+
+export async function stopIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/stop`,
+    { method: 'POST', signal },
+    10000
+  );
+  return parseJsonOrThrow(res, 'Failed to stop investigation');
 }
 
 export async function listIncidents(params?: {
@@ -363,6 +513,8 @@ export async function submitIncidentTurn(
     client_request_id: string;
     modality?: 'text' | 'voice' | 'a2a';
     language_hint?: string;
+    steering_action?: SteeringAction;
+    attachment_ids?: string[];
   },
   signal?: AbortSignal
 ): Promise<TurnResponsePayload> {
@@ -413,6 +565,13 @@ export function subscribeIncidentEvents(
 
   const eventNames = [
     'turn_started',
+    'turn_paused',
+    'turn_resumed',
+    'turn_cancelled',
+    'route_selected',
+    'specialist_started',
+    'independent_verification',
+    'investigation_redirected',
     'transcript_partial',
     'transcript_final',
     'tool_started',
@@ -425,6 +584,7 @@ export function subscribeIncidentEvents(
     'proposal_invalidated',
     'decision_recorded',
     'operation_reserved',
+    'action_executing',
     'effect_pending',
     'effect_verified',
     'effect_unknown',
@@ -433,7 +593,6 @@ export function subscribeIncidentEvents(
     'regression_completed',
     'incident_resolved',
     'incident_reopened',
-    'turn_cancelled',
     'error',
   ];
   eventNames.forEach((name) => source.addEventListener(name, handleRaw));
@@ -581,7 +740,7 @@ export async function getIncidentAudit(incidentId: string): Promise<AuditChainEn
 }
 
 // ---------------------------------------------------------------------------
-// Legacy TriagePilot exports (preserved so existing screens continue compiling)
+// Investigation & Connector Compatibility Exports
 // ---------------------------------------------------------------------------
 
 export async function getScenarios(): Promise<ScenarioMeta[]> {

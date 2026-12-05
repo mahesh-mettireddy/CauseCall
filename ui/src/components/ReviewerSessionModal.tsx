@@ -7,6 +7,10 @@ interface ReviewerSessionModalProps {
   isOpen: boolean;
   session: DemoSessionInfo | null;
   initialError?: string | null;
+  persistenceLabel?: string;
+  voiceModeLabel?: string;
+  voiceModelLabel?: string;
+  onOpenAudit?: () => void;
   onClose: () => void;
   onSessionUpdated: (session: DemoSessionInfo) => void;
 }
@@ -15,6 +19,10 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
   isOpen,
   session,
   initialError,
+  persistenceLabel,
+  voiceModeLabel,
+  voiceModelLabel,
+  onOpenAudit,
   onClose,
   onSessionUpdated,
 }) => {
@@ -45,14 +53,16 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = async (mode: 'reviewer' | 'guest') => {
+  const handleSubmit = async (mode: 'visitor' | 'reviewer' | 'guest') => {
     setLoading(true);
     setError(null);
     try {
       const next = await createDemoSession({
         mode,
         access_code: mode === 'reviewer' ? accessCode.trim() || undefined : undefined,
-        reviewer_label: reviewerLabel.trim() || 'reviewer',
+        reviewer_label:
+          reviewerLabel.trim() ||
+          (mode === 'visitor' ? 'visitor' : mode === 'guest' ? 'guest' : 'reviewer'),
       });
       onSessionUpdated(next);
       onClose();
@@ -79,7 +89,7 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
           <div className="flex items-center gap-2.5">
             <KeyRound className="w-5 h-5 text-[#818CF8]" aria-hidden="true" />
             <h2 id="session-modal-title" className="text-base font-semibold text-slate-100">
-              Demo Session &amp; Reviewer Access
+              Session, Budgets &amp; Diagnostics
             </h2>
           </div>
           <button
@@ -92,13 +102,13 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 text-sm">
+        <div className="p-5 space-y-4 text-sm max-h-[82vh] overflow-y-auto">
           {session && (
-            <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs space-y-1">
+            <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-slate-300 font-medium">Current Role:</span>
                 <span className="font-mono text-[#818CF8] font-semibold">
-                  {session.role === 'reviewer' ? 'Reviewer (Full Scoped)' : 'Guest (Read-Only)'}
+                  {session.role === 'reviewer' ? 'Active (Full Scoped)' : 'Guest (Read-Only)'}
                 </span>
               </div>
               <div className="flex items-center justify-between text-slate-300">
@@ -106,23 +116,90 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                 <span className="font-mono">{session.tenant_id}</span>
               </div>
               <div className="flex items-center justify-between text-slate-300">
-                <span>Remaining Quotas:</span>
+                <span>Turns &amp; Voice Budget:</span>
                 <span className="font-mono">
                   {session.quota_turns_remaining} turns • {session.quota_voice_seconds_remaining}s voice
+                </span>
+              </div>
+              {typeof session.tool_calls_limit === 'number' && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>Tool Calls:</span>
+                  <span className="font-mono">
+                    {session.tool_calls_used ?? 0} / {session.tool_calls_limit}
+                  </span>
+                </div>
+              )}
+              {typeof session.argon_calls_limit === 'number' && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>Independent Verification Calls:</span>
+                  <span className="font-mono">
+                    {session.argon_calls_used ?? 0} / {session.argon_calls_limit}
+                  </span>
+                </div>
+              )}
+              {typeof session.attachments_count === 'number' && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>Session Attachments:</span>
+                  <span className="font-mono">{session.attachments_count} / 5</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between text-slate-300">
+                <span>Session Expiry:</span>
+                <span className="font-mono">
+                  {new Date(session.idle_expires_at || session.expires_at).toLocaleTimeString()}
                 </span>
               </div>
             </div>
           )}
 
+          {(persistenceLabel || voiceModeLabel || voiceModelLabel || onOpenAudit) && (
+            <div className="p-3 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs space-y-1.5">
+              <div className="font-semibold text-slate-200 mb-1">System Diagnostics</div>
+              {persistenceLabel && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>State Store:</span>
+                  <span className="font-mono">{persistenceLabel}</span>
+                </div>
+              )}
+              {voiceModeLabel && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>Voice Transport:</span>
+                  <span className="font-mono">{voiceModeLabel}</span>
+                </div>
+              )}
+              {voiceModelLabel && (
+                <div className="flex items-center justify-between text-slate-300">
+                  <span>Live Model:</span>
+                  <span className="font-mono">{voiceModelLabel}</span>
+                </div>
+              )}
+              {onOpenAudit && (
+                <div className="pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAudit();
+                    }}
+                    className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-[#818CF8]"
+                  >
+                    <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                    <span>Open Cryptographic Audit Ledger</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <p className="text-xs text-slate-300 leading-relaxed">
-            Reviewer mode unlocks scoped sandbox runs, live voice, and canonical proposal approvals.
-            Guest mode allows read-only inspection of evidence and audit records without mutations.
+            Visitor &amp; Reviewer modes unlock scoped investigation, live voice, attachments, and explicit on-screen action approvals.
+            Guest mode allows read-only inspection without mutations.
           </p>
 
           <div className="space-y-3">
             <div>
               <label htmlFor="reviewer-label-input" className="block text-xs font-medium text-slate-200 mb-1">
-                Reviewer Label
+                Operator Label
               </label>
               <input
                 id="reviewer-label-input"
@@ -131,13 +208,13 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                 onChange={(e) => setReviewerLabel(e.target.value)}
                 maxLength={64}
                 className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-slate-100 text-sm"
-                placeholder="reviewer"
+                placeholder="visitor"
               />
             </div>
 
             <div>
               <label htmlFor="access-code-input" className="block text-xs font-medium text-slate-200 mb-1">
-                Reviewer Access Code (optional if not configured on server)
+                Reviewer Access Code (optional for Visitor / if unset on server)
               </label>
               <input
                 ref={inputRef}
@@ -159,24 +236,33 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
             </div>
           )}
 
-          <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => handleSubmit('visitor')}
+              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-xs transition-colors disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+              {loading ? 'Starting…' : 'Visitor Session'}
+            </button>
             <button
               type="button"
               disabled={loading}
               onClick={() => handleSubmit('reviewer')}
-              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white font-semibold text-xs transition-colors disabled:opacity-50"
+              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-100 border border-[#6366F1]/50 font-semibold text-xs transition-colors disabled:opacity-50"
             >
-              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-              {loading ? 'Starting…' : 'Start Reviewer Session'}
+              <KeyRound className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
+              Reviewer
             </button>
             <button
               type="button"
               disabled={loading}
               onClick={() => handleSubmit('guest')}
-              className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] font-medium text-xs transition-colors disabled:opacity-50"
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] font-medium text-xs transition-colors disabled:opacity-50"
             >
               <UserCheck className="w-4 h-4" aria-hidden="true" />
-              Guest Read-Only
+              Guest
             </button>
           </div>
         </div>

@@ -281,7 +281,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
             <p className="text-xs font-mono text-slate-200 leading-relaxed">{proposal.readback_text}</p>
           </div>
 
-          {/* Voice Confirmation Gate Feedback */}
+          {/* Voice Confirmation Gate Feedback (non-mutating; on-screen click always required) */}
           {voiceFeedback && (
             <div
               role="status"
@@ -299,7 +299,12 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               )}
               <div>
                 <div className="font-semibold">
-                  Voice Confirmation {voiceFeedback.accepted ? 'Verified' : 'Requires Clarification'}: &ldquo;{voiceFeedback.transcript}&rdquo;
+                  {voiceFeedback.accepted
+                    ? 'Voice Confirmation Noted (Click Approve Below to Execute)'
+                    : voiceFeedback.intent === 'reject'
+                      ? 'Voice Rejection Noted (Click Reject Below to Confirm)'
+                      : 'Voice Input Needs Clarification'}
+                  {voiceFeedback.transcript ? `: "${voiceFeedback.transcript}"` : ''}
                 </div>
                 <div className="text-slate-200 mt-0.5">{voiceFeedback.reason}</div>
               </div>

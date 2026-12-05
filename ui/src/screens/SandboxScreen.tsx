@@ -210,7 +210,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               }}
               className="min-h-[36px] px-2.5 py-1 rounded bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-[11px] font-mono text-[#818CF8]"
             >
-              Preset: ₹45,000 @ 00:30 IST (Cutoff Bug)
+              Scenario A: ₹45,000 @ 00:30 IST
             </button>
             <button
               type="button"
@@ -222,7 +222,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               }}
               className="min-h-[36px] px-2.5 py-1 rounded bg-[#10151E] hover:bg-slate-800 border border-[#2A3649] text-[11px] font-mono text-slate-200"
             >
-              Preset: ₹1,00,000 @ 12:00 IST (Limit Boundary)
+              Scenario B: ₹1,00,000 @ 12:00 IST
             </button>
           </div>
         </div>
@@ -287,13 +287,13 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#10151E] border border-[#2A3649] text-sm text-slate-100"
             >
               <option value="early_morning_ist">
-                early_morning_ist — 00:30 IST / 19:00 UTC (Next-day cutoff defect boundary)
+                early_morning_ist — 00:30 IST / 19:00 UTC (Midnight window)
               </option>
               <option value="midday_ist">
-                midday_ist — 12:00 IST / 06:30 UTC (Normal daytime window)
+                midday_ist — 12:00 IST / 06:30 UTC (Daytime window)
               </option>
               <option value="after_cutoff_ist">
-                after_cutoff_ist — 16:05 IST / 10:35 UTC (Post-cutoff window)
+                after_cutoff_ist — 16:05 IST / 10:35 UTC (Late afternoon window)
               </option>
               <option value="custom">custom — Explicit UTC ISO-8601 timestamp</option>
             </select>

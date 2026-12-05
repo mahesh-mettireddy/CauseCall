@@ -18,6 +18,8 @@ export interface VoiceLiveBarProps {
   incidentId?: string | null;
   pendingProposal?: ProposalRecord | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
+  languageHint?: string;
+  onLanguageHintChange?: (lang: string) => void;
   onUserTranscriptFinal?: (text: string) => void;
   onAssistantTranscriptFinal?: (text: string) => void;
   onProposalReadback?: (payload: Record<string, any>) => void;
@@ -26,12 +28,22 @@ export interface VoiceLiveBarProps {
     intent: string;
     reason: string;
     transcript: string;
-    readyForExecution?: boolean;
+    requiresOnScreenApproval?: boolean;
   }) => void;
   onVoiceStateChange?: (state: VoiceState, nativeLive: boolean) => void;
   onToolEvent?: (evt: Record<string, any>) => void;
   onFallbackToText?: (correctedText: string) => void;
+  onMicDenied?: () => void;
 }
+
+const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Auto (EN/HI/TE)' },
+  { value: 'en', label: 'English' },
+  { value: 'hi', label: 'Hindi (हिन्दी)' },
+  { value: 'te', label: 'Telugu (తెలుగు)' },
+  { value: 'hinglish', label: 'Hinglish' },
+  { value: 'tenglish', label: 'Tenglish' },
+];
 
 const VOICE_STATE_LABELS: Record<VoiceState, string> = {
   ready: 'Ready',
@@ -53,6 +65,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   incidentId,
   pendingProposal,
   voiceStatusInfo,
+  languageHint: controlledLang,
+  onLanguageHintChange,
   onUserTranscriptFinal,
   onAssistantTranscriptFinal,
   onProposalReadback,
@@ -60,6 +74,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   onVoiceStateChange,
   onToolEvent,
   onFallbackToText,
+  onMicDenied,
 }) => {
   const [voiceState, setVoiceState] = useState<VoiceState>(
     voiceStatusInfo && !voiceStatusInfo.native_live_configured ? 'unavailable' : 'ready'
@@ -67,6 +82,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const [nativeLive, setNativeLive] = useState<boolean>(false);
   const [muted, setMuted] = useState(false);
   const [rmsLevel, setRmsLevel] = useState(0);
+  const [localLang, setLocalLang] = useState(controlledLang || '');
   const [userCaption, setUserCaption] = useState('');
   const [assistantCaption, setAssistantCaption] = useState('');
   const [editableCaption, setEditableCaption] = useState('');
@@ -74,7 +90,23 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     voiceStatusInfo?.reason || null
   );
   const [micPermissionDenied, setMicPermissionDenied] = useState(false);
+  const [measuredAckMs, setMeasuredAckMs] = useState<number | null>(null);
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState('');
+
+  const effectiveLang = controlledLang !== undefined ? controlledLang : localLang;
+  const setEffectiveLang = (next: string) => {
+    setLocalLang(next);
+    onLanguageHintChange?.(next);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session_init',
+          incident_id: incidentId || undefined,
+          language_hint: next || undefined,
+        })
+      );
+    }
+  };
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -191,7 +223,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       if (wsRef.current) {
         try {
           if (wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: 'audio_end' }));
+            wsRef.current.send(JSON.stringify({ type: 'audio_end', speech_end_ms: Date.now() }));
           }
           wsRef.current.close();
         } catch {
@@ -218,7 +250,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const sendBargeIn = useCallback(() => {
     stopPlaybackImmediately();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'barge_in' }));
+      wsRef.current.send(JSON.stringify({ type: 'barge_in', speech_end_ms: Date.now() }));
     }
     if (nativeLive) {
       setVoiceState('listening');
@@ -229,7 +261,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     async (ws: WebSocket) => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setMicPermissionDenied(true);
-        setStatusReason('Microphone capture API unavailable in this browser; use text input below.');
+        setStatusReason('Microphone capture unavailable in this browser; continuing in text mode below.');
+        onMicDenied?.();
         return;
       }
       let stream: MediaStream;
@@ -245,8 +278,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       } catch {
         setMicPermissionDenied(true);
         setStatusReason(
-          'Microphone permission denied. Enable microphone access in browser site settings or type in the composer below.'
+          'Microphone permission denied. Switched to immediate text fallback — type your message below or allow mic access and retry.'
         );
+        onMicDenied?.();
         return;
       }
 
@@ -268,7 +302,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
           lastBargeInAt = nowMs;
           stopPlaybackImmediately();
-          ws.send(JSON.stringify({ type: 'barge_in' }));
+          ws.send(JSON.stringify({ type: 'barge_in', speech_end_ms: nowMs }));
         }
         if (buffer.byteLength <= 65536) {
           ws.send(buffer);
@@ -310,7 +344,13 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       proc.connect(ctx.destination);
       scriptNodeRef.current = proc;
     },
-    [stopPlaybackImmediately]
+    [onMicDenied, stopPlaybackImmediately]
+  );
+
+  const canUseVoice = Boolean(
+    session &&
+      (session.role === 'reviewer' ||
+        session.scopes?.some((s) => ['*', 'voice', 'voice:live'].includes(s.toLowerCase())))
   );
 
   const connectVoice = useCallback(async () => {
@@ -319,19 +359,21 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       setVoiceState('error');
       return;
     }
-    if (session.role !== 'reviewer') {
-      setStatusReason('Guest read-only sessions cannot invoke Live voice. Start a Reviewer session.');
+    if (!canUseVoice) {
+      setStatusReason('Guest read-only sessions cannot invoke Live voice. Start a Visitor or Reviewer session.');
       setVoiceState('unavailable');
       return;
     }
 
     manualStopRef.current = false;
     setStatusReason(null);
+    setMeasuredAckMs(null);
     setVoiceState('connecting');
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({ session_id: session.session_id });
     if (incidentId) qs.set('incident_id', incidentId);
+    if (effectiveLang) qs.set('language_hint', effectiveLang);
     const ws = new WebSocket(`${proto}//${window.location.host}/api/voice/live?${qs.toString()}`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
@@ -362,6 +404,13 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           setVoiceState(msg.state as VoiceState);
         } else if (t === 'playback_stop') {
           stopPlaybackImmediately();
+          if (typeof msg.playback_stop_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.playback_stop_ms - msg.speech_end_ms));
+          }
+        } else if (t === 'audio_end_ack') {
+          if (typeof msg.ack_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.ack_ms - msg.speech_end_ms));
+          }
         } else if (t === 'transcript_partial') {
           if (msg.role === 'user') {
             setUserCaption(String(msg.text || ''));
@@ -383,26 +432,25 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           onProposalReadback?.(msg);
         } else if (t === 'proposal_readback_invalidated') {
           stopPlaybackImmediately();
-          setStatusReason(String(msg.reason || 'Proposal readback interrupted; repeat confirmation before approving.'));
+          setStatusReason(String(msg.reason || 'Proposal readback interrupted; repeat readback before approving on screen.'));
           onConfirmationFeedback?.({
             accepted: false,
             intent: 'rejected',
             reason: String(msg.reason || 'Proposal readback interrupted'),
             transcript: '',
-            readyForExecution: false,
+            requiresOnScreenApproval: false,
           });
         } else if (t === 'confirmation_result') {
+          if (typeof msg.ack_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.ack_ms - msg.speech_end_ms));
+          }
           onConfirmationFeedback?.({
             accepted: Boolean(msg.accepted),
             intent: String(msg.intent || 'ambiguous'),
             reason: String(msg.reason || ''),
             transcript: String(msg.transcript || ''),
-            readyForExecution: Boolean(msg.accepted),
+            requiresOnScreenApproval: Boolean(msg.requires_on_screen_approval ?? msg.accepted),
           });
-        } else if (t === 'confirmation_executed') {
-          setStatusReason(null);
-          setVoiceState('listening');
-          onToolEvent?.(msg);
         } else if (t === 'tool_started' || t === 'tool_completed' || t === 'tool_failed') {
           onToolEvent?.(msg);
         } else if (t === 'error') {
@@ -438,6 +486,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       setStatusReason('WebSocket connection error; use text input or retry.');
     };
   }, [
+    canUseVoice,
+    effectiveLang,
     incidentId,
     onAssistantTranscriptFinal,
     onConfirmationFeedback,
@@ -461,6 +511,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         transcript: editableCaption.trim(),
         proposal_id: pendingProposal?.proposal_id,
         challenge_id: pendingProposal?.challenge_id,
+        speech_end_ms: Date.now(),
       })
     );
   };
@@ -493,7 +544,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             <button
               type="button"
               onClick={connectVoice}
-              disabled={!session || session.role !== 'reviewer'}
+              disabled={!canUseVoice}
               className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold transition-colors disabled:opacity-40"
             >
               <Mic className="w-4 h-4" aria-hidden="true" />
@@ -542,15 +593,36 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
               <Volume2 className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
             )}
             <span>
-              {VOICE_STATE_LABELS[voiceState]} • {nativeLive ? 'Native Live' : 'Text Fallback'}
+              {VOICE_STATE_LABELS[voiceState]} • {nativeLive ? 'Native Live' : 'Text Mode'}
             </span>
           </span>
+
+          <label htmlFor="voice-lang-select" className="sr-only">
+            Voice Language
+          </label>
+          <select
+            id="voice-lang-select"
+            value={effectiveLang}
+            onChange={(e) => setEffectiveLang(e.target.value)}
+            className="min-h-[36px] px-2 py-1 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs text-slate-200"
+          >
+            {LANGUAGE_OPTIONS.map((opt) => (
+              <option key={opt.value || 'auto'} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
-        {/* Real RMS Audio Level Meter (never fabricated) */}
-        <div className="flex items-center gap-2" aria-label={`Microphone RMS level ${rmsLevel}%`}>
-          <span className="text-[11px] font-mono text-slate-300">Mic Level</span>
-          <div className="w-24 h-2.5 rounded-full bg-[#10151E] border border-[#2A3649] overflow-hidden">
+        {/* Real RMS Audio Level Meter & Measured Ack Latency */}
+        <div className="flex items-center gap-2.5 flex-wrap" aria-label={`Microphone RMS level ${rmsLevel}%`}>
+          {measuredAckMs !== null && (
+            <span className="text-[11px] font-mono text-slate-300 px-2 py-0.5 rounded bg-[#10151E] border border-[#2A3649]">
+              Ack: {measuredAckMs}ms
+            </span>
+          )}
+          <span className="text-[11px] font-mono text-slate-300">Mic</span>
+          <div className="w-20 h-2.5 rounded-full bg-[#10151E] border border-[#2A3649] overflow-hidden">
             <div
               className="h-full bg-[#22C55E] transition-[width] duration-75"
               style={{ width: `${rmsLevel}%` }}
@@ -563,13 +635,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       {/* Synthetic-only & Raw Audio Egress Disclosure */}
       <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2 bg-[#10151E] px-3 py-1.5 rounded-lg border border-[#2A3649]">
         <span>
-          <strong>Synthetic data only:</strong> Live microphone audio reaches Google Gemini Live unredacted before text PII scrubbing.
+          <strong>Synthetic data only:</strong> Audio streams to Gemini Live before text PII scrubbing; approvals always require on-screen confirmation.
         </span>
-        {voiceStatusInfo?.model && (
-          <span className="font-mono text-[#818CF8]">
-            {voiceStatusInfo.model} ({voiceStatusInfo.location})
-          </span>
-        )}
       </div>
 
       {/* Unavailable / Degraded / Mic Denied Guidance */}
@@ -617,10 +684,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                 <button
                   type="button"
                   onClick={sendConfirmTranscript}
-                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#16A34A] hover:bg-emerald-700 text-white font-semibold"
+                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#18212E] hover:bg-slate-800 text-emerald-300 border border-[#22C55E]/40 font-medium"
                 >
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  Submit Confirmation Phrase
+                  Check Readback Phrase
                 </button>
               )}
               {onFallbackToText && (

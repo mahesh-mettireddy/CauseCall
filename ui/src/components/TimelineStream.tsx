@@ -21,6 +21,14 @@ interface TimelineStreamProps {
 }
 
 const MILESTONE_TYPES = new Set([
+  'turn_started',
+  'turn_paused',
+  'turn_resumed',
+  'turn_cancelled',
+  'route_selected',
+  'specialist_started',
+  'independent_verification',
+  'investigation_redirected',
   'masking_done',
   'ticket_masked',
   'plan_created',
@@ -35,9 +43,15 @@ const MILESTONE_TYPES = new Set([
   'trust_evaluated',
   'abstain',
   'report_ready',
+  'proposal_ready',
   'policy_halted',
   'awaiting_approval',
+  'decision_recorded',
   'decision',
+  'action_executing',
+  'effect_verified',
+  'regression_completed',
+  'incident_resolved',
   'write_back_done',
 ]);
 
@@ -84,56 +98,83 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
 
   const getEventMeta = (type: string) => {
     switch (type) {
-      case 'ticket_masked':
-      case 'masking_done':
-        return { stage: 'STAGE 01', label: 'PII Redaction & Injection Guard', color: 'text-sky-400', bg: 'bg-sky-950/40 border-sky-500/30', icon: ShieldCheck };
-      case 'leak_check_passed':
-        return { stage: 'STAGE 08', label: 'Anti-Leak Output Sanitizer', color: 'text-emerald-400', bg: 'bg-emerald-950/40 border-emerald-500/30', icon: ShieldCheck };
+      case 'turn_started':
+        return { stage: 'TURN', label: 'Investigation Turn Started', color: 'text-indigo-300', bg: 'bg-indigo-950/35 border-indigo-500/30', icon: Activity };
+      case 'turn_paused':
+        return { stage: 'STEER', label: 'Investigation Paused', color: 'text-amber-300', bg: 'bg-amber-950/35 border-amber-500/30', icon: Clock };
+      case 'turn_resumed':
+        return { stage: 'STEER', label: 'Investigation Resumed', color: 'text-emerald-300', bg: 'bg-emerald-950/35 border-emerald-500/30', icon: Activity };
+      case 'turn_cancelled':
+        return { stage: 'STEER', label: 'Investigation Stopped', color: 'text-rose-300', bg: 'bg-rose-950/35 border-rose-500/30', icon: XCircle };
+      case 'investigation_redirected':
+        return { stage: 'STEER', label: 'Operator Steered Investigation', color: 'text-indigo-300', bg: 'bg-indigo-950/40 border-indigo-500/35', icon: Zap };
+      case 'route_selected':
       case 'routing_decided':
       case 'plan_created':
-        return { stage: 'STAGE 02', label: 'Dynamic Router & Agent Pruning', color: 'text-purple-400', bg: 'bg-purple-950/40 border-purple-500/30', icon: Zap };
+        return { stage: 'ROUTE', label: 'Adaptive Route Selected', color: 'text-purple-300', bg: 'bg-purple-950/40 border-purple-500/30', icon: Zap };
+      case 'specialist_started':
       case 'adk_orchestration':
-        return { stage: 'STAGE 03', label: 'Specialist Swarm Dispatched', color: 'text-cyan-400', bg: 'bg-cyan-950/40 border-cyan-500/30', icon: Activity };
+        return { stage: 'INVESTIGATE', label: 'Specialist Dispatched', color: 'text-cyan-300', bg: 'bg-cyan-950/40 border-cyan-500/30', icon: Activity };
+      case 'independent_verification':
+        return { stage: 'VERIFY', label: 'Independent Verification', color: 'text-emerald-300', bg: 'bg-emerald-950/40 border-emerald-500/35', icon: ShieldCheck };
+      case 'ticket_masked':
+      case 'masking_done':
+        return { stage: 'GUARD', label: 'PII Redaction & Injection Guard', color: 'text-sky-400', bg: 'bg-sky-950/40 border-sky-500/30', icon: ShieldCheck };
+      case 'leak_check_passed':
+        return { stage: 'GUARD', label: 'Output Sanitizer Passed', color: 'text-emerald-400', bg: 'bg-emerald-950/40 border-emerald-500/30', icon: ShieldCheck };
       case 'agent_skipped':
-        return { stage: 'STAGE 02', label: 'Specialist Agent Pruned', color: 'text-slate-400', bg: 'bg-slate-900/80 border-slate-800', icon: Zap };
+        return { stage: 'ROUTE', label: 'Specialist Pruned', color: 'text-slate-400', bg: 'bg-slate-900/80 border-slate-800', icon: Zap };
       case 'specialist_spawned':
       case 'tool_started':
-        return { stage: 'STAGE 03', label: 'Read-Port Adapter Invoked', color: 'text-cyan-400', bg: 'bg-slate-950/80 border-cyan-500/20', icon: Activity };
+        return { stage: 'TOOL', label: 'Read-Only Tool Started', color: 'text-cyan-400', bg: 'bg-slate-950/80 border-cyan-500/20', icon: Activity };
       case 'specialist_evidence':
       case 'card_added':
-        return { stage: 'STAGE 03', label: 'Evidentiary Pointer Collected', color: 'text-indigo-400', bg: 'bg-indigo-950/35 border-indigo-500/25', icon: Search };
+        return { stage: 'EVIDENCE', label: 'Evidentiary Pointer Collected', color: 'text-indigo-400', bg: 'bg-indigo-950/35 border-indigo-500/25', icon: Search };
+      case 'tool_completed':
       case 'tool_finished':
-        return { stage: 'STAGE 03', label: 'Specialist Adapter Completed', color: 'text-teal-400', bg: 'bg-teal-950/30 border-teal-500/20', icon: CheckCircle2 };
+        return { stage: 'TOOL', label: 'Tool Completed', color: 'text-teal-400', bg: 'bg-teal-950/30 border-teal-500/20', icon: CheckCircle2 };
+      case 'tool_failed':
+        return { stage: 'TOOL', label: 'Tool Failed', color: 'text-rose-400', bg: 'bg-rose-950/40 border-rose-500/30', icon: XCircle };
       case 'evidence_verified':
       case 'verifier_result':
-        return { stage: 'STAGE 04', label: 'Deterministic AST & Log Verifier', color: 'text-emerald-400', bg: 'bg-emerald-950/45 border-emerald-500/35', icon: CheckCircle2 };
+        return { stage: 'VERIFY', label: 'Evidence Verified', color: 'text-emerald-400', bg: 'bg-emerald-950/45 border-emerald-500/35', icon: CheckCircle2 };
+      case 'evidence_rejected':
       case 'evidence_dropped':
       case 'tool_budget_rejected':
-        return { stage: 'STAGE 04', label: 'Unverified Claim Dropped', color: 'text-rose-400', bg: 'bg-rose-950/45 border-rose-500/35', icon: XCircle };
+        return { stage: 'VERIFY', label: 'Unverified Claim Dropped', color: 'text-rose-400', bg: 'bg-rose-950/45 border-rose-500/35', icon: XCircle };
       case 'contradiction_detected':
       case 'contradiction_found':
-        return { stage: 'STAGE 05', label: '4-Way Reality Contradiction Flagged', color: 'text-amber-400', bg: 'bg-amber-950/45 border-amber-500/35', icon: AlertTriangle };
+        return { stage: 'RECONCILE', label: 'Contradiction Flagged', color: 'text-amber-400', bg: 'bg-amber-950/45 border-amber-500/35', icon: AlertTriangle };
       case 'hypotheses_ranked':
       case 'hypothesis_update':
-        return { stage: 'STAGE 06', label: 'Root-Cause Hypotheses Ranked', color: 'text-teal-300', bg: 'bg-teal-950/45 border-teal-500/35', icon: Layers };
+        return { stage: 'ANALYZE', label: 'Hypotheses Ranked', color: 'text-teal-300', bg: 'bg-teal-950/45 border-teal-500/35', icon: Layers };
       case 'trust_evaluated':
       case 'trust_update':
-        return { stage: 'STAGE 07', label: 'Mathematical Trust Gate Computed', color: 'text-violet-400', bg: 'bg-violet-950/45 border-violet-500/35', icon: Activity };
+        return { stage: 'TRUST', label: 'Trust Gate Computed', color: 'text-violet-400', bg: 'bg-violet-950/45 border-violet-500/35', icon: Activity };
       case 'abstain':
-        return { stage: 'STAGE 07', label: 'Principled Abstention Triggered', color: 'text-amber-400', bg: 'bg-amber-950/50 border-amber-500/40', icon: AlertTriangle };
+        return { stage: 'ABSTAIN', label: 'Principled Abstention', color: 'text-amber-400', bg: 'bg-amber-950/50 border-amber-500/40', icon: AlertTriangle };
       case 'report_ready':
-        return { stage: 'STAGE 09', label: 'SHA-256 Bound Triage Report Ready', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: FileText };
+        return { stage: 'REPORT', label: 'Verified Report Ready', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: FileText };
+      case 'proposal_ready':
+        return { stage: 'APPROVAL', label: 'Action Proposal Drafted', color: 'text-indigo-300', bg: 'bg-indigo-950/45 border-indigo-500/40', icon: ShieldCheck };
       case 'policy_halted':
-        return { stage: 'STAGE 10', label: 'Policy Gate Halted Write-Back', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: ShieldCheck };
+        return { stage: 'POLICY', label: 'Policy Gate Halted Action', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: ShieldCheck };
       case 'writeback_blocked':
-        return { stage: 'STAGE 10', label: 'Write-Back Blocked by Policy', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: XCircle };
+        return { stage: 'POLICY', label: 'Write-Back Blocked', color: 'text-rose-400', bg: 'bg-rose-950/50 border-rose-500/40', icon: XCircle };
       case 'awaiting_approval':
       case 'awaiting_human':
-        return { stage: 'STAGE 10', label: 'Awaiting Maker-Checker Sign-Off', color: 'text-amber-300', bg: 'bg-amber-950/40 border-amber-500/30', icon: Clock };
+        return { stage: 'APPROVAL', label: 'Awaiting On-Screen Approval', color: 'text-amber-300', bg: 'bg-amber-950/40 border-amber-500/30', icon: Clock };
+      case 'decision_recorded':
       case 'decision':
-        return { stage: 'STAGE 10', label: 'Operator Decision Recorded', color: 'text-teal-400', bg: 'bg-teal-950/45 border-teal-500/35', icon: ShieldCheck };
+        return { stage: 'APPROVAL', label: 'Operator Decision Recorded', color: 'text-teal-400', bg: 'bg-teal-950/45 border-teal-500/35', icon: ShieldCheck };
+      case 'action_executing':
+      case 'operation_reserved':
+        return { stage: 'EXECUTE', label: 'Action Executing', color: 'text-indigo-300', bg: 'bg-indigo-950/45 border-indigo-500/35', icon: Activity };
+      case 'effect_verified':
+      case 'regression_completed':
+      case 'incident_resolved':
       case 'write_back_done':
-        return { stage: 'STAGE 10', label: 'Idempotent System Write-Back Complete', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: CheckCircle2 };
+        return { stage: 'VERIFIED', label: 'Effect & Regression Verified', color: 'text-emerald-400', bg: 'bg-emerald-950/50 border-emerald-500/40', icon: CheckCircle2 };
       default:
         return { stage: 'EVENT', label: type, color: 'text-slate-300', bg: 'bg-slate-900 border-slate-800', icon: Activity };
     }
@@ -141,10 +182,22 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
 
   const renderEventDetail = (e: SSEEvent) => {
     const d = e.data || {};
+    if (e.type === 'route_selected') {
+      const specs = Array.isArray(d.specialists) ? d.specialists.join(', ') : 'none';
+      const meas = typeof d.latency_ms === 'number' ? ` (${d.latency_ms}ms)` : '';
+      return `Route: ${d.route || 'routine'} • Model: ${d.model || 'n/a'} • Specialists: [${specs}]${meas}`;
+    }
+    if (e.type === 'independent_verification') {
+      const meas = typeof d.latency_ms === 'number' ? ` • ${d.latency_ms}ms` : '';
+      return `Status: ${d.status || 'completed'}${d.agreed !== undefined ? ` • Agreed: ${String(d.agreed)}` : ''}${meas}`;
+    }
+    if (e.type === 'investigation_redirected') {
+      return d.message || d.reason || 'Operator redirected investigation focus.';
+    }
     if (e.type === 'masking_done' || e.type === 'ticket_masked') {
       const count = d.pii_redacted_count ?? 0;
       const types = Array.isArray(d.redacted_types) && d.redacted_types.length > 0 ? ` [${d.redacted_types.join(', ')}]` : '';
-      const inj = d.injection_detected ? ` • ⚠️ Prompt Injection Quarantined` : ' • Clean payload verified';
+      const inj = d.injection_detected ? ` • Prompt Injection Quarantined` : ' • Clean payload verified';
       return `Scrubbed ${count} sensitive PII token(s)${types}${inj}`;
     }
     if (e.type === 'plan_created' || e.type === 'routing_decided') {
@@ -156,13 +209,14 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
       return `${d.agent}: ${d.reason || 'Pruned by dynamic router'}`;
     }
     if (e.type === 'tool_started') {
-      return `${d.agent} → invoking port method ${d.tool}()`;
+      return `${d.agent || d.specialist || 'Tool'} → ${d.tool || d.tool_name || 'read'}()`;
     }
     if (e.type === 'card_added') {
       return `${d.agent} → extracted evidence pointer ${d.card_id}`;
     }
-    if (e.type === 'tool_finished') {
-      return `${d.agent} → ${d.tool}() returned ${d.cards ?? 0} candidate card(s)`;
+    if (e.type === 'tool_completed' || e.type === 'tool_finished') {
+      const lat = typeof d.latency_ms === 'number' ? ` in ${d.latency_ms}ms` : '';
+      return `${d.agent || d.tool_name || 'Tool'} completed${lat}${d.summary ? `: ${d.summary}` : ''}`;
     }
     if (e.type === 'verifier_result') {
       return `Verified ${d.verified_count ?? 0} grounded pointer(s) against source AST/logs • Dropped ${d.dropped_count ?? 0} unverified claim(s)`;
@@ -285,7 +339,7 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
         {filteredEvents.length === 0 ? (
           <div className="text-center py-10 text-slate-500 text-xs bg-slate-950/40 rounded-lg border border-slate-800/60">
             {sortedEvents.length === 0
-              ? 'Launch an investigation from the Ticket Queue to stream real-time execution steps.'
+              ? 'Start an investigation in the Workspace to view real-time execution events.'
               : 'No events match the active filter.'}
           </div>
         ) : (

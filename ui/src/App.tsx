@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { DemoSessionInfo, VoiceState } from './contracts';
 import {
   CauseCallApiError,
   CauseCallReadiness,
   createDemoSession,
+  getDemoSession,
   getReadiness,
   getStoredSession,
   getVoiceLiveStatus,
@@ -15,8 +16,7 @@ import { SandboxScreen } from './screens/SandboxScreen';
 import { AuditDrawer } from './components/AuditDrawer';
 import { ReviewerSessionModal } from './components/ReviewerSessionModal';
 import {
-  AlertTriangle,
-  Database,
+  Clock,
   FlaskConical,
   KeyRound,
   Layers,
@@ -24,15 +24,24 @@ import {
   Menu,
   MessageSquare,
   Moon,
-  Radio,
-  RefreshCw,
-  ShieldCheck,
   Sun,
-  WifiOff,
   X,
 } from 'lucide-react';
 
 type AppView = 'workspace' | 'incidents' | 'sandbox';
+
+function formatRemainingMinutes(iso?: string | null): string | null {
+  if (!iso) return null;
+  const diffMs = Date.parse(iso) - Date.now();
+  if (Number.isNaN(diffMs) || diffMs <= 0) return '0m';
+  const mins = Math.ceil(diffMs / 60000);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return `${hrs}h${rem > 0 ? ` ${rem}m` : ''}`;
+  }
+  return `${mins}m`;
+}
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('workspace');
@@ -70,15 +79,36 @@ export default function App() {
     }
   }, []);
 
+  const refreshSession = useCallback(async () => {
+    try {
+      const next = await getDemoSession();
+      setSession(next);
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
   useEffect(() => {
     refreshSystemStatus();
   }, [refreshSystemStatus]);
 
-  // Non-blocking demo session bootstrap
+  // Non-blocking demo session bootstrap (visitor -> reviewer -> guest fallback)
   useEffect(() => {
     if (session) return;
     let cancelled = false;
     (async () => {
+      try {
+        const visitorSession = await createDemoSession({
+          mode: 'visitor',
+          reviewer_label: 'visitor',
+        });
+        if (!cancelled) setSession(visitorSession);
+        return;
+      } catch (err) {
+        if (err instanceof CauseCallApiError && ![401, 403, 422].includes(err.status)) {
+          return;
+        }
+      }
       try {
         const revSession = await createDemoSession({
           mode: 'reviewer',
@@ -134,10 +164,21 @@ export default function App() {
     liveNativeActive
       ? `Native Live (${liveVoiceState})`
       : voiceStatusInfo && !voiceStatusInfo.native_live_configured
-        ? 'Degraded / Unavailable'
+        ? 'Text Fallback'
         : isNativeLiveAvailable
           ? 'Native Live Ready'
-          : 'Degraded / Unavailable';
+          : 'Text Fallback';
+
+  const sessionPillText = useMemo(() => {
+    if (!session) return 'Session';
+    const roleLabel = session.role === 'reviewer' ? 'Active' : 'Guest';
+    const rem = formatRemainingMinutes(session.idle_expires_at || session.expires_at);
+    const budget =
+      typeof session.tool_calls_limit === 'number'
+        ? `${session.tool_calls_used ?? 0}/${session.tool_calls_limit} tools`
+        : `${session.quota_turns_remaining} turns`;
+    return rem ? `${roleLabel} • ${rem} • ${budget}` : `${roleLabel} • ${budget}`;
+  }, [session]);
 
   const openIncidentInWorkspace = (incidentId: string) => {
     setSelectedIncidentId(incidentId);
@@ -160,7 +201,7 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#10151E] text-slate-100 overflow-x-clip">
+    <div className="min-h-screen flex flex-col bg-[var(--cc-canvas)] text-[var(--cc-text)] overflow-x-clip">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[#4F46E5] focus:text-white focus:font-semibold"
@@ -168,8 +209,8 @@ export default function App() {
         Skip to main content
       </a>
 
-      {/* Top Navigation & Telemetry Header (immediate render, zero blocking spinner) */}
-      <header className="sticky top-0 z-40 border-b border-[#2A3649] bg-[#10151E]/95 backdrop-blur">
+      {/* Clean Assistant-First Navigation Header (no raw flags/diagnostics dumped on landing) */}
+      <header className="sticky top-0 z-40 border-b border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur">
         <div className="max-w-[1600px] mx-auto px-3 sm:px-4 lg:px-6 h-16 flex items-center justify-between gap-2 lg:gap-3">
           {/* Brand + Mobile Menu Button */}
           <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
@@ -177,36 +218,38 @@ export default function App() {
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg bg-[#18212E] border border-[#2A3649] text-slate-200"
+              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-border)]"
             >
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
 
-            <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center text-white shrink-0 border border-[#818CF8]/40">
-              <Layers className="w-5 h-5" aria-hidden="true" />
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-bold text-base sm:text-lg tracking-tight text-white">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedIncidentId(null);
+                setActiveView('workspace');
+              }}
+              className="flex items-center gap-2.5 text-left rounded-lg focus-visible:outline-none"
+            >
+              <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center text-white shrink-0 border border-[#818CF8]/40">
+                <Layers className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-bold text-base sm:text-lg tracking-tight block leading-tight">
                   CauseCall
                 </span>
-                <span className="hidden lg:inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-amber-950/90 text-amber-200 border border-[#F59E0B]/50">
-                  <AlertTriangle className="w-3 h-3 text-[#F59E0B]" aria-hidden="true" />
-                  Synthetic Demo Only
+                <span className="text-xs text-[var(--cc-text-muted)] truncate hidden lg:block">
+                  Every incident has a cause. Just ask.
                 </span>
               </div>
-              <p className="text-xs text-slate-300 truncate hidden lg:block">
-                Every incident has a cause. Just ask.
-              </p>
-            </div>
+            </button>
           </div>
 
           {/* Primary Three-View Navigation Tabs */}
           <nav
             role="tablist"
             aria-label="Primary sections"
-            className="hidden md:flex shrink-0 items-center gap-1 p-1 rounded-xl bg-[#18212E] border border-[#2A3649]"
+            className="hidden md:flex shrink-0 items-center gap-1 p-1 rounded-xl bg-[var(--cc-surface)] border border-[var(--cc-border)]"
           >
             {navItems.map(({ id, label, Icon }) => {
               const active = activeView === id;
@@ -217,10 +260,10 @@ export default function App() {
                   type="button"
                   aria-selected={active}
                   onClick={() => setActiveView(id)}
-                  className={`min-h-[40px] inline-flex items-center gap-1.5 lg:gap-2 px-2.5 lg:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`min-h-[40px] inline-flex items-center gap-1.5 lg:gap-2 px-3 lg:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[#4F46E5] text-white'
-                      : 'text-slate-300 hover:text-white hover:bg-[#10151E]'
+                      : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-surface-alt)]'
                   }`}
                 >
                   <Icon className="w-4 h-4" aria-hidden="true" />
@@ -230,71 +273,30 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right Status Pills + Session & Audit Controls */}
+          {/* Compact Session Timer/Budget Pill + Theme Toggle */}
           <div className="flex items-center gap-2 shrink-0">
-            {/* Voice Provider Mode Pill */}
-            <div
-              title={voiceStatusInfo?.reason || 'Voice provider status'}
-              className={`hidden xl:inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 rounded-lg border ${
-                isNativeLiveAvailable
-                  ? 'bg-emerald-950/80 text-emerald-200 border-[#22C55E]/50'
-                  : 'bg-amber-950/80 text-amber-200 border-[#F59E0B]/50'
-              }`}
-            >
-              {isNativeLiveAvailable ? (
-                <Radio className="w-3.5 h-3.5 text-[#22C55E]" aria-hidden="true" />
-              ) : (
-                <WifiOff className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
-              )}
-              <span>{voiceModeLabel}</span>
-            </div>
-
-            {/* Persistence Store Pill */}
-            <div className="hidden lg:inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 rounded-lg bg-[#18212E] border border-[#2A3649] text-slate-200">
-              <Database className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-              <span>{persistenceLabel}</span>
-              {readinessError && (
-                <button
-                  type="button"
-                  onClick={refreshSystemStatus}
-                  aria-label="Retry readiness check"
-                  className="ml-1 text-[#818CF8] hover:text-white"
-                >
-                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-
-            {/* Session Role Button */}
             <button
               type="button"
               onClick={() => setIsSessionModalOpen(true)}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-xs font-medium text-slate-100 whitespace-nowrap"
+              title="Manage session, budgets, and diagnostics"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[var(--cc-surface)] hover:opacity-90 border border-[var(--cc-border)] text-xs font-medium whitespace-nowrap"
             >
-              <KeyRound className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span className="hidden sm:inline">
-                {session ? (session.role === 'reviewer' ? 'Reviewer' : 'Guest Read-Only') : 'Session'}
+              {session ? (
+                <Clock className="w-3.5 h-3.5 text-[#818CF8] shrink-0" aria-hidden="true" />
+              ) : (
+                <KeyRound className="w-4 h-4 text-[#818CF8] shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline font-mono text-[11px]">{sessionPillText}</span>
+              <span className="sm:hidden font-mono text-[11px]">
+                {session ? (session.role === 'reviewer' ? 'Active' : 'Guest') : 'Session'}
               </span>
             </button>
 
-            {/* Audit Ledger Button */}
-            <button
-              type="button"
-              onClick={() => openAudit()}
-              aria-label="Audit Ledger"
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-slate-100 whitespace-nowrap"
-            >
-              <ShieldCheck className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span className="hidden lg:inline">Audit Ledger</span>
-              <span className="hidden sm:inline lg:hidden">Audit</span>
-            </button>
-
-            {/* Theme Toggle */}
             <button
               type="button"
               onClick={() => setLightTheme((v) => !v)}
               aria-label={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}
-              className="min-w-[44px] min-h-[44px] hidden sm:inline-flex items-center justify-center rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-slate-200"
+              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg bg-[var(--cc-surface)] hover:opacity-90 border border-[var(--cc-border)]"
             >
               {lightTheme ? <Moon className="w-4 h-4" aria-hidden="true" /> : <Sun className="w-4 h-4" aria-hidden="true" />}
             </button>
@@ -316,6 +318,7 @@ export default function App() {
             onNavigateIncidents={() => setActiveView('incidents')}
             onOpenAuditDrawer={(id) => openAudit(id)}
             onOpenSessionModal={() => setIsSessionModalOpen(true)}
+            onRefreshSession={refreshSession}
             onVoiceStateChange={(st, native) => {
               setLiveVoiceState(st);
               setLiveNativeActive(native);
@@ -350,7 +353,7 @@ export default function App() {
           aria-label="Mobile navigation"
         >
           <div
-            className="w-72 max-w-[85vw] h-full bg-[#18212E] border-r border-[#2A3649] p-4 flex flex-col gap-3"
+            className="w-72 max-w-[85vw] h-full bg-[#18212E] text-slate-100 border-r border-[#2A3649] p-4 flex flex-col gap-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#2A3649] pb-3">
@@ -387,9 +390,17 @@ export default function App() {
                 );
               })}
             </div>
-            <div className="mt-auto pt-3 border-t border-[#2A3649] text-xs font-mono text-slate-300 space-y-1">
-              <div>Voice: {voiceModeLabel}</div>
-              <div>Store: {persistenceLabel}</div>
+            <div className="mt-auto pt-3 border-t border-[#2A3649] space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setIsSessionModalOpen(true);
+                }}
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[#10151E] border border-[#2A3649] text-xs font-medium text-slate-200 text-left"
+              >
+                Session &amp; Diagnostics
+              </button>
             </div>
           </div>
         </div>
@@ -405,6 +416,10 @@ export default function App() {
         isOpen={isSessionModalOpen}
         session={session}
         initialError={sessionModalErr}
+        persistenceLabel={persistenceLabel}
+        voiceModeLabel={voiceModeLabel}
+        voiceModelLabel={voiceStatusInfo?.model}
+        onOpenAudit={() => openAudit()}
         onClose={() => setIsSessionModalOpen(false)}
         onSessionUpdated={(next) => {
           setSession(next);
