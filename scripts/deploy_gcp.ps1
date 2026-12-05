@@ -41,15 +41,32 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
+function Get-GcloudBinary {
+    $cmd = Get-Command "gcloud.cmd" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fallback = Get-Command "gcloud" -ErrorAction SilentlyContinue
+    if ($fallback) { return $fallback.Source }
+    return $null
+}
+
 function Invoke-Gcloud {
     param([string[]]$ArgsList)
     if ($DryRun) {
         Write-Host "[DRY-RUN] gcloud $($ArgsList -join ' ')" -ForegroundColor DarkCyan
         return ""
     }
-    $out = & gcloud @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "gcloud failed (exit $LASTEXITCODE): gcloud $($ArgsList -join ' ')"
+    $gcBin = Get-GcloudBinary
+    if (-not $gcBin) { throw "gcloud CLI not found in PATH." }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $gcBin @ArgsList 2>&1 | ForEach-Object { "$_" }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        throw "gcloud failed (exit $exitCode): gcloud $($ArgsList -join ' ')`n$($out -join "`n")"
     }
     return ($out | Out-String).Trim()
 }
@@ -57,8 +74,17 @@ function Invoke-Gcloud {
 function Test-GcloudExists {
     param([string[]]$ArgsList)
     if ($DryRun) { return $false }
-    & gcloud @ArgsList *> $null
-    return ($LASTEXITCODE -eq 0)
+    $gcBin = Get-GcloudBinary
+    if (-not $gcBin) { return $false }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $gcBin @ArgsList *> $null
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return ($exitCode -eq 0)
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -66,13 +92,14 @@ Write-Host "  CauseCall -- Parameterized Google Cloud Run Deployment" -Foregroun
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Verify gcloud CLI and explicit ProjectId (never deploy implicitly)
-if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
+if (-not (Get-GcloudBinary)) {
     $GcloudDefaultBin = Join-Path $env:LOCALAPPDATA "Google\Cloud SDK\google-cloud-sdk\bin"
     if (Test-Path (Join-Path $GcloudDefaultBin "gcloud.cmd")) {
         $env:PATH = "$GcloudDefaultBin;$env:PATH"
     }
 }
-if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
+$GcBin = Get-GcloudBinary
+if (-not $GcBin) {
     Write-Error "gcloud CLI is not installed or not in PATH."
     exit 1
 }
@@ -82,20 +109,23 @@ if ([string]::IsNullOrWhiteSpace($ProjectId) -or $ProjectId -eq "(unset)") {
     exit 1
 }
 
-$ActiveAccount = (& gcloud auth list --filter="status:ACTIVE" --format="value(account)" 2>$null | Select-Object -First 1)
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$ActiveAccount = (& $GcBin auth list --filter="status:ACTIVE" --format="value(account)" 2>$null | Select-Object -First 1)
+$ConfiguredProject = (& $GcBin config get-value project 2>$null | Out-String).Trim()
+$ErrorActionPreference = $PrevEap
+
 if ([string]::IsNullOrWhiteSpace($ActiveAccount)) {
     Write-Error "No active gcloud account found. Run 'gcloud auth login' first."
     exit 1
 }
 
-$ConfiguredProject = (& gcloud config get-value project 2>$null | Out-String).Trim()
 if ($ConfiguredProject -and $ConfiguredProject -ne "(unset)" -and $ConfiguredProject -ne $ProjectId) {
     Write-Warning "Active gcloud config project is '$ConfiguredProject', deploying explicitly to '$ProjectId'."
 }
 
 if (-not $DryRun) {
-    & gcloud projects describe $ProjectId --format="value(projectId)" *> $null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Test-GcloudExists @("projects", "describe", $ProjectId, "--format=value(projectId)"))) {
         Write-Error "Unable to access GCP project '$ProjectId'. Check permissions and project ID."
         exit 1
     }
@@ -215,8 +245,12 @@ Invoke-Gcloud @(
 ) | Out-Null
 
 # 6. Capture current revisions for rollback reporting
-$PrevSandboxRev = (& gcloud run services describe $SandboxServiceName --platform managed --region $Region --project $ProjectId --format="value(status.latestReadyRevisionName)" 2>$null | Out-String).Trim()
-$PrevMainRev = (& gcloud run services describe $MainServiceName --platform managed --region $Region --project $ProjectId --format="value(status.latestReadyRevisionName)" 2>$null | Out-String).Trim()
+$PrevSandboxRev = if (Test-GcloudExists @("run", "services", "describe", $SandboxServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId)) {
+    Invoke-Gcloud @("run", "services", "describe", $SandboxServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId, "--format=value(status.latestReadyRevisionName)")
+} else { "" }
+$PrevMainRev = if (Test-GcloudExists @("run", "services", "describe", $MainServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId)) {
+    Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId, "--format=value(status.latestReadyRevisionName)")
+} else { "" }
 
 # 7. Build immutable SHA-tagged images remotely via Cloud Build (cloudbuild.yaml)
 $SandboxImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/causecall-sandbox:$GitSha"
@@ -317,6 +351,7 @@ $MainEnvList = @(
     "CAUSECALL_EXECUTION_MODE=live",
     "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
     "CAUSECALL_ALLOW_PAID_EVAL=false",
+    "CAUSECALL_MAX_EVAL_MODEL_CALLS=0",
     "STATE_BACKEND=firestore",
     "GOOGLE_GENAI_USE_VERTEXAI=true",
     "GOOGLE_CLOUD_PROJECT=$ProjectId",
