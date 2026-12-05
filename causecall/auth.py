@@ -172,11 +172,12 @@ def create_demo_session(
 ) -> tuple[DemoSessionInfo, str]:
     """Issue a bounded synthetic-tenant demo session and signed token."""
     configured_code = os.getenv("CAUSECALL_REVIEWER_ACCESS_CODE", "").strip()
-    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
     supplied_code = (req.access_code or "").strip()
     valid_code = bool(configured_code) and hmac.compare_digest(supplied_code, configured_code)
 
-    if req.mode == "reviewer" and ((is_local and not configured_code) or valid_code):
+    # Treat visitor and reviewer uniformly when CAUSECALL_REVIEWER_ACCESS_CODE is unset;
+    # keep mode == "guest" as explicit guest_readonly.
+    if req.mode in ("reviewer", "visitor") and (not configured_code or valid_code):
         role: str = "reviewer"
         scopes = [
             "incidents:read",
@@ -194,11 +195,17 @@ def create_demo_session(
         role = "guest_readonly"
         scopes = ["incidents:read", "sandbox:read", "operations:read", "mcp:read"]
 
-    ttl_seconds = max(300, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "7200")))
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "600")))
+    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
+    effective_idle = min(ttl_seconds, idle_seconds)
     turns_quota = max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40"))) if role == "reviewer" else 0
     voice_quota = max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "600"))) if role == "reviewer" else 0
+    tool_calls_limit = max(1, int(os.getenv("CAUSECALL_MAX_TOOL_CALLS", "30")))
+    verification_reserved = max(0, min(tool_calls_limit, int(os.getenv("CAUSECALL_VERIFICATION_CALLS_RESERVED", "5"))))
+    argon_limit = max(0, int(os.getenv("CAUSECALL_MAX_ARGON_CALLS", "2")))
 
-    clean_label = re.sub(r"[^a-zA-Z0-9_-]", "", req.reviewer_label or "reviewer")[:24] or "reviewer"
+    now = _utc_now()
+    clean_label = re.sub(r"[^a-zA-Z0-9_-]", "", req.reviewer_label or "visitor")[:24] or "visitor"
     session = DemoSessionInfo(
         session_id=f"ses-{secrets.token_hex(8)}",
         tenant_id=f"ten-{secrets.token_hex(6)}",
@@ -206,9 +213,17 @@ def create_demo_session(
         role=role,  # type: ignore[arg-type]
         scopes=scopes,
         csrf_token=secrets.token_urlsafe(24),
-        expires_at=(_utc_now() + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z"),
+        expires_at=(now + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z"),
+        idle_expires_at=(now + timedelta(seconds=effective_idle)).isoformat().replace("+00:00", "Z"),
         quota_turns_remaining=turns_quota,
         quota_voice_seconds_remaining=voice_quota,
+        tool_calls_used=0,
+        tool_calls_limit=tool_calls_limit,
+        verification_calls_reserved=verification_reserved,
+        argon_calls_used=0,
+        argon_calls_limit=argon_limit,
+        attachments_count=0,
+        attachments_total_bytes=0,
     )
     store.create_session(session)
     token = sign_session_token(session)
@@ -222,7 +237,7 @@ def set_session_cookie(
     request: Optional[Request] = None,
 ) -> None:
     """Attach signed HttpOnly SameSite=Lax cookie and token header to response."""
-    ttl_seconds = max(300, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "7200")))
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "600")))
     is_https = False
     if request is not None:
         forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
@@ -259,19 +274,35 @@ def _extract_token(request: Request) -> tuple[Optional[str], bool]:
 
 
 def authenticate_token(token: str, store: StateStore) -> DemoSessionInfo:
-    """Verify a raw signed session token against signature, expiry, and durable store."""
+    """Verify a raw signed session token against signature, expiry, idle expiry, and durable store."""
     claims = verify_session_token(token)
     session = store.get_session(str(claims["sid"]))
     if session is None:
         raise HTTPException(status_code=401, detail="Session not found or invalidated")
     if session.tenant_id != claims["tid"]:
         raise HTTPException(status_code=401, detail="Session tenant mismatch")
+    now = _utc_now()
     try:
         exp_dt = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
-        if exp_dt <= _utc_now():
+        if exp_dt <= now:
             raise HTTPException(status_code=401, detail="Session expired")
     except ValueError:
         raise HTTPException(status_code=401, detail="Invalid session expiration")
+    if session.idle_expires_at:
+        try:
+            idle_dt = datetime.fromisoformat(session.idle_expires_at.replace("Z", "+00:00"))
+            if idle_dt <= now:
+                raise HTTPException(status_code=401, detail="Session expired due to inactivity")
+        except ValueError:
+            raise HTTPException(status_code=401, detail="Invalid session idle expiration")
+        idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
+        new_idle_dt = min(exp_dt, now + timedelta(seconds=idle_seconds))
+        new_idle_iso = new_idle_dt.isoformat().replace("+00:00", "Z")
+        if hasattr(store, "touch_session"):
+            try:
+                session = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+            except Exception:
+                pass
     return session
 
 

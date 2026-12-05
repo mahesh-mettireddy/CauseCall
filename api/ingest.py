@@ -20,7 +20,7 @@ from causecall.auth import authenticate_request
 from causecall.store import get_state_store
 from engine.ingest import ALLOWED_EXTENSIONS, ingest_file
 
-logger = logging.getLogger("triagepilot.api.ingest")
+logger = logging.getLogger("causecall.api.ingest")
 
 router = APIRouter(prefix="/api/ingest", tags=["ingest"])
 
@@ -46,7 +46,7 @@ async def upload_attachment(
     """
     Parse and PII-scrub an uploaded file attachment.
 
-    Supported types: .pdf, .md, .txt, .log, .json, .csv (max 2 MB).
+    Supported types: .pdf, .md, .txt, .log, .json, .csv, .yaml, .yml, .xml, .py, .ts, .js, .sql (max 2 MB).
     Returns scrubbed content with PII masked — raw content never stored.
     """
     if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":

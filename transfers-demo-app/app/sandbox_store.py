@@ -206,6 +206,27 @@ def _state_scope(tenant_id: Optional[str]) -> str:
     return clean if clean else "default"
 
 
+def get_sandbox_state_backend() -> str:
+    """Return configured sandbox state backend ('sqlite' default, extensible to 'firestore')."""
+    return os.environ.get("SANDBOX_STATE_BACKEND", "sqlite").strip().lower() or "sqlite"
+
+
+_FIRESTORE_DB: Any = None
+
+
+def _get_firestore_db() -> Any:
+    global _FIRESTORE_DB
+    if _FIRESTORE_DB is not None:
+        return _FIRESTORE_DB
+    proj = (os.environ.get("FIRESTORE_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+    if not proj:
+        raise RuntimeError("FIRESTORE_PROJECT or GOOGLE_CLOUD_PROJECT must be set when SANDBOX_STATE_BACKEND=firestore")
+    from google.cloud import firestore  # type: ignore[import]
+
+    _FIRESTORE_DB = firestore.Client(project=proj)
+    return _FIRESTORE_DB
+
+
 def _expected_fee_minor(amount_minor: int, tier: str) -> int:
     from decimal import Decimal, ROUND_HALF_UP
 
@@ -227,10 +248,13 @@ def get_revision_info(
     bundle = _ARTIFACTS[target_id]
     runtime_sha, artifact_digest, files_meta = _compute_artifact_hashes(bundle)
     staged_op_id = get_last_staged_operation_id(db_path=db_path, tenant_id=tenant_id)
+    staged_mods = get_staged_modules(db_path=db_path, tenant_id=tenant_id)
     return {
         "artifact_id": target_id,
         "active_artifact_id": active_id,
         "staged_operation_id": staged_op_id,
+        "staged_modules": staged_mods,
+        "state_backend": get_sandbox_state_backend(),
         "tenant_scope": _state_scope(tenant_id),
         "runtime_sha": runtime_sha,
         "artifact_digest": artifact_digest,
@@ -309,9 +333,22 @@ def get_active_artifact_id(
     *,
     tenant_id: Optional[str] = None,
 ) -> str:
-    """Read or initialize active artifact ID in persistent SQLite sandbox_state (per tenant scope)."""
+    """Read or initialize active artifact ID in persistent SQLite/Firestore sandbox_state (per tenant scope)."""
+    scope = _state_scope(tenant_id)
+    if db_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        ref = db.collection("sandbox_state").document(scope)
+        snap = ref.get()
+        if snap.exists:
+            val = (snap.to_dict() or {}).get("active_artifact_id")
+            if val in _ARTIFACTS:
+                return str(val)
+        default_id = get_default_artifact()
+        ref.set({"active_artifact_id": default_id, "updated_at": _utc_now_iso()}, merge=True)
+        return default_id
+
     target_db = db_path or get_sqlite_path()
-    state_key = f"active_artifact_id:{_state_scope(tenant_id)}"
+    state_key = f"active_artifact_id:{scope}"
     with _STORE_LOCK:
         conn = _connect_sqlite(target_db)
         try:
@@ -344,8 +381,17 @@ def get_last_staged_operation_id(
     tenant_id: Optional[str] = None,
 ) -> Optional[str]:
     """Read the last staged operation_id for a tenant scope (or None)."""
+    scope = _state_scope(tenant_id)
+    if db_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        snap = db.collection("sandbox_state").document(scope).get()
+        if snap.exists:
+            op = (snap.to_dict() or {}).get("last_staged_operation_id")
+            return str(op) if op else None
+        return None
+
     target_db = db_path or get_sqlite_path()
-    op_key = f"last_staged_operation_id:{_state_scope(tenant_id)}"
+    op_key = f"last_staged_operation_id:{scope}"
     with _STORE_LOCK:
         conn = _connect_sqlite(target_db)
         try:
@@ -358,47 +404,129 @@ def get_last_staged_operation_id(
             conn.close()
 
 
+def get_staged_modules(
+    db_path: Optional[Path] = None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> Optional[list[str]]:
+    """Read explicitly approved staged module names for a tenant scope, or None when unpinned."""
+    scope = _state_scope(tenant_id)
+    if db_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        snap = db.collection("sandbox_state").document(scope).get()
+        if snap.exists:
+            mods = (snap.to_dict() or {}).get("staged_modules")
+            return list(mods) if isinstance(mods, list) else None
+        return None
+
+    target_db = db_path or get_sqlite_path()
+    mod_key = f"staged_modules:{scope}"
+    with _STORE_LOCK:
+        conn = _connect_sqlite(target_db)
+        try:
+            row = conn.execute(
+                "SELECT value FROM sandbox_state WHERE key = ?",
+                (mod_key,),
+            ).fetchone()
+            if row and row["value"]:
+                parsed = json.loads(row["value"])
+                return [str(x) for x in parsed] if isinstance(parsed, list) else None
+            return None
+        finally:
+            conn.close()
+
+
 def stage_artifact_in_store(
     artifact_id: str,
     operation_id: str,
     *,
     tenant_id: Optional[str] = None,
+    staged_modules: Optional[list[str]] = None,
+    artifact_digest: Optional[str] = None,
     db_path: Optional[Path] = None,
     logs_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Persistently switch active sandbox artifact in SQLite for a tenant scope and record audit log."""
+    """Persistently switch active sandbox artifact for a tenant scope and record audit log."""
     norm_id = artifact_id.strip().lower()
     if norm_id not in _ARTIFACTS:
         raise ValueError(f"Unsupported artifact_id '{artifact_id}'")
-    target_db = db_path or get_sqlite_path()
-    scope = _state_scope(tenant_id)
-    state_key = f"active_artifact_id:{scope}"
-    op_key = f"last_staged_operation_id:{scope}"
-    now_iso = _utc_now_iso()
 
-    with _STORE_LOCK:
-        conn = _connect_sqlite(target_db)
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            row = conn.execute(
-                "SELECT value FROM sandbox_state WHERE key = ?",
-                (state_key,),
-            ).fetchone()
-            previous = str(row["value"]) if row and row["value"] in _ARTIFACTS else get_default_artifact()
-            conn.execute(
-                "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
-                (state_key, norm_id, now_iso),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
-                (op_key, operation_id, now_iso),
-            )
-            conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.close()
+    clean_modules: Optional[list[str]] = None
+    if staged_modules is not None:
+        valid_names = set(_LOGICAL_FILE_MAP.keys())
+        clean_modules = sorted({Path(str(m).strip()).name for m in staged_modules if str(m).strip()})
+        unknown = [m for m in clean_modules if m not in valid_names]
+        if unknown:
+            raise ValueError(f"Unsupported staged_modules: {', '.join(unknown)}")
+        if artifact_digest and clean_modules and norm_id == "fixed":
+            _, _, files_meta = _compute_artifact_hashes(_ARTIFACTS[norm_id])
+            patch_digests = {
+                f"transfers-demo-app/{_LOGICAL_FILE_MAP[m]}": files_meta[_LOGICAL_FILE_MAP[m]]["sha256"]
+                for m in clean_modules
+                if _LOGICAL_FILE_MAP[m] in files_meta
+            }
+            expected_digest = hashlib.sha256(
+                json.dumps(patch_digests, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            ).hexdigest()
+            if artifact_digest.strip().lower() != expected_digest:
+                raise ValueError("Supplied artifact_digest does not match reviewed fixed modules")
+
+    scope = _state_scope(tenant_id)
+    now_iso = _utc_now_iso()
+    if db_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        ref = db.collection("sandbox_state").document(scope)
+        snap = ref.get()
+        previous = (
+            str((snap.to_dict() or {}).get("active_artifact_id"))
+            if snap.exists and (snap.to_dict() or {}).get("active_artifact_id") in _ARTIFACTS
+            else get_default_artifact()
+        )
+        ref.set(
+            {
+                "active_artifact_id": norm_id,
+                "last_staged_operation_id": operation_id,
+                "staged_modules": clean_modules,
+                "updated_at": now_iso,
+            },
+            merge=True,
+        )
+    else:
+        target_db = db_path or get_sqlite_path()
+        state_key = f"active_artifact_id:{scope}"
+        op_key = f"last_staged_operation_id:{scope}"
+        mod_key = f"staged_modules:{scope}"
+
+        with _STORE_LOCK:
+            conn = _connect_sqlite(target_db)
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT value FROM sandbox_state WHERE key = ?",
+                    (state_key,),
+                ).fetchone()
+                previous = str(row["value"]) if row and row["value"] in _ARTIFACTS else get_default_artifact()
+                conn.execute(
+                    "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
+                    (state_key, norm_id, now_iso),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
+                    (op_key, operation_id, now_iso),
+                )
+                if clean_modules is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sandbox_state(key, value, updated_at) VALUES (?, ?, ?)",
+                        (mod_key, json.dumps(clean_modules), now_iso),
+                    )
+                else:
+                    conn.execute("DELETE FROM sandbox_state WHERE key = ?", (mod_key,))
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
 
     runtime_sha, _, _ = _compute_artifact_hashes(_ARTIFACTS[norm_id])
     append_sandbox_log(
@@ -407,7 +535,7 @@ def stage_artifact_in_store(
         trace_id=f"stage-{operation_id}",
         message=(
             f"Staged sandbox artifact '{norm_id}' (previous='{previous}', "
-            f"runtime_sha={runtime_sha}, operation_id={operation_id})"
+            f"modules={clean_modules or 'all'}, runtime_sha={runtime_sha}, operation_id={operation_id})"
         ),
         artifact_id=norm_id,
         runtime_sha=runtime_sha,
@@ -418,6 +546,7 @@ def stage_artifact_in_store(
         "ok": True,
         "artifact_id": norm_id,
         "previous_artifact_id": previous,
+        "staged_modules": clean_modules,
         "runtime_sha": runtime_sha,
         "operation_id": operation_id,
         "tenant_scope": scope,
@@ -607,6 +736,18 @@ def execute_sandbox_transaction(
             )
 
     bundle = _ARTIFACTS[artifact_id]
+    bad_bundle = _ARTIFACTS["bad"]
+    staged_mods = (
+        get_staged_modules(db_path=target_db, tenant_id=req.tenant_id)
+        if force_artifact_id is None and artifact_id == "fixed"
+        else None
+    )
+
+    def _mod_for(filename: str, attr: str) -> Any:
+        if staged_mods is not None and len(staged_mods) > 0 and filename not in staged_mods:
+            return getattr(bad_bundle, attr)
+        return getattr(bundle, attr)
+
     runtime_sha, _, _ = _compute_artifact_hashes(bundle)
     clock_dt, clock_utc_iso, clock_ist_iso = resolve_clock(req.clock_case, req.clock_override_utc)
 
@@ -614,10 +755,15 @@ def execute_sandbox_transaction(
     trace_id = f"trace-{transfer_id}"
     now_iso = _utc_now_iso()
     amount_inr = round(req.amount_minor / 100.0, 2)
-    computed_fee_minor = bundle.calculator.calculate_transfer_fee_minor(req.amount_minor, tier=req.tier)
+    calc_mod = _mod_for("calculator.py", "calculator")
+    idem_mod = _mod_for("idempotency.py", "idempotency")
+    limit_mod = _mod_for("daily_limit.py", "daily_limit")
+    cutoff_mod = _mod_for("cutoff.py", "cutoff")
+    sms_mod = _mod_for("sms.py", "sms")
+    computed_fee_minor = calc_mod.calculate_transfer_fee_minor(req.amount_minor, tier=req.tier)
     computed_fee_inr = round(computed_fee_minor / 100.0, 2)
     sensitive_inputs = [req.sender_account, req.beneficiary_account]
-    extracted_key = bundle.idempotency.extract_idempotency_key(headers, key=req.idempotency_key)
+    extracted_key = idem_mod.extract_idempotency_key(headers, key=req.idempotency_key)
     scoped_idem_key = f"{_state_scope(req.tenant_id)}::{extracted_key}" if extracted_key else None
     log_ids: list[str] = []
 
@@ -677,21 +823,21 @@ def execute_sandbox_transaction(
                         raise
                     finally:
                         conn.close()
-            bundle.idempotency.check_idempotency_key(
+            idem_mod.check_idempotency_key(
                 headers,
                 key=req.idempotency_key,
                 processed_keys=existing_keys,
             )
 
         # 2. Daily Limit Check
-        bundle.daily_limit.check_daily_limit(amount_inr, current_daily_total=0.0)
+        limit_mod.check_daily_limit(amount_inr, current_daily_total=0.0)
 
         # 3. Same-Day / NEFT / RTGS Cutoff Check
         if req.transfer_type in ("same_day", "neft", "rtgs"):
-            bundle.cutoff.validate_transfer_cutoff(clock_dt)
+            cutoff_mod.validate_transfer_cutoff(clock_dt)
 
         # 4. SMS Notification
-        bundle.sms.send_sms_notification(
+        sms_mod.send_sms_notification(
             "[PHONE_REDACTED]",
             f"Debited INR {amount_inr:.2f} (fee INR {computed_fee_inr:.2f}) for {transfer_id}",
             trace_id=trace_id,
@@ -924,9 +1070,11 @@ def run_sandbox_regression(
         force_artifact_id="bad",
         persist=False,
     )
+    # Evaluate after_outcome against the tenant's CURRENTLY ACTIVE staged state
+    # (never blindly forcing artifact_id="fixed") so unstaged or wrongly staged state fails cleanly.
     after_res = execute_sandbox_transaction(
         after_input,
-        force_artifact_id=req.artifact_id,
+        force_artifact_id=None,
         persist=True,
         db_path=target_db,
         logs_path=logs_path,
@@ -943,7 +1091,7 @@ def run_sandbox_regression(
         or after_res.fee_minor == _expected_fee_minor(after_res.amount_minor, after_res.tier)
     )
     before_failed = (before_res.ok is False) or before_fee_anomaly
-    after_passed = (after_res.ok is True) and after_fee_ok
+    after_passed = (after_res.ok is True) and after_fee_ok and (after_res.artifact_id == req.artifact_id)
     same_input_verified = bool(before_failed and after_passed)
     passed = bool(pytest_passed and same_input_verified)
     return SandboxRegressionResult(

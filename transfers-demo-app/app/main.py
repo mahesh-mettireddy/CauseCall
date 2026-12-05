@@ -147,9 +147,14 @@ def run_regression_endpoint(req: SandboxRegressionRequest) -> SandboxRegressionR
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class _ExtendedArtifactStageRequest(ArtifactStageRequest):
+    staged_modules: Optional[list[str]] = None
+    artifact_digest: Optional[str] = None
+
+
 @app.post("/api/artifacts/stage")
 def stage_artifact_endpoint(
-    req: ArtifactStageRequest,
+    req: _ExtendedArtifactStageRequest,
     x_sandbox_secret: Optional[str] = Header(default=None, alias="X-Sandbox-Secret"),
 ) -> dict[str, Any]:
     """Persistently switch the active reviewed sandbox artifact."""
@@ -161,7 +166,13 @@ def stage_artifact_endpoint(
         if not x_sandbox_secret or not hmac.compare_digest(x_sandbox_secret, expected_secret):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Sandbox-Secret")
     try:
-        return stage_artifact_in_store(req.artifact_id, req.operation_id, tenant_id=req.tenant_id)
+        return stage_artifact_in_store(
+            req.artifact_id,
+            req.operation_id,
+            tenant_id=req.tenant_id,
+            staged_modules=req.staged_modules,
+            artifact_digest=req.artifact_digest,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
