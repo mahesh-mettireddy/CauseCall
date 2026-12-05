@@ -219,7 +219,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             <strong>Observable failure:</strong> Early-morning transfer stops with a window rejection instead of queuing or settling.
           </div>
           <div className="text-[11px] text-[var(--cc-text-muted)]">
-            <strong>Investigate:</strong> Window checks, UTC vs IST clock conversion, and runbook policy.
+            <strong>Investigate:</strong> Window checks, UTC vs IST clock conversion, and policy docs.
           </div>
         </button>
 
