@@ -472,39 +472,26 @@ CauseCall is verified using an automated, multi-tiered testing strategy:
 All verification outcomes are reported directly from executed test runs:
 
 - **Local Automated Test Suite**:
-  - `pytest -q --import-mode=importlib`: **324 passed, 0 failed, 0 skipped, 0 warnings** in `184.87s` (deterministic/mocked; `PYTEST_CURRENT_TEST` + `CAUSECALL_EVAL_MODE=1` enforce zero accidental paid API calls).
-  - Sandbox test suite (`transfers-demo-app`): **6 passed, 0 failed** in `1.92s` (verifying clock injection, `Decimal ROUND_HALF_UP`, active-state regression, and tenant-scoped logs).
+  - `pytest -q --import-mode=importlib`: **331 passed, 0 failed, 0 skipped** in `168.30s` (deterministic/mocked; `PYTEST_CURRENT_TEST` + `CAUSECALL_ALLOW_PAID_EVAL=false` + `CAUSECALL_MAX_EVAL_MODEL_CALLS=0` enforce zero accidental paid API calls).
+  - Sandbox test suite (`transfers-demo-app`): **8 passed, 0 failed** in `2.08s` (verifying clock injection, `Decimal ROUND_HALF_UP`, active-state regression, tenant-scoped logs, and Firestore `db_path=None` passthrough).
   - Security & reliability benchmarks (`evals/run_benchmarks.py`): **25/25 passed** (`PII Egress 8/8`, `SSRF Block 9/9`, `Telemetry/ROI Determinism 4/4`, `Deterministic Baseline & Failover 4/4`; offline executed assertions with `CAUSECALL_MAX_EVAL_MODEL_CALLS=0`).
 - **Bounded Live Vertex AI Evaluation (`evidence/live-vertex-eval.json`)**:
-  - Executed `S01` + `S11` matched 3-arm pipeline against `vertex_ai` (`project=causecall`, `location=global`, `gemini-4-hydrogen` & `gemini-4-argon`):
+  - Executed `S01` + `S11` matched 3-arm pipeline against `vertex_ai` (`project=causecall`, `location=global`, `gemini-4-hydrogen` & `gemini-4-argon`), preserved without reruns:
     - **Arm A (Hydrogen Routine Pass, budget capped at 8, no Argon escalation)**: `root_cause_hit_rate=0.5`, `false_conclusion_rate=0.5`, `citation_validity=0.967`, `avg_latency_ms=24518.53`, `avg_tokens=3521.0`, `avg_cost_usd=$0.000517`, `goldfish_invoked=false` (`S01` missed root cause under Hydrogen-only budget constraint).
     - **Arm B (Adaptive 3D Routing)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=65398.44`, `avg_tokens=2888.5`, `avg_cost_usd=$0.00353`, `goldfish_invoked=false`.
     - **Arm C (Adaptive + Conditional Goldfish)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=34266.63`, `avg_tokens=3428.5`, `avg_cost_usd=$0.003943`, `S01 goldfish=agreed`, `S11 goldfish=disputed` (`held_out_test_hit_rate=null`).
-- **Frontend Production Build (`cd ui; npm run build`)**: **PASS** (`tsc -b && vite build`, `1590` modules, `344.25 kB` JS, `48.25 kB` CSS, `8.22s`).
-- **Live Smoke Test Suite (`scripts/smoke_e2e.py`)**: **14/14 checks passed**:
-  - Main service `/healthz` and `/readyz` probes
-  - Sandbox service `/healthz` and `/api/sandbox/artifacts`
-  - A2A discovery manifest `/.well-known/agent.json` (`CauseCall Autonomous Incident Analyst`)
-  - Authentication and CSRF token enforcement
-  - Sandbox `early_morning_ist` failure reproduction (`CutoffExceededException`)
-  - Server-Sent Events (SSE) streaming with `Last-Event-ID` replay (`route_selected` emitted)
-  - Action proposal generation and hash computation
-  - Edit-invalidates-proposal security enforcement (`HTTP 409`)
-  - Single-use challenge approval with replay rejection (`HTTP 409`)
-  - Model Context Protocol (MCP) `initialize` and 9 `tools/list` tools plus unauth `401`
-- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **PASS** across all viewports (`1440x900` `1412ms`, `768x1024` `500ms`, `360x800` `786ms`), zero console/page errors, zero horizontal overflow, keyboard Tab navigation verified.
-- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`318` tracked files scanned, `9` allowlisted test canaries, `0` findings; MIT `LICENSE` and `NOTICE` preserved).
-- **External / Manual Verification Status**:
-  - **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` (15-case human protocol ready; automated WS/barge-in/non-mutation checks pass against mock Gemini Live client).
-  - **Container Build (`docker compose`)**: `BLOCKED` locally while Docker Desktop daemon is stopped (`docker compose config --quiet` passed syntax validation).
-  - **Google Cloud Deployment**: `NOT_DEPLOYED` in this release candidate preparation phase (`scripts/deploy_gcp.ps1` and `scripts/deploy_gcp.sh` validated syntactically without live execution).
-  - **External Write Tokens (`GITHUB_TOKEN`, `JIRA_*`)**: `NOT_CONFIGURED` in shell environment; providers fail closed until supplied.
+- **Live Public Production Deployment (`https://causecall-staging-vwwtwgefpa-el.a.run.app`, Revision `causecall-staging-00024-jr2`, Commit `761115b`)**:
+  - **Live E2E Smoke (`scripts/smoke_e2e.py --timeout 240`)**: **14/14 checks passed** (`healthz`/`readyz` with live `vertex_ai` & `gemini-3.8-live`, A2A discovery manifest, unauth `401`, isolated visitor session, `CutoffExceededException` reproduction, live Vertex AI turn `35834ms` + SSE live/replay, proposal edit/reject/approve + Firestore receipt, MCP `initialize` + 9 tools + `401` guard).
+  - **Live Playwright Browser QA (`scripts/run_browser_qa.py`)**: **PASS** across Desktop (`1440x900` `969ms`), Tablet (`768x1024` `687ms`), and Mobile (`360x800` `674ms`), `0` console/page errors, `0` horizontal overflow, keyboard Tab navigation verified, live sandbox UI execution verified.
+  - **Live Production Acceptance, Security & Quotas (`evidence/prod-acceptance-results.json`)**: Verified multi-tenant visitor isolation, attachment PII scrubbing, `403` visitor external write block, before/after `/verify` regression closure against Firestore sandbox state (`before_ok=false` -> `after_ok=true`), private GCS export (`gs://causecall-evidence-125491612693`), hardened `/docs`/`/redoc`/`/openapi.json` (`404`), `/api/eval/results` (`403`), private sandbox (`403`), live `gemini-3.8-live` status, and non-redeploy runtime quota tightening + kill switch.
+- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`325` tracked files scanned, `9` allowlisted test canaries, `0` findings; MIT `LICENSE` and `NOTICE` preserved).
+- **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` for human live microphone tests (`MVC-04..08`, `MVC-11..13`) on `https://causecall-staging-vwwtwgefpa-el.a.run.app` (automated WebSocket `gemini-3.8-live`, barge-in, durable voice leases, and non-mutating approval policy pass).
 
 ---
 
-## 19. Google Cloud Deployment Guide
+## 19. Google Cloud Deployment Guide & Runtime Controls
 
-CauseCall is designed for deployment on Google Cloud Run using fully automated, parameterized scripts.
+CauseCall is deployed live in Google Cloud Run (`asia-south1`, project `causecall`) with zero-login isolated visitor access on the public shell and strictly private IAM invocation on `causecall-sandbox-staging`.
 
 ```mermaid
 flowchart LR
@@ -513,15 +500,15 @@ flowchart LR
     end
 
     subgraph GCP ["Google Cloud Project (causecall)"]
-        subgraph CloudRun ["Cloud Run (us-central1)"]
-            Main["causecall (Public Shell)\n--allow-unauthenticated\nmin: 0, max: 1\nconcurrency: 5"]
-            Sandbox["causecall-sandbox (Private)\n--no-allow-unauthenticated\nmin: 0, max: 1"]
+        subgraph CloudRun ["Cloud Run (asia-south1)"]
+            Main["causecall-staging (Public Shell)\n--allow-unauthenticated\nmin: 0, max: 1\nconcurrency: 20"]
+            Sandbox["causecall-sandbox-staging (Private)\n--no-allow-unauthenticated\nmin: 0, max: 1"]
         end
 
         subgraph Managed ["Managed Services"]
-            FS[("Firestore Native\nDatabase: (default)\nLocation: nam5")]
-            SM["Secret Manager\n(API Keys & Tokens)"]
-            GCS[("Cloud Storage\nEvidence Bucket")]
+            FS[("Firestore Native\nDatabase: (default)\nLocation: asia-south1")]
+            SM["Secret Manager\n(Session & Sandbox Secrets)"]
+            GCS[("Cloud Storage\nPrivate Evidence Bucket")]
             VERTEX["Vertex AI\nLocation: global / asia-south1"]
             AR["Artifact Registry\nDocker Repo: causecall"]
         end
@@ -535,37 +522,56 @@ flowchart LR
     Main --> VERTEX
 ```
 
+### Live Endpoints & Provenance (`761115b`)
+- **Public Shell URL**: `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`causecall-staging-00024-jr2`)
+- **Private Sandbox URL**: `https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app` (`causecall-sandbox-staging-00008-hcb`, `--no-allow-unauthenticated`)
+- **Cloud Build & CI**: Cloud Build `74fff5f7-e6f3-4282-90f9-d41308a03793` (`SUCCESS`); GitHub CI Run `47549962873` (`success`)
+
 ### Deployment Commands
 
 #### Option A: PowerShell (Windows)
 ```powershell
 ./scripts/deploy_gcp.ps1 `
     -ProjectId "causecall" `
-    -Region "us-central1" `
+    -Region "asia-south1" `
     -CloudLocation "global" `
     -LiveLocation "asia-south1" `
-    -CreateFirestoreIfMissing
+    -EvidenceBucket "causecall-evidence-125491612693" `
+    -AllowUnauthenticated `
+    -SkipApiEnable
 ```
 
 #### Option B: Bash (Linux / macOS)
 ```bash
 ./scripts/deploy_gcp.sh \
     --project-id "causecall" \
-    --region "us-central1" \
+    --region "asia-south1" \
     --create-firestore
 ```
 
-### Production Guardrails & Cost Controls
-- **Zero-Instance Scale to Zero**: Both services configure `--min-instances=0` to ensure zero idle compute costs when inactive.
-- **Concurrency & Instance Caps**: Both Cloud Run services pin `--max-instances=1` (main concurrency `5`) to protect in-process registries and bound request costs.
-- **Demo Quotas**: Hard session limits prevent runaway API consumption (`DEMO_QUOTA_TURNS=40`, `DEMO_QUOTA_VOICE_SECONDS=600`).
-- **Emergency Stop**:
+### Runtime Quota Controls & Emergency Operations (Zero Redeploy)
+All 10 consumption limits reside in Firestore `config/runtime_quotas` (see `docs/PUBLIC_RELEASE.md`) and take effect immediately across Cloud Run while preserving consumption history and audit receipts:
+
+```powershell
+# Inspect active quotas & daily usage counters
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall show
+
+# Switch dynamically between generous testing/demo allowances and sustainable production limits
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset testing
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset sustainable
+
+# Emergency software kill switch (immediately blocks active sessions, WebSockets & AI calls with HTTP 503/1008)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset lockdown
+```
+
+- **Zero-Instance Scale to Zero**: Both services configure `--min-instances=0` to ensure zero idle compute cost when inactive.
+- **Emergency Hard Stop (Zero Instances)**:
   ```bash
-  gcloud run services update causecall --max-instances=0 --region us-central1 --project causecall
+  gcloud run services update causecall-staging --max-instances=0 --region asia-south1 --project causecall
   ```
 - **Instant Rollback**:
   ```bash
-  gcloud run services update-traffic causecall --to-revisions PREVIOUS_REVISION=100 --region us-central1 --project causecall
+  gcloud run services update-traffic causecall-staging --to-revisions PREVIOUS_REVISION=100 --region asia-south1 --project causecall
   ```
 
 ---

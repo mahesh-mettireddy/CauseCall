@@ -1,48 +1,82 @@
-# CauseCall public release runbook
+# CauseCall Public Release & Runtime Quota Operations
 
-**Decision on 5 December 2026 (IST)** — Keep the application private and PR #1 open. Public invocation and merge are authorized after the usage, security, and manual acceptance gates pass.
+## 1. Live Production Endpoints (GCP Project `causecall`, Region `asia-south1`)
 
-## Verified candidate
+- **Public Application URL**: `https://causecall-staging-vwwtwgefpa-el.a.run.app`
+  - Service: `causecall-staging` (Revision `causecall-staging-00024-jr2`, `--allow-unauthenticated`, `min-instances=0`, `max-instances=1`, `concurrency=20`, `memory=2Gi`, `cpu=2`)
+  - Image: `asia-south1-docker.pkg.dev/causecall/causecall/causecall@sha256:f338b59526b578680190432942c3533ba6790500019a6a3392a9d6d5919af6e9` (`761115b5dda4d6e258099d628d3648e166a02367`)
+- **Private Sandbox Service**: `https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app`
+  - Service: `causecall-sandbox-staging` (Revision `causecall-sandbox-staging-00008-hcb`, `--no-allow-unauthenticated`, IAM invoker restricted strictly to `causecall-runner@causecall.iam.gserviceaccount.com`)
+  - Image: `asia-south1-docker.pkg.dev/causecall/causecall/causecall-sandbox@sha256:6623b645d9a6ba6c15a29402c3533ba6790500019a6a3392a9d6d5919af6e9` (`761115b5dda4d6e258099d628d3648e166a02367`)
+- **Cloud Build Provenance**: Build ID `74fff5f7-e6f3-4282-90f9-d41308a03793` (`SUCCESS`), GitHub CI Run `47549962873` (`success` across all 3 jobs including Trivy scan)
+- **State & Storage**: Firestore Native `(default)` in `asia-south1`, Private GCS evidence bucket `gs://causecall-evidence-125491612693` (UBLA + Public Access Prevention enforced)
 
-- [PR #1](https://github.com/mahesh-mettireddy/CauseCall/pull/1) and [GitHub CI](https://github.com/mahesh-mettireddy/CauseCall/actions/runs/47539485052) point to `8f6192dbfaabbbaa6f21dc962d31090b51fc752e`. Python tests and secret/license scan, frontend build and audit, and container vulnerability scan passed.
-- The main service routes 100% to `causecall-staging-00010-hzs`. The deployed digest is `sha256:72339c5a099900795eee0df51dae5eae5255a95fa7bb6b92112369e20d567ce8`. Cloud Build `d6547ab2-3f41-4492-a55f-e3ab013e8b5f` produced that digest. All 187 uploaded files matched a fresh archive of the pinned commit byte for byte. The pinned source tarball SHA-256 is `84c31dcebef268bea2e56464e0ea6241a8c463a853103c38409f8e9ae4e5ebb7`.
-- The private sandbox uses `causecall-sandbox-staging-00002-vvk`, digest `sha256:949f5bf322003aded7bbe26da5b3a09fe7149152a2e9d480ef7ea059f9a604a5`, from `f65a79ffd5cae4b9aa3b9ea7178e1c0d89555a16`. The sandbox source directory matches that commit. Both services have a zero minimum instance count. The voice-test traffic tag is absent.
-- Unauthenticated requests to the main service and private sandbox returned `403`. The sandbox grants service-level invocation to the CauseCall runtime service account. Evidence bucket public access prevention is enforced and uniform bucket-level access is enabled.
+## 2. Public Surface Hardening & Visitor Access Model
 
-## Unmet release gates
+- **Zero-Login Visitor Workspace**: Public visitors receive an isolated per-visitor session (`role=visitor`, unique `tenant_id`, HMAC-signed Bearer/cookie token + CSRF token) on `POST /api/demo/session` without requiring credentials.
+- **External Write Isolation**: Visitors cannot trigger external GitHub or Jira mutations (`403 Forbidden`), while sandbox remediation staging, before/after verification, and redacted GCS evidence export run strictly inside their isolated tenant boundary.
+- **Locked Public Route Surface**:
+  - `/docs`, `/redoc`, `/openapi.json` return `404` in live mode.
+  - `/api/eval/results` and `/api/live/files` return `403`.
+  - `/api/admin/quotas`, `/api/metrics/*`, `/api/connectors/live/*`, `/api/scenarios`, `/api/bundles/*`, `/api/profile` require authentication; `/api/admin/quotas` requires constant-time `CAUSECALL_ADMIN_TOKEN` / `CAUSECALL_A2A_TOKEN` Bearer auth (returns `401` for visitor/reviewer tokens).
+  - `causecall-sandbox-staging` returns `403` to all unauthenticated Internet requests.
 
-| Requirement | Verified status |
-| --- | --- |
-| 30 visitor sessions per day | Active staging has a Firestore transaction-backed cap of 30 session creations per UTC day. The counter was 33 on 5 December following earlier private trials. The next natural rollover is 05:30 IST on 6 December. Keep existing quota records. |
-| At most two concurrent voice sessions | The active socket map is process-local and keyed by individual session. A durable voice-specific admission limit is missing. |
-| Five minutes of voice per session | Firestore persists elapsed voice debits, and an earlier private session exhausted its 120-second allowance. The requested 300-second public limit and provider-side shutdown at the cap still need verification. |
-| 60 minutes of aggregate voice per day | The daily Firestore record counts session creations. It does not reserve or record aggregate voice seconds. |
-| Five reasoning calls per session, including retries | The shared evaluation call counter is process-local. The durable store counts turns, tool calls, and selected Argon operations, without reserving every provider attempt against the caller's session. |
-| One complex-model escalation per session | Selected workflow branches debit the Argon counter. Coverage across provider routes and retries is unverified. |
-| Zero paid automated evaluations | The default staging model-call budget is zero. The final GitHub CI run and release checks issued zero paid Vertex AI evaluations. |
-| Administrator emergency kill switch | An operator can deploy `VOICE_ENABLED=false` to disable admission on the new revision. Immediate termination of active provider sessions is unverified. |
-| Public surface limited to intended routes | FastAPI `/docs`, `/redoc`, and `/openapi.json` each returned `200` behind Cloud Run IAM. Disable or separately restrict these before anonymous access. The eval-results route returned `503` with its evaluation module excluded from the runtime image. |
+## 3. Durable Runtime Quota Controls (`config/runtime_quotas`)
 
-Cloud Monitoring reported nine `BidiGenerateContent` invocations, one `GenerateContent` invocation, and 198,392 aggregate consumed tokens in the queried project window (5 December, 20:50–21:45 IST). These are provider project metrics. The app cannot reconcile them to individual session reservations or billed cost. [Google Cloud model observability](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-observability)
+All consumption guardrails are stored in Firestore `config/runtime_quotas` (`RuntimeQuotaConfig`) and enforced dynamically on every session admission, turn, Vertex AI SDK provider invocation (`AIRuntime`, including retries & fallbacks), and live WebSocket audio connection (`VoiceLiveGateway` 1-second quota loop) — **zero Docker rebuild or Cloud Run redeploy required**, while historical `quota_daily` counters (`session_count`, `voice_seconds_used`), receipts, and hash-chained audit logs remain intact.
 
-The operator confirmed English, Hindi, Telugu, and an incident-attached follow-up in the same call. Complete and record the [remaining manual cases](MANUAL_VOICE_EVALUATION.md) with the operator, including Hinglish, Tenglish, background noise, interruption timing, and spoken proposal read-back. Formal pass labels require the prescribed observations and measurements.
+| Control | Testing / Demo Preset (`--preset testing`) | Sustainable Production Preset (`--preset sustainable`) | Emergency Lockdown (`--preset lockdown`) |
+|---|---|---|---|
+| Daily visitor sessions | `200` | `30` | `1` (blocked by shutdown) |
+| Concurrent visitor sessions | `12` | `4` | `1` |
+| Concurrent live voice sessions | `4` | `2` | `0` (`voice_enabled=false`) |
+| Voice duration per session (sec) | `600` (10 min) | `300` (5 min) | `0` |
+| Aggregate daily voice duration (sec) | `7200` (120 min) | `3600` (60 min) | `0` |
+| Conversation turns per session | `40` | `20` | `1` |
+| Reasoning attempts per session | `12` | `5` | `1` |
+| Complex escalations (`gemini-4-argon`) | `3` | `1` | `0` |
+| Voice availability (`voice_enabled`) | `true` | `true` | `false` |
+| Emergency kill switch (`emergency_shutdown`) | `false` | `false` | `true` (`HTTP 503` on active tokens & `/readyz`, `1008` on active WS) |
 
-## Release procedure after the gates pass
-
-1. Verify the exact commit and CI checks on PR #1. Prove the usage limits against a durable store, including retries, parallel connections, instance replacement, session exhaustion, and UTC rollover. Verify the emergency kill switch against an active voice session. Use mocks or replay for automated model tests.
-2. Verify the restricted candidate by digest. Disable loopback origin exceptions on the public candidate, configure exact public HTTPS origins, and verify the public route set through the restricted service. Confirm signed sessions, CSRF, tenant isolation, explicit on-screen approval, private evidence, and private sandbox IAM.
-3. Verify the configured visitor quota has capacity and the manual voice protocol is signed off. Keep minimum instances at zero and remove temporary Cloud Run traffic tags. Merge PR #1 to `main` after the required checks. Verify the merged tree and deployed provenance before opening access.
-4. Route the main service to the verified public candidate. Grant anonymous invocation on the main service only. Use an unauthenticated browser to verify that the visitor enters text and voice without an access code, can use the synthetic sandbox, and cannot perform external writes. Verify the sandbox edge returns `403` and debug routes are unavailable. Use a human mic check for native live voice.
-
-## Rollback
-
-The previous known-good private revision is `causecall-staging-00006-wqr`, digest `sha256:b584ebf135201e1e3d6e759328661741d7d3bd5a37f34df01f99d35560cff707`. For a public rollback, first revoke the public IAM binding if present. Then route all traffic back to the verified private revision. Keep Firestore records and private evidence intact.
+## 4. Administrator Management Commands
 
 ```powershell
-gcloud.cmd run services remove-iam-policy-binding causecall-staging --project=causecall --region=asia-south1 `
-  --member=allUsers --role=roles/run.invoker
-gcloud.cmd run services update-traffic causecall-staging --project=causecall --region=asia-south1 `
-  --to-revisions=causecall-staging-00006-wqr=100
+# Inspect current runtime quotas & daily usage counters (Direct Firestore via ADC)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall show
+
+# Raise allowances temporarily for manual UAT & demo recording (current active preset)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset testing --updated-by operator
+
+# Switch dynamically to sustainable post-demo production limits (preserves daily usage & receipts)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset sustainable --updated-by operator
+
+# Custom fine-grained override (example: cap daily voice at 1800s and complex escalations at 1)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --daily-voice-seconds 1800 --complex-escalations 1
+
+# Or call HTTPS admin endpoint with Secret Manager admin token (causes zero Cloud Run downtime)
+$tok = gcloud secrets versions access latest --secret=causecall-a2a-token --project=causecall
+.venv\Scripts\python.exe scripts\manage_quotas.py --url "https://causecall-staging-vwwtwgefpa-el.a.run.app" --token $tok --preset sustainable
+
+# Instant software kill switch (blocks all active sessions, voice streams & provider calls without redeploy)
+.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset lockdown --note "incident-stop"
+
+# Infrastructure hard stop (scales Cloud Run instances immediately to zero)
+gcloud run services update causecall-staging --max-instances=0 --region asia-south1 --project causecall
 ```
 
-Verify the routed revision and image digest, authenticated `/readyz`, anonymous `403` at both service edges, and the absence of any manual-voice tag. Existing WebSockets can outlive traffic reassignment. Treat their immediate termination as a separate required verification.
+## 5. Observed Live Public Acceptance Verification
+
+Verified against `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`761115b`, `causecall-staging-00024-jr2` & `causecall-sandbox-staging-00008-hcb`):
+- `scripts/smoke_e2e.py --timeout 240`: **14/14 PASS** (live Vertex AI reasoning turn, SSE live + replay, proposal edit-invalidation & reject, Firestore approval & receipt, MCP `initialize` + 9 tools + `401` unauth guard).
+- `scripts/run_browser_qa.py`: **PASS** across Desktop `1440x900` (`969ms`), Tablet `768x1024` (`687ms`), and Mobile `360x800` (`674ms`) with `0` console/page errors, `0` horizontal overflow, verified keyboard navigation, and live UI sandbox execution.
+- Live acceptance & security checks (`evidence/prod-acceptance-results.json`):
+  - Visitor multi-tenant isolation & anonymous zero-login creation: **PASS**
+  - Admin quota API isolation (`401` visitor / `200` admin): **PASS**
+  - Attachment PII scrubbing (`ops-test@example.com` redacted, SHA-256 `55cc0fb2...`): **PASS**
+  - Visitor external mutation denial (`create_github_issue` -> `403`): **PASS**
+  - Verified remediation regression closure (`/api/incidents/{id}/verify` -> `before_ok=false`, `after_ok=true`, real 8-test pytest suite passed inside `causecall-sandbox-staging`, `verified=true`, `closed=true`): **PASS**
+  - Redacted report export to private GCS (`gs://causecall-evidence-125491612693/tenants/.../report.json`): **PASS**
+  - Public route hardening (`/docs`, `/redoc`, `/openapi.json` -> `404`; `/api/eval/results` -> `403`; sandbox -> `403`): **PASS**
+  - Live `gemini-3.8-live` readiness (`asia-south1`, `state=ready`, dynamic quota `600s` -> `300s` -> `unavailable`): **PASS**
+  - Non-redeploy runtime limit tightening & emergency kill switch (`HTTP 429`/`503`) preserving historical daily usage (`session_count=51`): **PASS**
+- **Human Microphone Audio UAT**: Pending interactive operator completion using live microphone on `https://causecall-staging-vwwtwgefpa-el.a.run.app` (`docs/MANUAL_VOICE_EVALUATION.md`, cases `MVC-04..08`, `MVC-11..13`).

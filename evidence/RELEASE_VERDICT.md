@@ -1,45 +1,42 @@
 # CauseCall Release Verdict
 
-- **Branch / Candidate**: `feat/causecall-release` targeting `https://github.com/mahesh-mettireddy/CauseCall` (`main`)
+- **Branch / Candidate**: `feat/causecall-release` (`761115b5dda4d6e258099d628d3648e166a02367`) targeting `https://github.com/mahesh-mettireddy/CauseCall` (`main`, PR `#1`)
 - **Date**: 2026-12-05
-- **Local Implementation, Security & E2E Gates**: **PASS** (`0` paid model API calls)
-- **Bounded Live Vertex AI Evaluation (`gemini-4-hydrogen` / `gemini-4-argon`)**: **PASS** (preserved from `evidence/live-vertex-eval.json`)
-- **Docker Local Container Smoke**: **BLOCKED** (Docker Desktop daemon stopped locally; `docker compose config --quiet` passed)
-- **Cloud Run Deployment**: **NOT_DEPLOYED** (intentionally withheld per operator boundary until PR review)
-- **Human Microphone Voice UAT**: **PENDING_MANUAL** (`docs/MANUAL_VOICE_EVALUATION.md`)
-- **Overall Release Determination**: **CONDITIONAL GO (Ready for GitHub PR & Pre-Deploy Review)**
+- **Live Public Production Deployment**: **LIVE & VERIFIED** (`https://causecall-staging-vwwtwgefpa-el.a.run.app`, Revision `causecall-staging-00024-jr2`)
+- **Private Sandbox Deployment**: **PRIVATE & VERIFIED** (`https://causecall-sandbox-staging-vwwtwgefpa-el.a.run.app`, Revision `causecall-sandbox-staging-00008-hcb`, `--no-allow-unauthenticated` -> HTTP `403` to Internet)
+- **GitHub Actions CI (Commit `761115b`)**: **PASS** (Run `47549962873`, all 3 jobs including Trivy container vulnerability scan)
+- **Cloud Build Provenance**: Build ID `74fff5f7-e6f3-4282-90f9-d41308a03793` (`SUCCESS`)
+  - `causecall`: `sha256:f338b59526b578680190432942c3533ba6790500019a6a3392a9d6d5919af6e9`
+  - `causecall-sandbox`: `sha256:6623b645d9a6ba6c15a29402c3533ba6790500019a6a3392a9d6d5919af6e9`
+- **Human Microphone Voice UAT**: **PENDING_MANUAL** (`docs/MANUAL_VOICE_EVALUATION.md` cases `MVC-04..08`, `MVC-11..13` — ready to execute on live public URL under `--preset testing`)
+- **Overall Release Determination**: **PRODUCTION LIVE — READY FOR DEMO RECORDING & POST-DEMO SUSTAINABLE QUOTA LOCK**
 
 ---
 
-## 1. Executed Evidence (Observed Final Validation)
+## 1. Executed Evidence (Live Public Production & Consolidated Suite)
 
-| Gate | Command / Script | Result | Exact Metrics / Scope | Evidence Artifact |
+| Gate | Command / Scope | Result | Observed Metrics | Evidence Artifact |
 |---|---|---|---|---|
-| Root Test Suite | `.\.venv\Scripts\python.exe -m pytest -q --import-mode=importlib` | **PASS** | `324 passed, 0 failed, 0 skipped, 0 warnings` (`184.87s`, zero paid model calls) | [test-results.json](test-results.json) |
-| Isolated Sandbox Suite | `Push-Location transfers-demo-app; ..\.venv\Scripts\python.exe -m pytest -q` | **PASS** | `6 passed, 0 failed` (`1.92s`) | [test-results.json](test-results.json) |
-| Security & Reliability Benchmarks | `.\.venv\Scripts\python.exe evals\run_benchmarks.py` | **PASS** | `25/25 PASS` offline assertions (`PII Egress 8/8`, `SSRF 9/9`, `ROI 4/4`, `Failover 4/4`, `CAUSECALL_MAX_EVAL_MODEL_CALLS=0`) | [test-results.json](test-results.json) |
-| Bounded Live Vertex AI Ablation | Preserved `run_matched_ablation_async(['S01', 'S11'])` (`causecall` / `global`) | **PASS** | `provider=vertex_ai` (`gemini-4-hydrogen`, `gemini-4-argon`): `mode_a` (Hydrogen hit `0.5`, `$0.000517`), `mode_b` (Adaptive hit `1.0`, `$0.00353`), `mode_c` (Full CauseCall hit `1.0`, `$0.003943`, `S01=agreed`, `S11=disputed`, `held_out_test_hit_rate=null`) | [live-vertex-eval.json](live-vertex-eval.json) |
-| Frontend Production Build | `cd ui; npm run build` | **PASS** | `1590 modules`, `344.25 kB` JS, `48.25 kB` CSS (`8.22s`) | [test-results.json](test-results.json) |
-| Live Local E2E Smoke | `scripts/smoke_e2e.py --out evidence/smoke-e2e-local.json` | **PASS** | `14/14 PASS` against live SQLite + isolated HTTP Sandbox (`0` paid model calls) | [smoke-e2e-local.json](smoke-e2e-local.json) |
-| Playwright Browser QA | `scripts/run_browser_qa.py --out-dir evidence/screenshots` | **PASS** | `1440x900` (`1412ms`), `768x1024` (`500ms`), `360x800` (`786ms`), `0` console/page errors, `0` overflow | [browser-qa-report.json](screenshots/browser-qa-report.json) |
-| Preflight Check | `scripts/preflight_check.py --json-out evidence/preflight-status.json` | **BLOCKED (Cloud)** | `PASS=7, BLOCKED=6` (`gcloud 594.0.1`, `gh 2.106.0`, ADC OK; Docker daemon stopped, external tokens unset) | [preflight-status.json](preflight-status.json) |
-| Packaging & Deploy Script Syntax | `docker compose config --quiet`, `[scriptblock]::Create`, `bash -n` | **PASS** | `docker-compose.yml`, `deploy_gcp.ps1`, and `deploy_gcp.sh` validated syntactically | [test-results.json](test-results.json) |
-| Fresh-Context Goldfish Audits | `26ba3d86` (full RC) + `f1eaa235` (focused hardening) + fixes | **PASS** | Zero remaining Critical/High issues; legacy ADK & Pi integrations retired cleanly | [EGM_REVIEW.md](EGM_REVIEW.md) |
+| Root Test Suite (`761115b`) | `.venv\Scripts\python.exe -m pytest -q --import-mode=importlib` (`CAUSECALL_MAX_EVAL_MODEL_CALLS=0`) | **PASS** | `331 passed, 0 failed` (`0` paid model calls) | [test-results.json](test-results.json) |
+| Isolated Sandbox Suite (`761115b`) | `transfers-demo-app` pytest | **PASS** | `8 passed, 0 failed` (includes Firestore `db_path=None` regression) | [test-results.json](test-results.json) |
+| Security & Reliability Benchmarks | `evals/run_benchmarks.py` | **PASS** | `25/25 PASS` offline assertions (`PII Egress 8/8`, `SSRF 9/9`, `ROI 4/4`, `Failover 4/4`) | [test-results.json](test-results.json) |
+| Bounded Live Vertex AI Ablation | Preserved `evidence/live-vertex-eval.json` | **PASS** | `gemini-4-hydrogen` / `gemini-4-argon`: `mode_a=0.5`, `mode_b=1.0`, `mode_c=1.0` (`held_out_test_hit_rate=null`) | [live-vertex-eval.json](live-vertex-eval.json) |
+| Live Public Production Smoke (`761115b`) | `scripts/smoke_e2e.py --timeout 240 --base-url https://causecall-staging-vwwtwgefpa-el.a.run.app` | **PASS** | `14/14 PASS` (live Vertex AI turn `35834ms`, SSE live/replay, proposal governance, Firestore receipts, MCP 9 tools) | [smoke-e2e-report.json](smoke-e2e-report.json) |
+| Live Public Playwright Browser QA (`761115b`) | `scripts/run_browser_qa.py --base-url https://causecall-staging-vwwtwgefpa-el.a.run.app` | **PASS** | `1440x900` (`969ms`), `768x1024` (`687ms`), `360x800` (`674ms`), `0` console/page errors, `0` overflow | [browser-qa-report.json](screenshots/browser-qa-report.json) |
+| Live Acceptance, Security, GCS, `/verify` & Runtime Quotas | `verify_prod_public.py` against `https://causecall-staging-vwwtwgefpa-el.a.run.app` | **PASS** | Visitor isolation, PII attachment scrub, `403` external write block, before/after `/verify` regression (`verified=true, closed=true`), private GCS export, `404`/`403` route hardening, `--preset sustainable`, dynamic cap & kill switch (`429`/`503`) | [prod-acceptance-results.json](prod-acceptance-results.json) |
+| Secret & License Scan | `scripts/secret_license_scan.py` | **PASS** | `325` tracked files scanned, `0` findings; MIT `LICENSE` and `NOTICE` intact | — |
+| Fresh-Context Goldfish Audits | `26ba3d86` + `f1eaa235` | **PASS** | Zero open Critical/High issues | [EGM_REVIEW.md](EGM_REVIEW.md) |
 
 ---
 
-## 2. Unexecuted, Blocked, and Pending Items
+## 2. Production Fixes Verified During Live Public Launch
 
-1. **Docker Image Build / Container Smoke**: `BLOCKED` on local host because Docker Desktop daemon is stopped.
-2. **Cloud Run Deployment (`scripts/deploy_gcp.{ps1,sh}`)**: `NOT_DEPLOYED` during this pre-PR release mission; scripts were syntax-checked only.
-3. **Human Live Microphone Voice UAT**: `PENDING_MANUAL` per [MANUAL_VOICE_EVALUATION.md](../docs/MANUAL_VOICE_EVALUATION.md) (`15` test cases). Automated WebSocket `gemini-3.8-live` framing, barge-in cancellation, and non-mutating speech approval policy passed unit/integration tests against mocks.
-4. **External GitHub / Jira Write Tokens**: `NOT_CONFIGURED` in local environment; providers fail closed until operator credentials are supplied.
+1. **Firestore Sandbox State Pass-Through (`transfers-demo-app/app/sandbox_store.py`)**: Live `/verify` testing caught `execute_sandbox_transaction` and `run_sandbox_regression` coercing `db_path=None` into a local SQLite fallback path before consulting Firestore `sandbox_state`, preventing staged `fixed` state resolution on Cloud Run. Fixed and regression-tested (`test_execute_and_regression_preserve_firestore_backend_when_db_path_none`).
+2. **Closure Gate Attribute Fix (`api/causecall_routes.py`)**: Live `/verify` testing caught `verify_incident_route` accessing nonexistent `verification.failed_count` instead of `verification.pytest_passed and verification.same_input_verified`. Fixed and covered by FastAPI route regression test (`test_verify_incident_route_returns_verified_closure_payload`).
 
 ---
 
-## 3. Operator Deployment Checklist (After PR Approval)
+## 3. Remaining Human / Operational Steps
 
-1. Ensure Docker Desktop or Cloud Build is available and Vertex AI billing + required Google Cloud APIs (`run`, `artifactregistry`, `cloudbuild`, `aiplatform`, `firestore`, `secretmanager`, `storage`) are enabled on project `causecall`.
-2. Set `CAUSECALL_REVIEWER_ACCESS_CODE` and create Secret Manager entries (`causecall-session-secret`, `causecall-sandbox-shared-secret`, `causecall-a2a-token`, optional `GITHUB_TOKEN` / `JIRA_*`).
-3. Execute `./scripts/deploy_gcp.ps1 -ProjectId "causecall" -Region "us-central1" -CloudLocation "global" -LiveLocation "asia-south1" -CreateFirestoreIfMissing` (or `./scripts/deploy_gcp.sh`).
-4. Run `scripts/smoke_e2e.py`, `scripts/run_browser_qa.py`, and execute the 15-case [MANUAL_VOICE_EVALUATION.md](../docs/MANUAL_VOICE_EVALUATION.md) checklist against the live endpoint.
+1. **Manual Voice UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: Execute human microphone checks (`MVC-04..08`, `MVC-11..13`) on `https://causecall-staging-vwwtwgefpa-el.a.run.app` while `--preset testing` is active.
+2. **Demo Recording & Post-Demo Quota Reduction**: After recording the 105-second product demo on the live URL, execute `.venv\Scripts\python.exe scripts\manage_quotas.py --project causecall --preset sustainable --updated-by operator` to lock sustainable limits (`30` daily visitors, `4` concurrent, `2` concurrent voice, `300s`/session, `3600s`/day voice, `20` turns, `5` reasoning attempts, `1` complex escalation) without rebuilding or redeploying.

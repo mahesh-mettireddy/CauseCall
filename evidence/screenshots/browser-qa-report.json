@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T17:19:50.249456+00:00",
+  "timestamp_utc": "2026-12-05T18:01:05.622225+00:00",
   "base_url": "https://causecall-staging-vwwtwgefpa-el.a.run.app",
   "out_dir": "evidence\\screenshots",
   "status": "PASS",
@@ -8,7 +8,7 @@
     {
       "viewport": "1440x900",
       "status": "PASS",
-      "shell_load_ms": 1195,
+      "shell_load_ms": 969,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -61,7 +61,7 @@
     {
       "viewport": "768x1024",
       "status": "PASS",
-      "shell_load_ms": 1144,
+      "shell_load_ms": 687,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -110,7 +110,7 @@
     {
       "viewport": "360x800",
       "status": "PASS",
-      "shell_load_ms": 790,
+      "shell_load_ms": 674,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
