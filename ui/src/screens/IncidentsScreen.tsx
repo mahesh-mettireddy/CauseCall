@@ -67,7 +67,9 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
   }, [statusFilter, severityFilter]);
 
   useEffect(() => {
-    fetchIncidents();
+    if (session?.session_id) {
+      fetchIncidents();
+    }
   }, [fetchIncidents, session?.session_id]);
 
   const filtered = useMemo(() => {

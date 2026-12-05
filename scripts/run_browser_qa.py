@@ -59,13 +59,14 @@ def _wait_for_shell(page: Any, timeout_ms: int) -> tuple[int, bool]:
     return load_ms, stuck_spinner
 
 
-def _launch_browser(playwright_ctx: Any) -> Any:
+def _launch_browser(playwright_ctx: Any, *, is_loopback: bool = False) -> Any:
     """Launch headless Chromium, falling back to system Chrome or Edge when bundled browser is absent."""
     errors: list[str] = []
+    launch_args = ["--no-proxy-server"] if is_loopback else []
     for kwargs in (
-        {"headless": True},
-        {"headless": True, "channel": "chrome"},
-        {"headless": True, "channel": "msedge"},
+        {"headless": True, "args": launch_args},
+        {"headless": True, "channel": "chrome", "args": launch_args},
+        {"headless": True, "channel": "msedge", "args": launch_args},
     ):
         try:
             return playwright_ctx.chromium.launch(**kwargs)
@@ -106,35 +107,31 @@ def _maybe_unlock_session(page: Any, access_code: str | None) -> None:
 
 
 def _navigate_screen(page: Any, label: str) -> bool:
-    """Navigate to Workspace, Incidents, or Sandbox (opening mobile nav drawer if needed)."""
+    """Navigate to Workspace, Incidents, or Sandbox via primary header tabs or mobile nav drawer."""
     pattern = re.compile(rf"^\s*{re.escape(label)}\s*$", re.IGNORECASE)
-    for role in ("button", "link", "tab"):
-        loc = page.get_by_role(role, name=pattern)
+    header_nav = page.locator('header nav[aria-label="Primary sections"], header [role="tablist"], header nav')
+    for role in ("tab", "button", "link"):
+        loc = header_nav.get_by_role(role, name=pattern)
         if loc.count() > 0 and loc.first.is_visible():
             loc.first.click()
             page.wait_for_timeout(250)
             return True
 
-    # Fallback: open mobile drawer / menu button first
+    # Mobile (<768px): open mobile navigation drawer and click inside it
     menu_btn = page.locator(
-        'button[aria-label*="menu" i], button[aria-label*="navigation" i], button:has-text("Menu")'
+        'button[aria-label="Open navigation menu"], button[aria-label*="navigation" i], button[aria-label*="menu" i], button:has-text("Menu")'
     ).first
     if menu_btn.count() > 0 and menu_btn.is_visible():
         menu_btn.click()
         page.wait_for_timeout(250)
-        for role in ("button", "link", "tab"):
-            loc = page.get_by_role(role, name=pattern)
-            if loc.count() > 0 and loc.first.is_visible():
-                loc.first.click()
-                page.wait_for_timeout(250)
-                return True
-
-    # Broad text match fallback
-    broad = page.locator(f'nav button:has-text("{label}"), nav a:has-text("{label}"), button:has-text("{label}")')
-    if broad.count() > 0 and broad.first.is_visible():
-        broad.first.click()
-        page.wait_for_timeout(250)
-        return True
+        drawer = page.locator('[role="dialog"][aria-label="Mobile navigation"], [role="dialog"]').first
+        if drawer.count() > 0 and drawer.is_visible():
+            for role in ("button", "link", "tab"):
+                loc = drawer.get_by_role(role, name=pattern)
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click()
+                    page.wait_for_timeout(250)
+                    return True
     return False
 
 
@@ -193,7 +190,12 @@ def _execute_sandbox_transaction_in_ui(page: Any, timeout_ms: int) -> dict[str, 
     while time.monotonic() < deadline:
         page.wait_for_timeout(250)
         now_text = page.locator("main").inner_text() if page.locator("main").count() > 0 else page.locator("body").inner_text()
-        if now_text != before_text and re.search(r"(TXN-|tr_|trace|CUTOFF|runtime_sha|400|422|500|failed|incident)", now_text, re.IGNORECASE):
+        if (
+            now_text != before_text
+            and "Executing Transfer" not in now_text
+            and re.search(r"(TXN-[A-Z0-9-]+|INC-[A-Za-z0-9]+|trace-[A-Za-z0-9-]+|CUTOFF_EXCEEDED)", now_text)
+        ):
+            page.wait_for_timeout(150)
             matched = True
             break
 
@@ -226,8 +228,9 @@ def run_browser_qa(
     out_dir.mkdir(parents=True, exist_ok=True)
     viewport_results: list[dict[str, Any]] = []
 
+    is_loopback = any(host in base_url.lower() for host in ("127.0.0.1", "localhost"))
     with sync_playwright() as p:
-        browser = _launch_browser(p)
+        browser = _launch_browser(p, is_loopback=is_loopback)
         try:
             for label, width, height in VIEWPORTS:
                 context = browser.new_context(viewport={"width": width, "height": height})
@@ -242,7 +245,7 @@ def run_browser_qa(
                 page.goto(base_url, wait_until="domcontentloaded", timeout=timeout_ms)
                 nav_ms = int((time.perf_counter() - t_nav) * 1000)
                 shell_wait_ms, stuck_spinner = _wait_for_shell(page, timeout_ms)
-                total_shell_ms = nav_ms + shell_wait_ms - 300  # exclude post-render settle sleep
+                total_shell_ms = nav_ms + shell_wait_ms
 
                 _maybe_unlock_session(page, access_code)
 

@@ -244,7 +244,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   }, []);
 
   useEffect(() => {
-    loadRecentIncidents();
+    if (session?.session_id) {
+      loadRecentIncidents();
+    }
   }, [loadRecentIncidents, session?.session_id]);
 
   useEffect(() => {

@@ -73,8 +73,10 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
   }, []);
 
   useEffect(() => {
-    loadRevision();
-  }, [loadRevision]);
+    if (session?.session_id) {
+      loadRevision();
+    }
+  }, [loadRevision, session?.session_id]);
 
   useEffect(() => {
     if (!resetModalOpen) return;
