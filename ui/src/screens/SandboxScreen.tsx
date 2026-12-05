@@ -25,6 +25,7 @@ import {
 
 interface SandboxScreenProps {
   session: DemoSessionInfo | null;
+  onIncidentsChanged?: () => Promise<void> | void;
   onInvestigateIncident: (incidentId: string) => void;
   onOpenSessionModal: () => void;
 }
@@ -40,6 +41,7 @@ function formatInrFromMinor(minor: number): string {
 
 export const SandboxScreen: React.FC<SandboxScreenProps> = ({
   session,
+  onIncidentsChanged,
   onInvestigateIncident,
   onOpenSessionModal,
 }) => {
@@ -112,6 +114,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       const tx = await executeSandboxTransaction(req, abortRef.current.signal);
       setResult(tx);
       await loadRevision();
+      await onIncidentsChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sandbox request failed');
     } finally {
@@ -128,6 +131,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       setResetNotice(res.message || 'Scoped session sandbox data reset.');
       setResetModalOpen(false);
       await loadRevision();
+      await onIncidentsChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reset scoped sandbox data');
       setResetModalOpen(false);
@@ -135,6 +139,19 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       setResetting(false);
     }
   };
+
+  const activePreset: 'A' | 'B' | null =
+    amountMinor === 4500000 &&
+    transferType === 'same_day' &&
+    tier === 'standard' &&
+    clockCase === 'early_morning_ist'
+      ? 'A'
+      : amountMinor === 10000000 &&
+          transferType === 'same_day' &&
+          tier === 'standard' &&
+          clockCase === 'midday_ist'
+        ? 'B'
+        : null;
 
   return (
     <div className="max-w-5xl mx-auto w-full p-4 sm:p-6 space-y-5">
@@ -153,7 +170,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
         {revisionInfo && (
           <span className="inline-flex items-center gap-1.5 font-mono px-2.5 py-0.5 rounded-md bg-[var(--cc-surface)] text-[var(--cc-text)] border border-[var(--cc-border)]">
             <GitCommit className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
-            Active Artifact:{' '}
+            Synthetic Module:{' '}
             <strong className={revisionInfo.artifact_id === 'fixed' ? 'text-[var(--cc-success-fg)]' : 'text-[var(--cc-warning-fg)]'}>
               {revisionInfo.artifact_id}
             </strong>{' '}
@@ -206,10 +223,17 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             setTier('standard');
             setClockCase('early_morning_ist');
           }}
-          className="text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-colors space-y-2 shadow-[var(--cc-shadow-sm)]"
+          aria-pressed={activePreset === 'A'}
+          className={`text-left p-4 rounded-2xl border transition-colors space-y-2 shadow-[var(--cc-shadow-sm)] ${
+            activePreset === 'A'
+              ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)]'
+              : 'bg-[var(--cc-surface)] border-[var(--cc-border)] hover:border-[var(--cc-accent-border)]'
+          }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">Scenario A · Preset Loaded</span>
+            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">
+              Scenario A {activePreset === 'A' ? '· Selected' : '· Preset'}
+            </span>
             <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">₹45,000 @ 00:30 IST</span>
           </div>
           <div className="text-xs text-[var(--cc-text)] font-medium">
@@ -231,10 +255,17 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             setTier('standard');
             setClockCase('midday_ist');
           }}
-          className="text-left p-4 rounded-2xl bg-[var(--cc-surface)] hover:border-[var(--cc-accent-border)] border border-[var(--cc-border)] transition-colors space-y-2 shadow-[var(--cc-shadow-sm)]"
+          aria-pressed={activePreset === 'B'}
+          className={`text-left p-4 rounded-2xl border transition-colors space-y-2 shadow-[var(--cc-shadow-sm)] ${
+            activePreset === 'B'
+              ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)]'
+              : 'bg-[var(--cc-surface)] border-[var(--cc-border)] hover:border-[var(--cc-accent-border)]'
+          }`}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">Scenario B · Preset Loaded</span>
+            <span className="text-xs font-semibold text-[var(--cc-accent-fg)]">
+              Scenario B {activePreset === 'B' ? '· Selected' : '· Preset'}
+            </span>
             <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">₹1,00,000 @ 12:00 IST</span>
           </div>
           <div className="text-xs text-[var(--cc-text)] font-medium">
@@ -268,7 +299,11 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 setTier('standard');
                 setClockCase('early_morning_ist');
               }}
-              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-[11px] font-mono text-[var(--cc-accent-fg)]"
+              className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
+                activePreset === 'A'
+                  ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)] text-[var(--cc-accent-fg)] font-semibold'
+                  : 'bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border-[var(--cc-border)] text-[var(--cc-text-secondary)]'
+              }`}
             >
               Scenario A: ₹45,000 @ 00:30 IST
             </button>
@@ -280,7 +315,11 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                 setTier('standard');
                 setClockCase('midday_ist');
               }}
-              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-[11px] font-mono text-[var(--cc-text-secondary)]"
+              className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
+                activePreset === 'B'
+                  ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)] text-[var(--cc-accent-fg)] font-semibold'
+                  : 'bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border-[var(--cc-border)] text-[var(--cc-text-secondary)]'
+              }`}
             >
               Scenario B: ₹1,00,000 @ 12:00 IST
             </button>

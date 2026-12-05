@@ -41,6 +41,7 @@ export type OperationStatus = 'RESERVED' | 'EXECUTING' | 'COMPLETED' | 'PARTIAL'
 
 export type VoiceState =
   | 'ready'
+  | 'requesting_mic'
   | 'connecting'
   | 'listening'
   | 'investigating'
@@ -48,6 +49,7 @@ export type VoiceState =
   | 'awaiting_approval'
   | 'reconnecting'
   | 'error'
+  | 'quota_exhausted'
   | 'stopped'
   | 'unavailable';
 

@@ -14,6 +14,9 @@ import {
 
 interface IncidentsScreenProps {
   session: DemoSessionInfo | null;
+  sharedIncidents?: IncidentRecord[];
+  sharedLoading?: boolean;
+  onRefreshIncidents?: () => Promise<void> | void;
   onOpenIncident: (incidentId: string) => void;
   onNavigateSandbox: () => void;
 }
@@ -38,39 +41,53 @@ const ALL_SEVERITIES: Array<'ALL' | Severity> = ['ALL', 'P1', 'P2', 'P3', 'P4'];
 
 export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
   session,
+  sharedIncidents,
+  sharedLoading,
+  onRefreshIncidents,
   onOpenIncident,
   onNavigateSandbox,
 }) => {
-  const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [localIncidents, setLocalIncidents] = useState<IncidentRecord[]>([]);
+  const [localLoading, setLocalLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | IncidentStatus>('ALL');
   const [severityFilter, setSeverityFilter] = useState<'ALL' | Severity>('ALL');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
+  const incidents = sharedIncidents ?? localIncidents;
+  const loading = sharedLoading ?? localLoading;
+
   const fetchIncidents = useCallback(async () => {
-    setLoading(true);
     setError(null);
+    if (onRefreshIncidents) {
+      try {
+        await onRefreshIncidents();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load scoped incidents');
+      }
+      return;
+    }
+    setLocalLoading(true);
     try {
       const rows = await listIncidents({
         status: statusFilter,
         severity: severityFilter,
         limit: 100,
       });
-      setIncidents(rows);
+      setLocalIncidents(rows);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load scoped incidents');
     } finally {
-      setLoading(false);
+      setLocalLoading(false);
     }
-  }, [statusFilter, severityFilter]);
+  }, [onRefreshIncidents, statusFilter, severityFilter]);
 
   useEffect(() => {
-    if (session?.session_id) {
+    if (session?.session_id && !sharedIncidents) {
       fetchIncidents();
     }
-  }, [fetchIncidents, session?.session_id]);
+  }, [fetchIncidents, session?.session_id, sharedIncidents]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

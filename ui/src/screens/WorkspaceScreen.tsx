@@ -25,10 +25,11 @@ import {
   createIncident,
   createProposal,
   executeSandboxTransaction,
+  exportIncidentReport,
   getIncidentDetail,
-  listIncidents,
   pauseIncident,
   resumeIncident,
+  SessionLifecycleState,
   stopIncident,
   submitIncidentTurn,
   subscribeIncidentEvents,
@@ -89,6 +90,10 @@ interface ChatThreadEntry {
 
 interface WorkspaceScreenProps {
   session: DemoSessionInfo | null;
+  sessionState?: SessionLifecycleState;
+  sharedIncidents?: IncidentRecord[];
+  sharedIncidentsLoading?: boolean;
+  onRefreshIncidents?: () => Promise<void> | void;
   selectedIncidentId: string | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
   defaultTargetRepo?: string;
@@ -267,6 +272,10 @@ function formatActivityLabel(evt: CanonicalEventEnvelope): string {
 
 export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   session,
+  sessionState = 'active',
+  sharedIncidents = [],
+  sharedIncidentsLoading = false,
+  onRefreshIncidents,
   selectedIncidentId,
   voiceStatusInfo,
   defaultTargetRepo = 'mahesh-mettireddy/causecall',
@@ -279,8 +288,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   onRefreshSession,
   onVoiceStateChange,
 }) => {
-  const [recentIncidents, setRecentIncidents] = useState<IncidentRecord[]>([]);
-  const [loadingList, setLoadingList] = useState(false);
+  const recentIncidents = sharedIncidents;
+  const loadingList = sharedIncidentsLoading;
   const [incident, setIncident] = useState<IncidentRecord | null>(null);
   const [artifacts, setArtifacts] = useState<TypedArtifact[]>([]);
   const [events, setEvents] = useState<CanonicalEventEnvelope[]>([]);
@@ -297,13 +306,16 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
 
   const [thread, setThread] = useState<ChatThreadEntry[]>([]);
   const [composerText, setComposerText] = useState('');
-  const [steeringMode, setSteeringMode] = useState<'guide' | 'redirect'>('guide');
+  const [steeringMode, setSteeringMode] = useState<'ask' | 'guide' | 'redirect'>('ask');
   const [selectedContextArtifactId, setSelectedContextArtifactId] = useState<string>('');
   const [sendingTurn, setSendingTurn] = useState(false);
+  const [reconcilingTurn, setReconcilingTurn] = useState(false);
   const [paused, setPaused] = useState(false);
   const [steeringBusy, setSteeringBusy] = useState(false);
   const [launchingScenario, setLaunchingScenario] = useState<'A' | 'B' | 'C' | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
+  const [exportingReport, setExportingReport] = useState(false);
+  const [reportNotice, setReportNotice] = useState<string | null>(null);
 
   // Attachments state (max 5 files, 2MB/file, 10MB total)
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -334,28 +346,33 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const [languageHint, setLanguageHint] = useState('');
 
   const turnAbortRef = useRef<AbortController | null>(null);
+  const userStoppedRef = useRef(false);
+  const latestIncidentRevRef = useRef<{ id: string; rev: number }>({ id: '', rev: 0 });
   const threadEndRef = useRef<HTMLDivElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const isReviewer = session?.role === 'reviewer';
-  const canMutate = session?.role === 'reviewer' || session?.role === 'visitor';
+  const canMutate =
+    sessionState !== 'expired' &&
+    sessionState !== 'quota_exhausted' &&
+    (session?.role === 'reviewer' || session?.role === 'visitor');
 
   const loadRecentIncidents = useCallback(async () => {
-    setLoadingList(true);
-    try {
-      const items = await listIncidents({ limit: 25 });
-      setRecentIncidents(items);
-    } catch {
-      // Non-blocking
-    } finally {
-      setLoadingList(false);
-    }
-  }, []);
+    await onRefreshIncidents?.();
+  }, [onRefreshIncidents]);
 
-  const loadIncidentBundle = useCallback(async (id: string) => {
+  const loadIncidentBundle = useCallback(async (id: string, opts?: { force?: boolean }) => {
     try {
       const detail = await getIncidentDetail(id);
+      if (
+        !opts?.force &&
+        latestIncidentRevRef.current.id === id &&
+        detail.incident.revision < latestIncidentRevRef.current.rev
+      ) {
+        return;
+      }
+      latestIncidentRevRef.current = { id, rev: detail.incident.revision };
       setIncident(detail.incident);
       setArtifacts(detail.artifacts || []);
       setEvents(detail.events || []);
@@ -368,21 +385,31 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       const rebuiltThread: ChatThreadEntry[] = [];
       let latestIndep: IndependentVerificationSummary | null = null;
       let latestRoute: RoutingDecision | null = null;
+      const seenKeys = new Set<string>();
 
       for (const evt of detail.events || []) {
         if (evt.type === 'transcript_final' && evt.payload?.text) {
+          const role = evt.payload.role === 'user' ? 'user' : 'assistant';
+          const text = String(evt.payload.text);
+          const turnKey = `${role}:${String(evt.payload.turn_id || evt.event_id)}`;
+          if (seenKeys.has(turnKey)) continue;
+          seenKeys.add(turnKey);
           rebuiltThread.push({
             id: evt.event_id,
-            role: evt.payload.role === 'user' ? 'user' : 'assistant',
-            text: String(evt.payload.text),
+            role,
+            text,
             ts: evt.ts,
             modality: evt.payload.modality === 'voice' ? 'voice' : 'text',
           });
         } else if (evt.type === 'report_ready' && evt.payload?.summary) {
+          const text = String(evt.payload.summary);
+          const turnKey = `assistant:${String(evt.payload.turn_id || evt.event_id)}`;
+          if (seenKeys.has(turnKey)) continue;
+          seenKeys.add(turnKey);
           rebuiltThread.push({
             id: evt.event_id,
             role: 'assistant',
-            text: String(evt.payload.summary),
+            text,
             ts: evt.ts,
             verificationLevel: String(evt.payload.policy_action || 'verified'),
           });
@@ -395,19 +422,22 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       if (latestIndep) setIndependentVerification(latestIndep);
       if (latestRoute) setRoutingDecision(latestRoute);
       setThread(rebuiltThread);
+      if (detail.incident.verified_report_ref || (detail.artifacts || []).length > 0) {
+        setSteeringMode((prev) => (prev === 'redirect' ? 'redirect' : 'ask'));
+      }
     } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 404) {
+        setTurnError(`Incident ${id} is not accessible in your current session.`);
+        onSelectIncident(null);
+        return;
+      }
       setTurnError(err instanceof Error ? err.message : 'Unable to load incident details');
     }
-  }, []);
-
-  useEffect(() => {
-    if (session?.session_id) {
-      loadRecentIncidents();
-    }
-  }, [loadRecentIncidents, session?.session_id]);
+  }, [onSelectIncident]);
 
   useEffect(() => {
     if (!selectedIncidentId) {
+      latestIncidentRevRef.current = { id: '', rev: 0 };
       setIncident(null);
       setArtifacts([]);
       setEvents([]);
@@ -572,7 +602,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   ) => {
     setTurnError(null);
     setSendingTurn(true);
+    setReconcilingTurn(false);
     setPaused(false);
+    userStoppedRef.current = false;
 
     const optimisticUser: ChatThreadEntry = {
       id: `local-${Date.now()}`,
@@ -586,6 +618,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     turnAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     turnAbortRef.current = abortCtrl;
+    const isAsk = steeringAction === 'ask';
 
     try {
       if (attachedList.length > 0) {
@@ -600,7 +633,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         {
           message: messageText,
           selected_artifact_id: selectedContextArtifactId || undefined,
-          expected_revision: targetIncident.revision,
+          expected_revision: isAsk ? undefined : latestIncidentRevRef.current.rev || targetIncident.revision,
           client_request_id:
             typeof crypto !== 'undefined' && crypto.randomUUID
               ? crypto.randomUUID()
@@ -608,6 +641,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           modality: 'text',
           language_hint: languageHint || undefined,
           steering_action: steeringAction,
+          read_only: isAsk,
           attachment_ids: attachedList.map((a) => a.attachment_id),
         },
         abortCtrl.signal
@@ -621,30 +655,51 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         setLatestMeasurements(resp.measurements);
       }
 
-      setThread((prev) => [
-        ...prev,
-        {
-          id: resp.turn_id,
-          role: 'assistant',
-          text: resp.assistant_message,
-          ts: new Date().toISOString(),
-          verificationLevel: resp.abstention_reason ? 'abstain' : 'verified',
-          artifacts: resp.artifacts,
-          modality: 'text',
-          measurements: resp.measurements,
-        },
-      ]);
       setAttachments([]);
-      await loadIncidentBundle(targetIncident.incident_id);
+      await loadIncidentBundle(targetIncident.incident_id, { force: true });
+      // Ensure assistant reply is visible if server bundle events did not yet emit it
+      setThread((prev) => {
+        if (prev.some((m) => m.role === 'assistant' && m.text === resp.assistant_message)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: resp.turn_id,
+            role: 'assistant',
+            text: resp.assistant_message,
+            ts: new Date().toISOString(),
+            verificationLevel: resp.abstention_reason ? 'abstain' : 'verified',
+            artifacts: resp.artifacts,
+            modality: 'text',
+            measurements: resp.measurements,
+          },
+        ];
+      });
       await loadRecentIncidents();
       await onRefreshSession?.();
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setTurnError('Investigation turn stopped.');
+        if (userStoppedRef.current) {
+          setTurnError('Investigation stopped by operator.');
+        } else {
+          // Request timed out on client while backend may have completed or is still processing
+          setReconcilingTurn(true);
+          await loadIncidentBundle(targetIncident.incident_id, { force: true });
+          await loadRecentIncidents();
+          setReconcilingTurn(false);
+          setTurnError(
+            'Investigation response exceeded client wait window; synced latest server state.'
+          );
+        }
         return;
       }
       if (err instanceof CauseCallApiError && err.status === 409) {
-        await loadIncidentBundle(targetIncident.incident_id);
+        await loadIncidentBundle(targetIncident.incident_id, { force: true });
+        setTurnError(
+          'Incident advanced to a newer revision on the server; synced latest state. Review and retry if needed.'
+        );
+        return;
       }
       setTurnError(err instanceof Error ? err.message : 'Failed to process investigation turn');
     } finally {
@@ -805,6 +860,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   };
 
   const handleStop = async () => {
+    userStoppedRef.current = true;
     turnAbortRef.current?.abort();
     setSendingTurn(false);
     if (!incident) return;
@@ -812,7 +868,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     try {
       await stopIncident(incident.incident_id);
       setPaused(false);
-      await loadIncidentBundle(incident.incident_id);
+      await loadIncidentBundle(incident.incident_id, { force: true });
     } catch (err) {
       if (!(err instanceof CauseCallApiError && err.status === 404)) {
         setTurnError(err instanceof Error ? err.message : 'Stop request failed');
@@ -826,6 +882,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     if (!incident) return;
     setTurnError(null);
     try {
+      const targetRev = latestIncidentRevRef.current.id === incident.incident_id
+        ? latestIncidentRevRef.current.rev
+        : incident.revision;
       await createProposal(incident.incident_id, {
         action_kind: isReviewer ? 'composite_remediation' : 'stage_fixed_artifact',
         severity: incident.severity,
@@ -838,11 +897,43 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         target_repo: defaultTargetRepo,
         target_jira_project: defaultJiraProject,
         fixed_artifact_id: 'fixed',
-        expected_incident_revision: incident.revision,
+        expected_incident_revision: targetRev,
       });
-      await loadIncidentBundle(incident.incident_id);
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
     } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 409) {
+        await loadIncidentBundle(incident.incident_id, { force: true });
+        setTurnError('Incident revision changed on the server; synced latest state. Click Draft Proposal again if still needed.');
+        return;
+      }
       setTurnError(err instanceof Error ? err.message : 'Unable to draft proposal');
+    }
+  };
+
+  const handleDownloadRedactedReport = async () => {
+    if (!incident || exportingReport) return;
+    setExportingReport(true);
+    setReportNotice(null);
+    setTurnError(null);
+    try {
+      const rep = await exportIncidentReport(incident.incident_id, true);
+      const blob = new Blob([JSON.stringify(rep, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${incident.incident_id}-redacted-report.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setReportNotice(
+        rep.gcs_export?.exported && rep.gcs_export.uri
+          ? `Report downloaded and archived to private storage (${rep.gcs_export.uri}).`
+          : 'Redacted JSON report downloaded.'
+      );
+    } catch (err) {
+      setTurnError(err instanceof Error ? err.message : 'Failed to export redacted report');
+    } finally {
+      setExportingReport(false);
     }
   };
 
@@ -972,6 +1063,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           onClick={() => {
             onSelectIncident(null);
             setMobileRailOpen(false);
+            window.setTimeout(() => composerInputRef.current?.focus(), 50);
           }}
           className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors"
         >
@@ -1105,13 +1197,22 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
               <select
                 id="steering-mode-select"
                 value={steeringMode}
-                onChange={(e) => setSteeringMode(e.target.value as 'guide' | 'redirect')}
+                onChange={(e) => setSteeringMode(e.target.value as 'ask' | 'guide' | 'redirect')}
                 className="min-h-[28px] px-2 py-0.5 rounded-md bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
               >
-                <option value="guide">Guide</option>
+                <option value="ask">Ask / Clarify (Read-only)</option>
+                <option value="guide">Guide (Re-investigate)</option>
                 <option value="redirect">Redirect Hypothesis</option>
               </select>
             </div>
+            {(steeringMode === 'guide' || steeringMode === 'redirect') &&
+              (incident.verified_report_ref || activeProposal) && (
+                <span className="text-[11px] text-[var(--cc-warning-fg)]">
+                  {steeringMode === 'redirect'
+                    ? 'Redirecting will invalidate pending proposals.'
+                    : 'Re-investigating may update findings and revision.'}
+                </span>
+              )}
 
             {artifacts.length > 0 && (
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1214,7 +1315,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   );
 
   return (
-    <div className="flex-1 flex min-h-0 max-w-full overflow-x-clip">
+    <div className={`flex-1 flex min-h-0 max-w-full overflow-x-clip ${incident ? 'h-[calc(100dvh-3.5rem)] overflow-hidden' : ''}`}>
       {/* Desktop Collapsible Left Incident Rail (248px when open) */}
       {desktopRailOpen && (
         <aside aria-label="Incident list" className="hidden lg:block w-[248px] shrink-0 border-r border-[var(--cc-border)]">
@@ -1292,7 +1393,16 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
                 >
                   <Download className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
-                  <span>{handoverCopied ? 'Copied' : 'Handover'}</span>
+                  <span>{handoverCopied ? 'Copied Handover' : 'Copy Handover'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingReport}
+                  onClick={handleDownloadRedactedReport}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                  <span>{exportingReport ? 'Exporting…' : 'Redacted Report'}</span>
                 </button>
               </>
             )}
@@ -1343,8 +1453,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 />
 
                 <div className="space-y-2 max-w-xl">
-                  <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight text-[var(--cc-text)]">
-                    Every incident has a cause. Just ask.
+                  <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight text-[var(--cc-text)] text-balance">
+                    Every incident has a cause. <span className="whitespace-nowrap">Just ask.</span>
                   </h1>
                   <p className="text-sm text-[var(--cc-text-muted)] leading-relaxed">
                     Investigate live outages hands-free by voice or text, inspect pinned code &amp; log evidence, and verify fixes before closing.
@@ -1603,43 +1713,52 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   {incident.description}
                 </p>
 
-                <div className="pt-2.5 border-t border-[var(--cc-border)] flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-[var(--cc-text-muted)]">
-                    Steer investigation live or pause/stop active execution.
-                  </span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {!paused ? (
+                {incident.status !== 'RESOLVED' && (sendingTurn || paused || incident.status === 'INVESTIGATING' || incident.status === 'VERIFYING') && (
+                  <div className="pt-2.5 border-t border-[var(--cc-border)] flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--cc-text-muted)]">
+                      {reconcilingTurn
+                        ? 'Syncing latest investigation state from server…'
+                        : 'Steer investigation live or pause/stop active execution.'}
+                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {!paused ? (
+                        <button
+                          type="button"
+                          disabled={steeringBusy || !canMutate}
+                          onClick={handlePause}
+                          className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs font-medium text-[var(--cc-warning-fg)] disabled:opacity-40"
+                        >
+                          <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Pause</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={steeringBusy || !canMutate}
+                          onClick={handleResume}
+                          className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-success-soft)] border border-[var(--cc-success-border)] text-xs font-semibold text-[var(--cc-success-fg)] disabled:opacity-40"
+                        >
+                          <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Resume</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={steeringBusy || !canMutate}
-                        onClick={handlePause}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs font-medium text-[var(--cc-warning-fg)] disabled:opacity-40"
+                        disabled={steeringBusy || (!sendingTurn && !canMutate)}
+                        onClick={handleStop}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs font-semibold text-[var(--cc-danger-fg)] disabled:opacity-40"
                       >
-                        <Pause className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Pause</span>
+                        <Square className="w-3 h-3" aria-hidden="true" />
+                        <span>Stop</span>
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={steeringBusy || !canMutate}
-                        onClick={handleResume}
-                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-success-soft)] border border-[var(--cc-success-border)] text-xs font-semibold text-[var(--cc-success-fg)] disabled:opacity-40"
-                      >
-                        <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Resume</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={steeringBusy || (!sendingTurn && !canMutate)}
-                      onClick={handleStop}
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs font-semibold text-[var(--cc-danger-fg)] disabled:opacity-40"
-                    >
-                      <Square className="w-3 h-3" aria-hidden="true" />
-                      <span>Stop</span>
-                    </button>
+                    </div>
                   </div>
-                </div>
+                )}
+                {reportNotice && (
+                  <div className="pt-2 text-[11px] font-mono text-[var(--cc-success-fg)]">
+                    {reportNotice}
+                  </div>
+                )}
               </div>
 
               {/* Genuine Agent Activity Timeline */}
@@ -1848,9 +1967,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           )}
         </div>
 
-        {/* Sticky Docked Voice + Composer ONLY when an active incident is selected */}
+        {/* Docked Voice + Composer ONLY when an active incident is selected (non-overlapping flex-none footer) */}
         {incident && (
-          <div className="sticky bottom-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur-md px-3 sm:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+          <div className="shrink-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur-md px-3 sm:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
             <div className="max-w-4xl mx-auto w-full space-y-2.5">
               <VoiceLiveBar
                 session={session}

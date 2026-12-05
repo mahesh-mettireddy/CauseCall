@@ -279,26 +279,33 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     # 1. Strict Origin validation before accepting WebSocket
     origin = websocket.headers.get("origin")
     if not validate_websocket_origin(origin, websocket):
-        logger.warning("Rejected voice WS connection from disallowed/missing origin")
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (origin_rejected): origin=%s", origin)
+        await websocket.close(code=1008, reason="origin_rejected")
         return
 
     # 2. Scoped session validation & tenant binding
     store = _resolve_state_store(websocket.app)
     session = _resolve_ws_session(websocket, store)
 
-    if session is None or _is_session_expired(session):
-        await websocket.close(code=1008)
+    if session is None:
+        logger.warning("Rejected voice WS (auth_required): missing or invalid signed session")
+        await websocket.close(code=1008, reason="auth_required")
+        return
+    if _is_session_expired(session):
+        logger.warning("Rejected voice WS (session_expired): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="session_expired")
         return
 
     if not _session_has_voice_scope(session):
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (voice_scope_denied): role=%s", session.role)
+        await websocket.close(code=1008, reason="voice_scope_denied")
         return
 
     # Never allow client-supplied tenant_id override
     client_tenant = (websocket.query_params.get("tenant_id") or "").strip()
     if client_tenant and client_tenant != session.tenant_id:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (tenant_mismatch): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="tenant_mismatch")
         return
 
     runtime_cfg = None
@@ -306,7 +313,8 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         with contextlib.suppress(Exception):
             runtime_cfg = store.get_runtime_quota_config()
     if runtime_cfg is not None and (runtime_cfg.emergency_shutdown or not runtime_cfg.voice_enabled):
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (voice_disabled): shutdown=%s voice_enabled=%s", runtime_cfg.emergency_shutdown, runtime_cfg.voice_enabled)
+        await websocket.close(code=1008, reason="voice_disabled")
         return
 
     per_sess_cap = (
@@ -316,7 +324,8 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     )
     max_quota = min(session.quota_voice_seconds_remaining, max(0, per_sess_cap - getattr(session, "voice_seconds_used", 0)))
     if session.quota_voice_seconds_remaining <= 0 or max_quota <= 0:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (quota_exceeded): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="quota_exceeded")
         return
 
     requested_incident = (websocket.query_params.get("incident_id") or "").strip() or None
@@ -326,12 +335,14 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         store, session.tenant_id, requested_incident
     )
     if not allowed_inc:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (incident_not_found): incident_id=%s", requested_incident)
+        await websocket.close(code=1008, reason="incident_not_found")
         return
 
     existing_ws = _ACTIVE_VOICE_SOCKETS.get(session.session_id)
     if existing_ws is not None and existing_ws.client_state == WebSocketState.CONNECTED:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (active_lease_exists): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="active_lease_exists")
         return
 
     lease_acquired = False
@@ -339,8 +350,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         try:
             store.acquire_voice_lease(session.session_id, tenant_id=session.tenant_id, ttl_seconds=30)
             lease_acquired = True
-        except Exception:
-            await websocket.close(code=1008)
+        except Exception as exc:
+            logger.warning("Rejected voice WS (lease_acquire_failed): %s", exc)
+            await websocket.close(code=1008, reason="lease_acquire_failed")
             return
 
     _ACTIVE_VOICE_SOCKETS[session.session_id] = websocket

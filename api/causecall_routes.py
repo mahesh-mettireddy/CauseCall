@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
+from pathlib import Path
 import json
 import logging
 import os
@@ -24,6 +26,7 @@ from causecall.auth import (
     authenticate_request,
     create_demo_session,
     enforce_tenant_param,
+    renew_demo_session,
     require_admin_token,
     set_session_cookie,
     validate_origin,
@@ -229,6 +232,20 @@ async def get_current_session_route(request: Request) -> DemoSessionInfo:
     """Return the authenticated caller's session metadata and remaining quotas."""
     store = _get_store(request)
     return authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+
+
+@router.post("/api/demo/session/renew", response_model=DemoSessionInfo)
+async def renew_session_route(request: Request, response: Response) -> DemoSessionInfo:
+    """Extend idle expiration within the configured absolute session lifetime without migrating tenant."""
+    validate_origin(request)
+    store = _get_store(request)
+    try:
+        session, token = renew_demo_session(request, store)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+    set_session_cookie(response, session, token, request=request)
+    return session
 
 
 # ---------------------------------------------------------------------------
@@ -504,11 +521,14 @@ async def post_incident_turn(
     try:
         store.consume_session_quota(session.session_id, turns=1)
         workflow = _get_workflow(request, store)
+        is_ask = body.steering_action == "ask" or bool(body.read_only)
         return await workflow.run_turn(
             session=session,
             incident_id=incident_id,
             req=body,
-            auto_propose=auto_propose,
+            auto_propose=False if is_ask else auto_propose,
+            read_only=is_ask,
+            human_context_source="ASK_CLARIFY" if is_ask else "CLIENT_REPLY",
         )
     except Exception as exc:
         _raise_mapped(exc)
@@ -836,6 +856,98 @@ async def decide_proposal_route(
     except Exception as exc:
         _raise_mapped(exc)
         raise
+
+
+@router.get("/api/proposals/{proposal_id}/diff")
+async def get_proposal_diff_route(request: Request, proposal_id: str) -> dict[str, Any]:
+    """Return genuine unified diff for the exact reviewed patch bound to a proposal."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    proposal = store.get_proposal(session.tenant_id, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail=f"Proposal {proposal_id} not found")
+
+    inc = store.get_incident(session.tenant_id, proposal.incident_id)
+    payload = proposal.canonical_payload or {}
+    reviewed_patches = payload.get("reviewed_patch_files")
+    patch_digests = payload.get("patch_digests") or {}
+    artifact_digest = payload.get("artifact_digest")
+    if not isinstance(reviewed_patches, dict) or not reviewed_patches:
+        return {
+            "proposal_id": proposal.proposal_id,
+            "incident_id": proposal.incident_id,
+            "incident_revision": proposal.incident_revision,
+            "action_revision": proposal.action_revision,
+            "artifact_digest": artifact_digest,
+            "available": False,
+            "reason": "Non-code governance action or no reviewed file patch bound to this proposal.",
+            "files": [],
+        }
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bad_ver = f"bad ({inc.bad_sha[:10]})" if inc and inc.bad_sha else "bad"
+    files_out: list[dict[str, Any]] = []
+    for target_rel, after_raw in sorted(reviewed_patches.items()):
+        after_text = str(after_raw).replace("\r\n", "\n")
+        fname = Path(target_rel).name
+        bad_candidates = [
+            repo_root / "transfers-demo-app" / "artifacts" / "bad" / fname,
+            repo_root / target_rel,
+        ]
+        before_text = ""
+        before_found = False
+        for cand in bad_candidates:
+            if cand.is_file():
+                before_text = cand.read_text(encoding="utf-8").replace("\r\n", "\n")
+                before_found = True
+                break
+        if not before_found:
+            files_out.append(
+                {
+                    "path": target_rel,
+                    "source_version": bad_ver,
+                    "target_version": "fixed (reviewed)",
+                    "digest": patch_digests.get(target_rel),
+                    "available": False,
+                    "unified_diff": "",
+                    "additions": 0,
+                    "deletions": 0,
+                }
+            )
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                before_text.splitlines(),
+                after_text.splitlines(),
+                fromfile=f"a/{target_rel} ({bad_ver})",
+                tofile=f"b/{target_rel} (fixed)",
+                lineterm="",
+            )
+        )
+        additions = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        deletions = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        files_out.append(
+            {
+                "path": target_rel,
+                "source_version": bad_ver,
+                "target_version": "fixed (reviewed)",
+                "digest": patch_digests.get(target_rel),
+                "available": True,
+                "unified_diff": "\n".join(diff_lines),
+                "additions": additions,
+                "deletions": deletions,
+            }
+        )
+
+    return {
+        "proposal_id": proposal.proposal_id,
+        "incident_id": proposal.incident_id,
+        "incident_revision": proposal.incident_revision,
+        "action_revision": proposal.action_revision,
+        "artifact_digest": artifact_digest,
+        "available": any(f.get("available") for f in files_out),
+        "files": files_out,
+    }
 
 
 @router.get("/api/operations/{operation_id}", response_model=OperationRecord)

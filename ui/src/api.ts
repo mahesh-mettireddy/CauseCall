@@ -31,16 +31,59 @@ const SESSION_STORAGE_KEY = 'causecall_demo_session';
 // Session & CSRF state (never persisted in localStorage)
 // ---------------------------------------------------------------------------
 
+export type SessionLifecycleState =
+  | 'initializing'
+  | 'active'
+  | 'expiring'
+  | 'renewing'
+  | 'expired'
+  | 'unavailable'
+  | 'quota_exhausted';
+
 let activeSession: DemoSessionInfo | null = null;
+let inFlightBootstrap: Promise<DemoSessionInfo> | null = null;
+let inFlightRenew: Promise<DemoSessionInfo> | null = null;
+const authExpiredListeners = new Set<(reason: string) => void>();
+
+export function onAuthExpired(listener: (reason: string) => void): () => void {
+  authExpiredListeners.add(listener);
+  return () => authExpiredListeners.delete(listener);
+}
+
+function notifyAuthExpired(reason: string): void {
+  authExpiredListeners.forEach((fn) => {
+    try {
+      fn(reason);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function getEffectiveSessionExpiryMs(session: DemoSessionInfo | null): number | null {
+  if (!session) return null;
+  const absMs = Date.parse(session.expires_at);
+  const idleMs = session.idle_expires_at ? Date.parse(session.idle_expires_at) : absMs;
+  const candidates = [absMs, idleMs].filter((n) => !Number.isNaN(n));
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
 
 export function getStoredSession(): DemoSessionInfo | null {
-  if (activeSession) return activeSession;
+  if (activeSession) {
+    const eff = getEffectiveSessionExpiryMs(activeSession);
+    if (eff !== null && eff > Date.now()) {
+      return activeSession;
+    }
+    activeSession = null;
+  }
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as DemoSessionInfo;
     if (parsed && parsed.session_id && parsed.expires_at) {
-      if (Date.parse(parsed.expires_at) > Date.now()) {
+      const eff = getEffectiveSessionExpiryMs(parsed);
+      if (eff !== null && eff > Date.now()) {
         activeSession = parsed;
         return parsed;
       }
@@ -135,6 +178,10 @@ async function parseJsonOrThrow<T>(res: Response, fallbackMessage: string): Prom
       : typeof body.message === 'string'
         ? body.message
         : fallbackMessage;
+  if (res.status === 401) {
+    setStoredSession(null);
+    notifyAuthExpired(detail || 'Session expired');
+  }
   throw new CauseCallApiError(detail || fallbackMessage, {
     status: res.status,
     code: typeof body.code === 'string' ? body.code : undefined,
@@ -214,24 +261,38 @@ export async function createDemoSession(payload: {
   access_code?: string;
   reviewer_label?: string;
 }): Promise<DemoSessionInfo> {
-  const defaultLabel =
-    payload.mode === 'visitor' ? 'visitor' : payload.mode === 'guest' ? 'guest' : 'reviewer';
-  const res = await fetchWithTimeout(
-    `${API_BASE}/demo/session`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: payload.mode,
-        access_code: payload.access_code || undefined,
-        reviewer_label: payload.reviewer_label || defaultLabel,
-      }),
-    },
-    10000
-  );
-  const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Session initialization failed');
-  setStoredSession(info);
-  return info;
+  if (inFlightBootstrap && payload.mode === 'visitor' && !payload.access_code) {
+    return inFlightBootstrap;
+  }
+  const run = (async () => {
+    const defaultLabel =
+      payload.mode === 'visitor' ? 'visitor' : payload.mode === 'guest' ? 'guest' : 'reviewer';
+    const res = await fetchWithTimeout(
+      `${API_BASE}/demo/session`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: payload.mode,
+          access_code: payload.access_code || undefined,
+          reviewer_label: payload.reviewer_label || defaultLabel,
+        }),
+      },
+      10000
+    );
+    const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Session initialization failed');
+    setStoredSession(info);
+    return info;
+  })();
+  if (payload.mode === 'visitor' && !payload.access_code) {
+    inFlightBootstrap = run;
+    try {
+      return await run;
+    } finally {
+      if (inFlightBootstrap === run) inFlightBootstrap = null;
+    }
+  }
+  return run;
 }
 
 export async function getDemoSession(signal?: AbortSignal): Promise<DemoSessionInfo> {
@@ -239,6 +300,26 @@ export async function getDemoSession(signal?: AbortSignal): Promise<DemoSessionI
   const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Failed to refresh session');
   setStoredSession(info);
   return info;
+}
+
+export async function renewDemoSession(): Promise<DemoSessionInfo> {
+  if (inFlightRenew) return inFlightRenew;
+  const run = (async () => {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/demo/session/renew`,
+      { method: 'POST' },
+      8000
+    );
+    const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Failed to renew session');
+    setStoredSession(info);
+    return info;
+  })();
+  inFlightRenew = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightRenew === run) inFlightRenew = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +595,7 @@ export async function submitIncidentTurn(
     modality?: 'text' | 'voice' | 'a2a';
     language_hint?: string;
     steering_action?: SteeringAction;
+    read_only?: boolean;
     attachment_ids?: string[];
   },
   signal?: AbortSignal
@@ -529,7 +611,7 @@ export async function submitIncidentTurn(
         ...payload,
       }),
     },
-    30000
+    90000
   );
   return parseJsonOrThrow<TurnResponsePayload>(res, 'Failed to process conversation turn');
 }
@@ -602,6 +684,40 @@ export function subscribeIncidentEvents(
   };
 
   return () => source.close();
+}
+
+export interface ProposalDiffFile {
+  path: string;
+  source_version: string;
+  target_version: string;
+  digest?: string | null;
+  available: boolean;
+  unified_diff: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface ProposalDiffResponse {
+  proposal_id: string;
+  incident_id: string;
+  incident_revision: number;
+  action_revision: number;
+  artifact_digest?: string | null;
+  available: boolean;
+  reason?: string;
+  files: ProposalDiffFile[];
+}
+
+export async function getProposalDiff(
+  proposalId: string,
+  signal?: AbortSignal
+): Promise<ProposalDiffResponse> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/proposals/${encodeURIComponent(proposalId)}/diff`,
+    { signal },
+    10000
+  );
+  return parseJsonOrThrow<ProposalDiffResponse>(res, 'Failed to load remediation diff');
 }
 
 export async function createProposal(

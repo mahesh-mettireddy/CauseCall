@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { DemoSessionInfo } from '../contracts';
-import { createDemoSession } from '../api';
+import { createDemoSession, getEffectiveSessionExpiryMs, renewDemoSession, SessionLifecycleState } from '../api';
 import { KeyRound, ShieldCheck, UserCheck, X } from 'lucide-react';
 
 interface ReviewerSessionModalProps {
   isOpen: boolean;
   session: DemoSessionInfo | null;
+  sessionState?: SessionLifecycleState;
   initialError?: string | null;
   persistenceLabel?: string;
   voiceModeLabel?: string;
@@ -18,6 +19,7 @@ interface ReviewerSessionModalProps {
 export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
   isOpen,
   session,
+  sessionState = 'active',
   initialError,
   persistenceLabel,
   voiceModeLabel,
@@ -148,11 +150,43 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
                 </div>
               )}
               <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
-                <span>Session Expiry:</span>
+                <span>Effective Expiry ({sessionState}):</span>
                 <span className="font-mono text-[var(--cc-text)]">
-                  {new Date(session.idle_expires_at || session.expires_at).toLocaleTimeString()}
+                  {(() => {
+                    const eff = getEffectiveSessionExpiryMs(session);
+                    return eff ? new Date(eff).toLocaleTimeString() : '—';
+                  })()}
                 </span>
               </div>
+              <div className="flex items-center justify-between text-[var(--cc-text-secondary)]">
+                <span>Absolute Lifetime:</span>
+                <span className="font-mono text-[var(--cc-text-muted)]">
+                  {new Date(session.expires_at).toLocaleTimeString()}
+                </span>
+              </div>
+              {sessionState !== 'expired' && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={async () => {
+                      setLoading(true);
+                      setError(null);
+                      try {
+                        const renewed = await renewDemoSession();
+                        onSessionUpdated(renewed);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Unable to renew session');
+                      } finally {
+                        setLoading(false);
+                      }
+                    }}
+                    className="w-full py-1.5 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-accent-fg)]"
+                  >
+                    Extend Idle Window (Keep Same Tenant)
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

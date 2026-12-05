@@ -36,14 +36,39 @@ export interface VoiceLiveBarProps {
   onMicDenied?: () => void;
 }
 
+const VOICE_LANG_STORAGE_KEY = 'causecall_voice_lang';
+
 const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: 'Auto (EN/HI/TE)' },
+  { value: '', label: 'Auto (EN / HI / TE)' },
   { value: 'en', label: 'English' },
-  { value: 'hi', label: 'Hindi (हिन्दी)' },
-  { value: 'te', label: 'Telugu (తెలుగు)' },
+  { value: 'hi', label: 'Hindi' },
+  { value: 'te', label: 'Telugu' },
   { value: 'hinglish', label: 'Hinglish' },
   { value: 'tenglish', label: 'Tenglish' },
 ];
+
+const PERMANENT_WS_CLOSE_REASONS = new Set([
+  'origin_rejected',
+  'auth_required',
+  'session_expired',
+  'voice_scope_denied',
+  'tenant_mismatch',
+  'voice_disabled',
+  'quota_exceeded',
+  'incident_not_found',
+]);
+
+const CLOSE_REASON_MESSAGES: Record<string, string> = {
+  origin_rejected: 'Voice WebSocket blocked due to origin mismatch.',
+  auth_required: 'Session authentication required before starting Live voice.',
+  session_expired: 'Session expired. Start a new session to use Live voice.',
+  voice_scope_denied: 'Guest read-only sessions cannot open Live voice.',
+  tenant_mismatch: 'Session tenant mismatch on voice connection.',
+  voice_disabled: 'Live voice is currently paused by administrator policy.',
+  quota_exceeded: 'Voice quota exhausted for this session or daily allowance.',
+  incident_not_found: 'Selected incident was not found in your active session.',
+  active_lease_exists: 'Another Live voice connection is already active for this session.',
+};
 
 const MAX_RECONNECT_ATTEMPTS = 2;
 
@@ -72,7 +97,15 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const [muted, setMuted] = useState(false);
   const [interrupted, setInterrupted] = useState(false);
   const [rmsLevel, setRmsLevel] = useState(0);
-  const [localLang, setLocalLang] = useState(controlledLang || '');
+  const [localLang, setLocalLang] = useState(() => {
+    if (controlledLang !== undefined) return controlledLang;
+    try {
+      return window.sessionStorage.getItem(VOICE_LANG_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [hasMicStream, setHasMicStream] = useState(false);
   const [userCaption, setUserCaption] = useState('');
   const [assistantCaption, setAssistantCaption] = useState('');
   const [editableCaption, setEditableCaption] = useState('');
@@ -86,6 +119,11 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const effectiveLang = controlledLang !== undefined ? controlledLang : localLang;
   const setEffectiveLang = (next: string) => {
     setLocalLang(next);
+    try {
+      window.sessionStorage.setItem(VOICE_LANG_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
     onLanguageHintChange?.(next);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -110,6 +148,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const voiceStateRef = useRef<VoiceState>(voiceState);
   const reconnectCountRef = useRef(0);
   const manualStopRef = useRef(false);
+  const sessionReadyRef = useRef(false);
+  const connGenRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
   const interruptTimerRef = useRef<number | null>(null);
 
   const markInterrupted = useCallback(() => {
@@ -224,12 +265,19 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    setHasMicStream(false);
     setRmsLevel(0);
   }, []);
 
   const stopSession = useCallback(
     (finalState: VoiceState = 'stopped') => {
       manualStopRef.current = true;
+      sessionReadyRef.current = false;
+      connGenRef.current += 1;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       setInterrupted(false);
       stopAudioCapture();
       stopPlaybackImmediately();
@@ -238,7 +286,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           if (wsRef.current.readyState === WebSocket.OPEN) {
             wsRef.current.send(JSON.stringify({ type: 'audio_end', speech_end_ms: Date.now() }));
           }
-          wsRef.current.close();
+          wsRef.current.close(1000, 'user_stopped');
         } catch {
           // ignore
         }
@@ -254,6 +302,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     return () => {
       if (interruptTimerRef.current !== null) {
         window.clearTimeout(interruptTimerRef.current);
+      }
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
       }
       stopSession('stopped');
       if (playCtxRef.current) {
@@ -274,37 +325,16 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     }
   }, [markInterrupted, nativeLive, stopPlaybackImmediately]);
 
-  const startAudioCapture = useCallback(
-    async (ws: WebSocket) => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setMicPermissionDenied(true);
-        setStatusReason('Microphone capture unavailable in this browser; continuing in text mode below.');
-        onMicDenied?.();
+  const attachStreamToWebSocket = useCallback(
+    async (ws: WebSocket, stream: MediaStream, gen: number) => {
+      if (connGenRef.current !== gen || ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-          },
-        });
-      } catch {
-        setMicPermissionDenied(true);
-        setStatusReason(
-          'Microphone permission denied. Switched to immediate text mode — type below or enable mic access and retry.'
-        );
-        onMicDenied?.();
-        return;
-      }
-
-      setMicPermissionDenied(false);
-      streamRef.current = stream;
-
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) {
+        setStatusReason('Web Audio API unavailable in this browser; continuing in text mode.');
+        return;
+      }
       const ctx = new AudioCtx();
       captureCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
@@ -313,7 +343,14 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       const forwardPcm = (buffer: ArrayBuffer, rms: number) => {
         const pct = Math.min(100, Math.round(rms * 320));
         setRmsLevel(mutedRef.current ? 0 : pct);
-        if (mutedRef.current || ws.readyState !== WebSocket.OPEN) return;
+        if (
+          mutedRef.current ||
+          !sessionReadyRef.current ||
+          ws.readyState !== WebSocket.OPEN ||
+          connGenRef.current !== gen
+        ) {
+          return;
+        }
         const nowMs = Date.now();
         if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
           lastBargeInAt = nowMs;
@@ -329,6 +366,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       if (ctx.audioWorklet) {
         try {
           await ctx.audioWorklet.addModule('/pcm-worklet.js');
+          if (connGenRef.current !== gen) return;
           const worklet = new AudioWorkletNode(ctx, 'causecall-pcm-processor');
           worklet.port.onmessage = (evt) => {
             if (evt.data?.type === 'pcm' && evt.data.buffer) {
@@ -361,7 +399,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       proc.connect(ctx.destination);
       scriptNodeRef.current = proc;
     },
-    [markInterrupted, onMicDenied, stopPlaybackImmediately]
+    [markInterrupted, stopPlaybackImmediately]
   );
 
   const canUseVoice = Boolean(
@@ -381,13 +419,64 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       setVoiceState('unavailable');
       return;
     }
+    if (session.quota_voice_seconds_remaining <= 0) {
+      setStatusReason('Voice quota exhausted for this session; continue using text below.');
+      setVoiceState('quota_exhausted');
+      return;
+    }
 
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     manualStopRef.current = false;
+    sessionReadyRef.current = false;
+    const gen = ++connGenRef.current;
     setInterrupted(false);
     setStatusReason(null);
     setMeasuredAckMs(null);
-    setVoiceState('connecting');
 
+    // 1. Acquire microphone directly from the explicit user gesture BEFORE opening WebSocket
+    let stream = streamRef.current;
+    if (!stream || stream.getTracks().every((t) => t.readyState === 'ended')) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicPermissionDenied(true);
+        setStatusReason('Microphone capture is unsupported in this browser; continuing in text mode below.');
+        setVoiceState('error');
+        onMicDenied?.();
+        return;
+      }
+      setVoiceState('requesting_mic');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+      } catch {
+        if (connGenRef.current !== gen) return;
+        setMicPermissionDenied(true);
+        setStatusReason(
+          'Microphone permission denied. Switched to immediate text mode — enable mic access and retry.'
+        );
+        setVoiceState('error');
+        onMicDenied?.();
+        return;
+      }
+      if (connGenRef.current !== gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      streamRef.current = stream;
+      setHasMicStream(true);
+      setMicPermissionDenied(false);
+    }
+
+    // 2. Open authenticated WebSocket
+    setVoiceState('connecting');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({ session_id: session.session_id });
     if (incidentId) qs.set('incident_id', incidentId);
@@ -397,11 +486,17 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     wsRef.current = ws;
 
     ws.onopen = async () => {
-      reconnectCountRef.current = 0;
-      await startAudioCapture(ws);
+      if (connGenRef.current !== gen) {
+        ws.close(1000, 'stale_socket');
+        return;
+      }
+      if (stream) {
+        await attachStreamToWebSocket(ws, stream, gen);
+      }
     };
 
     ws.onmessage = (evt) => {
+      if (connGenRef.current !== gen) return;
       if (evt.data instanceof ArrayBuffer) {
         playPcm24kChunk(evt.data);
         return;
@@ -411,10 +506,15 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         const msg = JSON.parse(evt.data) as Record<string, any>;
         const t = String(msg.type || '');
         if (t === 'session_ready') {
+          sessionReadyRef.current = true;
+          if (msg.native_live) {
+            reconnectCountRef.current = 0;
+          }
           setInterrupted(false);
           setNativeLive(Boolean(msg.native_live));
           setVoiceState((msg.state as VoiceState) || (msg.native_live ? 'listening' : 'unavailable'));
         } else if (t === 'fallback_notice') {
+          sessionReadyRef.current = false;
           setNativeLive(false);
           setVoiceState('unavailable');
           setStatusReason(String(msg.reason || 'Native Gemini Live unavailable.'));
@@ -484,49 +584,62 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             manualStopRef.current = true;
           }
           setStatusReason(String(msg.message || 'Voice gateway error'));
-          setVoiceState(msg.code === 'quota_exceeded' ? 'unavailable' : 'error');
+          setVoiceState(msg.code === 'quota_exceeded' ? 'quota_exhausted' : 'error');
         }
       } catch {
         // ignore malformed json
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (evt) => {
+      if (connGenRef.current !== gen) return;
+      sessionReadyRef.current = false;
       stopAudioCapture();
       stopPlaybackImmediately();
       setNativeLive(false);
-      if (manualStopRef.current || voiceStateRef.current === 'unavailable') {
+      const reasonCode = (evt.reason || '').trim();
+      if (reasonCode && PERMANENT_WS_CLOSE_REASONS.has(reasonCode)) {
+        manualStopRef.current = true;
+        setStatusReason(CLOSE_REASON_MESSAGES[reasonCode] || `Voice closed (${reasonCode}).`);
+        setVoiceState(reasonCode === 'quota_exceeded' ? 'quota_exhausted' : 'error');
+        return;
+      }
+      if (manualStopRef.current || voiceStateRef.current === 'unavailable' || voiceStateRef.current === 'quota_exhausted') {
         return;
       }
       if (reconnectCountRef.current < MAX_RECONNECT_ATTEMPTS) {
         reconnectCountRef.current += 1;
         setVoiceState('reconnecting');
-        window.setTimeout(() => {
-          if (!manualStopRef.current) {
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (!manualStopRef.current && connGenRef.current === gen) {
             connectVoice();
           }
         }, 1200);
       } else {
-        setVoiceState('stopped');
+        setStatusReason((prev) => prev || 'Voice connection closed after retry limit; continue in text or retry.');
+        setVoiceState('error');
       }
     };
 
     ws.onerror = () => {
-      setStatusReason('WebSocket connection error; continue in text mode or retry.');
+      if (connGenRef.current !== gen) return;
+      setStatusReason((prev) => prev || 'WebSocket connection error; check mic/network or continue in text mode.');
     };
   }, [
+    attachStreamToWebSocket,
     canUseVoice,
     effectiveLang,
     incidentId,
     markInterrupted,
     onAssistantTranscriptFinal,
     onConfirmationFeedback,
+    onMicDenied,
     onProposalReadback,
     onToolEvent,
     onUserTranscriptFinal,
     playPcm24kChunk,
     session,
-    startAudioCapture,
     stopAudioCapture,
     stopPlaybackImmediately,
   ]);
@@ -546,13 +659,17 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     );
   };
 
-  const isActive =
+  const isConnecting =
+    voiceState === 'requesting_mic' ||
     voiceState === 'connecting' ||
+    voiceState === 'reconnecting';
+  const isActive =
+    isConnecting ||
     voiceState === 'listening' ||
     voiceState === 'investigating' ||
     voiceState === 'speaking' ||
-    voiceState === 'awaiting_approval' ||
-    voiceState === 'reconnecting';
+    voiceState === 'awaiting_approval';
+  const showMuteControl = isActive && !isConnecting && hasMicStream && nativeLive;
 
   const statusPillCls =
     displayStatus === 'Listening'
@@ -612,28 +729,33 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             {!isActive ? (
               <button
                 type="button"
-                onClick={connectVoice}
-                disabled={!canUseVoice}
+                onClick={() => {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted'}
                 className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
               >
                 <Mic className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Start Voice</span>
+                <span>{voiceState === 'error' ? 'Retry Voice' : 'Start Voice'}</span>
               </button>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={() => setMuted((m) => !m)}
-                  aria-pressed={muted}
-                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
-                >
-                  {muted ? (
-                    <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
-                  ) : (
-                    <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
-                  )}
-                  <span>{muted ? 'Unmute' : 'Mute'}</span>
-                </button>
+                {showMuteControl && (
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    aria-pressed={muted}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
+                  >
+                    {muted ? (
+                      <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                    )}
+                    <span>{muted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                )}
                 {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
                   <button
                     type="button"
@@ -650,7 +772,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                   className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
                 >
                   <Square className="w-3 h-3" aria-hidden="true" />
-                  <span>End</span>
+                  <span>{isConnecting ? 'Cancel Connection' : 'End'}</span>
                 </button>
               </>
             )}
@@ -696,28 +818,33 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             {!isActive ? (
               <button
                 type="button"
-                onClick={connectVoice}
-                disabled={!canUseVoice}
+                onClick={() => {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted'}
                 className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
               >
                 <Mic className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Voice Call</span>
+                <span>{voiceState === 'error' ? 'Retry Voice' : 'Voice Call'}</span>
               </button>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={() => setMuted((m) => !m)}
-                  aria-pressed={muted}
-                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-xs font-medium"
-                >
-                  {muted ? (
-                    <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
-                  ) : (
-                    <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
-                  )}
-                  <span>{muted ? 'Unmute' : 'Mute'}</span>
-                </button>
+                {showMuteControl && (
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    aria-pressed={muted}
+                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-xs font-medium"
+                  >
+                    {muted ? (
+                      <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                    )}
+                    <span>{muted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                )}
                 {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
                   <button
                     type="button"
@@ -734,7 +861,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                   className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
                 >
                   <Square className="w-3 h-3" aria-hidden="true" />
-                  <span>Stop</span>
+                  <span>{isConnecting ? 'Cancel' : 'Stop'}</span>
                 </button>
               </>
             )}

@@ -8,6 +8,8 @@ import {
 } from '../contracts';
 import {
   exportIncidentReport,
+  getProposalDiff,
+  ProposalDiffResponse,
   reconcileOperation,
   submitProposalDecision,
   verifyIncidentClose,
@@ -118,6 +120,9 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [speakingReadback, setSpeakingReadback] = useState(false);
+  const [proposalDiff, setProposalDiff] = useState<ProposalDiffResponse | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   const payload = proposal?.canonical_payload || {};
   useEffect(() => {
@@ -131,6 +136,30 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     setShowRejectInput(false);
     setConfirmationPhrase('');
     setError(null);
+  }, [proposal?.proposal_id, proposal?.action_revision]);
+
+  useEffect(() => {
+    if (!proposal?.proposal_id) {
+      setProposalDiff(null);
+      setDiffError(null);
+      return;
+    }
+    let cancelled = false;
+    setDiffLoading(true);
+    setDiffError(null);
+    getProposalDiff(proposal.proposal_id)
+      .then((res) => {
+        if (!cancelled) setProposalDiff(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setDiffError(err instanceof Error ? err.message : 'Unable to load remediation diff');
+      })
+      .finally(() => {
+        if (!cancelled) setDiffLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [proposal?.proposal_id, proposal?.action_revision]);
 
   const isGuest = session?.role !== 'reviewer' && session?.role !== 'visitor';
@@ -398,6 +427,60 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
             <p className="text-xs font-mono text-[var(--cc-text-secondary)] leading-relaxed">
               {proposal.readback_text}
             </p>
+          </div>
+
+          {/* Genuine Before/After Remediation Diff */}
+          <div className="p-3.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold uppercase tracking-wider text-[var(--cc-text-muted)]">
+                Reviewed Patch Diff (rev {proposal.action_revision})
+              </span>
+              {proposalDiff?.artifact_digest && (
+                <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
+                  digest {proposalDiff.artifact_digest.slice(0, 12)}
+                </span>
+              )}
+            </div>
+            {diffLoading ? (
+              <div className="text-xs text-[var(--cc-text-muted)]">Loading reviewed patch diff…</div>
+            ) : diffError ? (
+              <div className="text-xs text-[var(--cc-warning-fg)]">{diffError}</div>
+            ) : proposalDiff?.available && proposalDiff.files.length > 0 ? (
+              <div className="space-y-2">
+                {proposalDiff.files.map((f) => (
+                  <details key={f.path} open className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-code-bg)] overflow-hidden">
+                    <summary className="px-3 py-1.5 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2 cursor-pointer bg-[var(--cc-surface)] text-[var(--cc-text)]">
+                      <span>{f.path}</span>
+                      <span className="text-[var(--cc-text-muted)]">
+                        {f.source_version} → {f.target_version} · +{f.additions} / -{f.deletions}
+                      </span>
+                    </summary>
+                    <pre className="p-2.5 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-56">
+                      {f.unified_diff.split('\n').map((line, i) => (
+                        <div
+                          key={i}
+                          className={
+                            line.startsWith('+') && !line.startsWith('+++')
+                              ? 'text-[var(--cc-success-fg)]'
+                              : line.startsWith('-') && !line.startsWith('---')
+                                ? 'text-[var(--cc-danger-fg)]'
+                                : line.startsWith('@@')
+                                  ? 'text-[var(--cc-accent-fg)]'
+                                  : 'text-[var(--cc-text-secondary)]'
+                          }
+                        >
+                          {line}
+                        </div>
+                      ))}
+                    </pre>
+                  </details>
+                ))}
+              </div>
+            ) : (
+              <div className="text-xs text-[var(--cc-text-secondary)]">
+                {proposalDiff?.reason || 'No file patch diff attached to this proposal.'}
+              </div>
+            )}
           </div>
 
           {voiceFeedback && (
@@ -799,6 +882,42 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               </dl>
             </div>
           </div>
+
+          {/* Measured Resolution Telemetry (genuine timestamps & verification outcomes only) */}
+          {isVerifiedResolved && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                <div className="text-[11px] text-[var(--cc-text-muted)]">End-to-End Duration</div>
+                <div className="font-mono font-semibold text-[var(--cc-text)] mt-0.5">
+                  {(() => {
+                    const start = Date.parse(incident.detected_at);
+                    const end = Date.parse(incident.resolved_at || latestVerification.verified_at);
+                    if (Number.isNaN(start) || Number.isNaN(end) || end < start) return '—';
+                    const sec = Math.round((end - start) / 1000);
+                    return sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+                  })()}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                <div className="text-[11px] text-[var(--cc-text-muted)]">Regression Suite</div>
+                <div className="font-mono font-semibold text-[var(--cc-success-fg)] mt-0.5">
+                  {latestVerification.pytest_passed ? 'Passed' : 'Failed'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                <div className="text-[11px] text-[var(--cc-text-muted)]">Same-Input Replay</div>
+                <div className="font-mono font-semibold text-[var(--cc-success-fg)] mt-0.5">
+                  {latestVerification.same_input_verified ? 'Verified' : 'Mismatch'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                <div className="text-[11px] text-[var(--cc-text-muted)]">Execution Receipt</div>
+                <div className="font-mono font-semibold text-[var(--cc-text)] mt-0.5">
+                  {operation?.status || 'VERIFIED'}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Regression Suite Proof + Report Export & Audit */}
           <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs">

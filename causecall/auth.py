@@ -221,8 +221,8 @@ def create_demo_session(
         role = "guest_readonly"
         scopes = ["incidents:read", "sandbox:read", "operations:read", "mcp:read"]
 
-    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "600")))
-    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "1800")))
+    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
     effective_idle = min(ttl_seconds, idle_seconds)
     is_interactive = role in ("reviewer", "visitor")
     runtime_cfg = store.get_runtime_quota_config() if hasattr(store, "get_runtime_quota_config") else None
@@ -270,7 +270,7 @@ def set_session_cookie(
     request: Optional[Request] = None,
 ) -> None:
     """Attach signed HttpOnly SameSite=Lax cookie and token header to response."""
-    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "600")))
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "1800")))
     is_https = False
     if request is not None:
         forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
@@ -337,18 +337,63 @@ def authenticate_token(token: str, store: StateStore) -> DemoSessionInfo:
         try:
             idle_dt = datetime.fromisoformat(session.idle_expires_at.replace("Z", "+00:00"))
             if idle_dt <= now:
-                raise HTTPException(status_code=401, detail="Session expired due to inactivity")
+                active_work = False
+                try:
+                    from causecall.workflow import get_turn_coordinator
+
+                    if get_turn_coordinator().has_active_tenant_turn(session.tenant_id):
+                        active_work = True
+                except Exception:
+                    pass
+                if not active_work:
+                    leases = getattr(store, "_voice_leases", None)
+                    if isinstance(leases, dict) and session.session_id in leases:
+                        active_work = True
+                if not active_work:
+                    raise HTTPException(status_code=401, detail="Session expired due to inactivity")
+        except HTTPException:
+            raise
         except ValueError:
             raise HTTPException(status_code=401, detail="Invalid session idle expiration")
-        idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
+        idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
         new_idle_dt = min(exp_dt, now + timedelta(seconds=idle_seconds))
         new_idle_iso = new_idle_dt.isoformat().replace("+00:00", "Z")
         if hasattr(store, "touch_session"):
             try:
-                session = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+                touched = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+                if touched is not None:
+                    session = touched
             except Exception:
                 pass
     return session
+
+
+def renew_demo_session(
+    request: Request,
+    store: StateStore,
+) -> tuple[DemoSessionInfo, str]:
+    """Extend idle expiry (bounded by absolute expires_at) for a valid signed session without changing tenant."""
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=False)
+    now = _utc_now()
+    try:
+        exp_dt = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid session expiration")
+    if exp_dt <= now:
+        raise HTTPException(status_code=401, detail="Session absolute lifetime expired; start a new session")
+    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
+    new_idle_dt = min(exp_dt, now + timedelta(seconds=idle_seconds))
+    new_idle_iso = new_idle_dt.isoformat().replace("+00:00", "Z")
+    if hasattr(store, "touch_session"):
+        touched = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+        if touched is not None:
+            session = touched
+        else:
+            session = session.model_copy(update={"idle_expires_at": new_idle_iso})
+    else:
+        session = session.model_copy(update={"idle_expires_at": new_idle_iso})
+    token = sign_session_token(session)
+    return session, token
 
 
 def authenticate_request(

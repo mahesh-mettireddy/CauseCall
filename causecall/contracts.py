@@ -357,7 +357,8 @@ class TurnRequest(BaseModel):
     client_request_id: str = Field(..., min_length=4, max_length=128)
     modality: Literal["text", "voice", "a2a"] = "text"
     language_hint: Optional[str] = Field(default=None, max_length=32)
-    steering_action: Optional[Literal["guide", "pause", "redirect", "resume", "stop"]] = None
+    steering_action: Optional[Literal["ask", "guide", "pause", "redirect", "resume", "stop"]] = None
+    read_only: bool = False
     attachment_ids: list[str] = Field(default_factory=list)
 
 

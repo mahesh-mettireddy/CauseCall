@@ -57,10 +57,15 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       if (investigationId) {
         const data = await getAuditChain(investigationId);
         setEntries(data);
+        const res = await verifyAudit();
+        setVerifyStatus(res);
         return;
       }
       setEntries([]);
+      const res = await verifyAudit();
+      setVerifyStatus(res);
     } catch (err) {
+      setVerifyStatus(null);
       setError(err instanceof Error ? err.message : 'Failed to load audit chain');
     } finally {
       setLoading(false);
@@ -69,9 +74,11 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
 
   const handleVerify = useCallback(async () => {
     setVerifying(true);
+    setError(null);
     try {
       if (incidentId) {
         const bundle = await getIncidentAuditBundle(incidentId);
+        setEntries(bundle.entries);
         if (bundle.chain_verification) {
           setVerifyStatus({
             valid: Boolean(bundle.chain_verification.valid),
@@ -84,22 +91,18 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       const res = await verifyAudit();
       setVerifyStatus(res);
     } catch (err: any) {
-      setVerifyStatus({
-        valid: false,
-        entries_checked: entries.length,
-        message: err?.message || 'Verification unavailable',
-      });
+      setVerifyStatus(null);
+      setError(err?.message || 'Unable to reach audit verification endpoint');
     } finally {
       setVerifying(false);
     }
-  }, [incidentId, entries.length]);
+  }, [incidentId]);
 
   useEffect(() => {
     if (!isOpen) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     closeBtnRef.current?.focus();
     fetchEntries();
-    handleVerify();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -108,7 +111,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       window.removeEventListener('keydown', onKey);
       previousFocusRef.current?.focus?.();
     };
-  }, [isOpen, fetchEntries, handleVerify, onClose]);
+  }, [isOpen, fetchEntries, onClose]);
 
   if (!isOpen) return null;
 
@@ -164,7 +167,12 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
             ) : verifyStatus ? (
               <div className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-lg bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)] border border-[var(--cc-danger-border)]">
                 <ShieldAlert className="w-4 h-4" aria-hidden="true" />
-                <span>Verification Failed: {verifyStatus.message}</span>
+                <span>Integrity Verification Failed: {verifyStatus.message}</span>
+              </div>
+            ) : error ? (
+              <div className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-lg bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border border-[var(--cc-warning-border)]">
+                <ShieldAlert className="w-4 h-4" aria-hidden="true" />
+                <span>Audit Fetch Error (Chain Not Evaluated)</span>
               </div>
             ) : (
               <div className="text-xs text-[var(--cc-text-muted)]">Verifying chain integrity…</div>

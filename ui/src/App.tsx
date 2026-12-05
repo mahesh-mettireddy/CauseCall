@@ -1,13 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { DemoSessionInfo, VoiceState } from './contracts';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DemoSessionInfo, IncidentRecord, VoiceState } from './contracts';
 import {
   CauseCallApiError,
   CauseCallReadiness,
   createDemoSession,
   getDemoSession,
+  getEffectiveSessionExpiryMs,
   getReadiness,
   getStoredSession,
   getVoiceLiveStatus,
+  listIncidents,
+  onAuthExpired,
+  renewDemoSession,
+  SessionLifecycleState,
+  setStoredSession,
   VoiceLiveStatusInfo,
 } from './api';
 import { WorkspaceScreen } from './screens/WorkspaceScreen';
@@ -30,11 +36,12 @@ import {
 
 type AppView = 'workspace' | 'incidents' | 'sandbox';
 
-function formatRemainingMinutes(iso?: string | null): string | null {
-  if (!iso) return null;
-  const diffMs = Date.parse(iso) - Date.now();
-  if (Number.isNaN(diffMs) || diffMs <= 0) return '0m';
-  const mins = Math.ceil(diffMs / 60000);
+function formatRemainingCountdown(ms: number | null): string | null {
+  if (ms === null) return null;
+  if (ms <= 0) return '0m';
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.ceil(ms / 60000);
   if (mins >= 60) {
     const hrs = Math.floor(mins / 60);
     const rem = mins % 60;
@@ -43,10 +50,31 @@ function formatRemainingMinutes(iso?: string | null): string | null {
   return `${mins}m`;
 }
 
+function readUrlState(): { view: AppView; incidentId: string | null } {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const rawView = sp.get('view');
+    const view: AppView =
+      rawView === 'incidents' || rawView === 'sandbox' ? rawView : 'workspace';
+    const inc = sp.get('incident')?.trim() || null;
+    return { view, incidentId: inc };
+  } catch {
+    return { view: 'workspace', incidentId: null };
+  }
+}
+
 export default function App() {
-  const [activeView, setActiveView] = useState<AppView>('workspace');
-  const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
+  const initialUrl = useMemo(() => readUrlState(), []);
+  const [activeView, setActiveView] = useState<AppView>(initialUrl.view);
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(initialUrl.incidentId);
   const [session, setSession] = useState<DemoSessionInfo | null>(() => getStoredSession());
+  const [sessionState, setSessionState] = useState<SessionLifecycleState>(() =>
+    getStoredSession() ? 'initializing' : 'initializing'
+  );
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
+  const [incidentsLoading, setIncidentsLoading] = useState(false);
   const [readiness, setReadiness] = useState<CauseCallReadiness | null>(null);
   const [readinessError, setReadinessError] = useState(false);
   const [voiceStatusInfo, setVoiceStatusInfo] = useState<VoiceLiveStatusInfo | null>(null);
@@ -58,6 +86,8 @@ export default function App() {
   const [sessionModalErr, setSessionModalErr] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [lightTheme, setLightTheme] = useState(false);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const bootstrappedRef = useRef(false);
 
   const refreshSystemStatus = useCallback(async () => {
     setReadinessError(false);
@@ -79,58 +109,124 @@ export default function App() {
     }
   }, []);
 
+  const refreshIncidents = useCallback(async () => {
+    if (!getStoredSession()) return;
+    setIncidentsLoading(true);
+    try {
+      const items = await listIncidents({ limit: 50 });
+      setIncidents(items);
+    } catch {
+      // Auth expiry handled globally by onAuthExpired
+    } finally {
+      setIncidentsLoading(false);
+    }
+  }, []);
+
   const refreshSession = useCallback(async () => {
     try {
       const next = await getDemoSession();
       setSession(next);
-    } catch {
-      // Non-blocking
+      setSessionState(next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSessionNotice(null);
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 401) {
+        setSession(null);
+        setSessionState('expired');
+        setSessionNotice(err.message || 'Session expired. Start a new session to continue.');
+      } else if (err instanceof CauseCallApiError && err.status === 429) {
+        setSessionState('quota_exhausted');
+      }
     }
   }, []);
+
+  const startFreshVisitorSession = useCallback(async () => {
+    setSessionState('initializing');
+    setSessionNotice(null);
+    setSessionModalErr(null);
+    try {
+      const visitorSession = await createDemoSession({
+        mode: 'visitor',
+        reviewer_label: 'visitor',
+      });
+      setSession(visitorSession);
+      setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSelectedIncidentId(null);
+      setIncidents([]);
+      await refreshIncidents();
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 429) {
+        setSessionState('quota_exhausted');
+        setSessionNotice(err.message);
+      } else {
+        setSessionState('unavailable');
+        setSessionModalErr(err instanceof Error ? err.message : 'Unable to start session');
+      }
+    }
+  }, [refreshIncidents]);
 
   useEffect(() => {
     refreshSystemStatus();
   }, [refreshSystemStatus]);
 
-  // Non-blocking demo session bootstrap (visitor -> reviewer -> guest fallback)
+  // Listen for 401 auth expiration globally without silently replacing the tenant
   useEffect(() => {
-    if (session) return;
+    return onAuthExpired((reason) => {
+      setSession(null);
+      setSessionState('expired');
+      setSessionNotice(reason || 'Session expired. Start a new session to continue.');
+    });
+  }, []);
+
+  // Track genuine user activity for bounded idle renewal
+  useEffect(() => {
+    const bump = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+    };
+  }, []);
+
+  // Authoritative session bootstrap & validation (validates cached/cookie session before treating as active)
+  useEffect(() => {
+    if (bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
     let cancelled = false;
     (async () => {
+      try {
+        const existing = await getDemoSession();
+        if (!cancelled) {
+          setSession(existing);
+          setSessionState(existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionNotice(null);
+        }
+        return;
+      } catch {
+        // No valid existing signed cookie session; bootstrap a fresh visitor session cleanly
+        setStoredSession(null);
+      }
       try {
         const visitorSession = await createDemoSession({
           mode: 'visitor',
           reviewer_label: 'visitor',
         });
-        if (!cancelled) setSession(visitorSession);
+        if (!cancelled) {
+          setSession(visitorSession);
+          setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionNotice(null);
+        }
         return;
       } catch (err) {
-        if (err instanceof CauseCallApiError && ![401, 403, 422].includes(err.status)) {
-          if (!cancelled) {
-            setSessionModalErr(err.message);
-          }
-          return;
-        }
-      }
-      try {
-        const revSession = await createDemoSession({
-          mode: 'reviewer',
-          reviewer_label: 'reviewer',
-        });
-        if (!cancelled) setSession(revSession);
-      } catch (err) {
-        if (err instanceof CauseCallApiError && (err.status === 401 || err.status === 403)) {
-          try {
-            const guestSession = await createDemoSession({
-              mode: 'guest',
-              reviewer_label: 'guest',
-            });
-            if (!cancelled) {
-              setSession(guestSession);
-              setSessionModalErr('Reviewer access code required for actions; running in Guest Read-Only mode.');
-            }
-          } catch {
-            // Shell remains usable even if session endpoint is unavailable
+        if (!cancelled) {
+          if (err instanceof CauseCallApiError && err.status === 429) {
+            setSessionState('quota_exhausted');
+            setSessionNotice(err.message);
+          } else {
+            setSessionState('unavailable');
+            setSessionModalErr(err instanceof Error ? err.message : 'Session initialization failed');
           }
         }
       }
@@ -138,7 +234,76 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [session]);
+  }, []);
+
+  // Load shared incident list whenever authenticated session ID changes
+  useEffect(() => {
+    if (session?.session_id && sessionState === 'active') {
+      refreshIncidents();
+    }
+  }, [session?.session_id, sessionState, refreshIncidents]);
+
+  // URL query sync (?view=...&incident=...) + browser Back/Forward support
+  useEffect(() => {
+    const sp = new URLSearchParams(window.location.search);
+    sp.set('view', activeView);
+    if (selectedIncidentId) {
+      sp.set('incident', selectedIncidentId);
+    } else {
+      sp.delete('incident');
+    }
+    const nextSearch = `?${sp.toString()}`;
+    if (window.location.search !== nextSearch) {
+      window.history.pushState({ view: activeView, incidentId: selectedIncidentId }, '', nextSearch);
+    }
+  }, [activeView, selectedIncidentId]);
+
+  useEffect(() => {
+    const onPop = () => {
+      const next = readUrlState();
+      setActiveView(next.view);
+      setSelectedIncidentId(next.incidentId);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // Live 5s countdown ticker + bounded authenticated idle renewal while active
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (!session) return;
+      const effMs = getEffectiveSessionExpiryMs(session);
+      if (effMs === null) return;
+      const remaining = effMs - now;
+      const absRemaining = Date.parse(session.expires_at) - now;
+      if (remaining <= 0) {
+        setStoredSession(null);
+        setSession(null);
+        setSessionState('expired');
+        setSessionNotice('Your session expired. Start a new session to continue.');
+        return;
+      }
+      if (remaining <= 90_000) {
+        const recentlyActive = now - lastActivityAtRef.current < 120_000 || liveNativeActive;
+        if (recentlyActive && absRemaining > 15_000 && sessionState !== 'renewing') {
+          setSessionState('renewing');
+          renewDemoSession()
+            .then((renewed) => {
+              setSession(renewed);
+              setSessionState('active');
+            })
+            .catch(() => {
+              setSessionState('expiring');
+            });
+        } else if (sessionState === 'active') {
+          setSessionState('expiring');
+        }
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [session, sessionState, liveNativeActive]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -172,17 +337,31 @@ export default function App() {
           ? 'Native Live Ready'
           : 'Text Fallback';
 
+  const effectiveExpiryMs = useMemo(() => getEffectiveSessionExpiryMs(session), [session]);
+
   const sessionPillText = useMemo(() => {
+    if (sessionState === 'initializing' && !session) return 'Initializing…';
+    if (sessionState === 'expired') return 'Session Expired';
+    if (sessionState === 'quota_exhausted') return 'Quota Exhausted';
+    if (sessionState === 'unavailable') return 'Unavailable';
     if (!session) return 'Session';
     const roleLabel =
-      session.role === 'reviewer' ? 'Reviewer' : session.role === 'visitor' ? 'Active' : 'Guest';
-    const rem = formatRemainingMinutes(session.idle_expires_at || session.expires_at);
+      sessionState === 'renewing'
+        ? 'Renewing…'
+        : sessionState === 'expiring'
+          ? 'Expiring'
+          : session.role === 'reviewer'
+            ? 'Reviewer'
+            : session.role === 'visitor'
+              ? 'Active'
+              : 'Guest';
+    const rem = formatRemainingCountdown(effectiveExpiryMs !== null ? effectiveExpiryMs - nowMs : null);
     const budget =
       typeof session.tool_calls_limit === 'number'
         ? `${session.tool_calls_used ?? 0}/${session.tool_calls_limit} tools`
         : `${session.quota_turns_remaining} turns`;
     return rem ? `${roleLabel} • ${rem} • ${budget}` : `${roleLabel} • ${budget}`;
-  }, [session]);
+  }, [session, sessionState, effectiveExpiryMs, nowMs]);
 
   const openIncidentInWorkspace = (incidentId: string) => {
     setSelectedIncidentId(incidentId);
@@ -241,9 +420,6 @@ export default function App() {
               <div className="min-w-0">
                 <span className="font-semibold text-base tracking-tight block leading-none text-[var(--cc-text)]">
                   CauseCall
-                </span>
-                <span className="text-[11px] text-[var(--cc-text-muted)] truncate hidden xl:block mt-0.5">
-                  Every incident has a cause. Just ask.
                 </span>
               </div>
             </button>
@@ -308,11 +484,43 @@ export default function App() {
         </div>
       </header>
 
+      {/* Explicit Session Expired / Quota Banner (never silently swaps tenant) */}
+      {(sessionState === 'expired' || sessionState === 'quota_exhausted' || sessionState === 'unavailable') && (
+        <div
+          role="alert"
+          className="border-b border-[var(--cc-warning-border)] bg-[var(--cc-warning-soft)] px-4 py-2.5 text-xs text-[var(--cc-warning-fg)]"
+        >
+          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>
+                {sessionState === 'expired'
+                  ? 'Session Expired:'
+                  : sessionState === 'quota_exhausted'
+                    ? 'Session Quota Exhausted:'
+                    : 'Session Unavailable:'}
+              </strong>{' '}
+              {sessionNotice || 'Your previous session is no longer active.'}
+            </span>
+            <button
+              type="button"
+              onClick={startFreshVisitorSession}
+              className="px-3 py-1.5 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold text-xs"
+            >
+              Start New Session
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Three-View Body */}
       <main id="main-content" className="flex-1 flex flex-col min-h-0">
         {activeView === 'workspace' && (
           <WorkspaceScreen
             session={session}
+            sessionState={sessionState}
+            sharedIncidents={incidents}
+            sharedIncidentsLoading={incidentsLoading}
+            onRefreshIncidents={refreshIncidents}
             selectedIncidentId={selectedIncidentId}
             voiceStatusInfo={voiceStatusInfo}
             defaultTargetRepo={readiness?.defaults?.target_repo}
@@ -333,6 +541,9 @@ export default function App() {
         {activeView === 'incidents' && (
           <IncidentsScreen
             session={session}
+            sharedIncidents={incidents}
+            sharedLoading={incidentsLoading}
+            onRefreshIncidents={refreshIncidents}
             onOpenIncident={openIncidentInWorkspace}
             onNavigateSandbox={() => setActiveView('sandbox')}
           />
@@ -341,6 +552,7 @@ export default function App() {
         {activeView === 'sandbox' && (
           <SandboxScreen
             session={session}
+            onIncidentsChanged={refreshIncidents}
             onInvestigateIncident={openIncidentInWorkspace}
             onOpenSessionModal={() => setIsSessionModalOpen(true)}
           />
@@ -419,6 +631,7 @@ export default function App() {
       <ReviewerSessionModal
         isOpen={isSessionModalOpen}
         session={session}
+        sessionState={sessionState}
         initialError={sessionModalErr}
         persistenceLabel={persistenceLabel}
         voiceModeLabel={voiceModeLabel}
@@ -427,6 +640,8 @@ export default function App() {
         onClose={() => setIsSessionModalOpen(false)}
         onSessionUpdated={(next) => {
           setSession(next);
+          setSessionState(next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionNotice(null);
           setSessionModalErr(null);
         }}
       />

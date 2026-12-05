@@ -1,6 +1,8 @@
 # CauseCall
 
 > Every incident has a cause. Just ask.
+>
+> **Live Application:** https://causecall-staging-vwwtwgefpa-el.a.run.app
 
 CauseCall is a voice-native incident response and governed remediation platform. Operating as an evidentiary bridge between live production telemetry, source repositories, operational runbooks, and engineering teams, CauseCall enables on-call engineers to investigate complex outages hands-free through low-latency full-duplex voice dialogue, automatically correlate error anomalies with pinned Git commits, enforce cryptographic human approval for all mutations, and mathematically verify fixes via before/after regression testing in isolated sandboxes before closing incidents.
 
@@ -630,10 +632,10 @@ causecall/
 
 ## 21. Known Limitations
 
-- **Live Voice Connectivity**: Gemini Live bidirectional audio streaming requires active WebSocket network connectivity to supported Google Cloud locations. When unconfigured, the system operates in typed chat mode with an explicit status indicator.
+- **Live Voice Connectivity**: Gemini Live bidirectional audio streaming (`WS /api/voice/live`) requires an unrestricted browser microphone permission grant and active WebSocket connectivity to Vertex AI (`us-central1` live endpoint). Headless/managed browsers without microphone hardware cannot complete end-to-end human speech capture, so live voice audio & barge-in require manual microphone verification in a standard browser; when mic capture is unavailable or denied, CauseCall transitions cleanly to text mode.
 - **External Write Credentials**: GitHub PR and Jira ticket mutations require active operator tokens (`GITHUB_TOKEN`, `JIRA_API_TOKEN`). In the absence of credentials, external actions fail closed with clear diagnostics.
-- **Container Testing**: Executing `docker compose up` locally requires a running Docker daemon on the host.
-- **In-Memory AST Cache Scope**: AST caches are in-memory and instance-local; multi-instance horizontal scaling relies on the persistent storage backend for state synchronization.
+- **Runtime Quotas & Session Lifetimes**: Visitor sessions enforce bounded absolute (`CAUSECALL_SESSION_TTL_SECONDS`, default `1800s`) and idle (`CAUSECALL_SESSION_IDLE_SECONDS`, default `600s`) lifetimes alongside Firestore runtime-configurable visitor/voice/model quotas (`scripts/manage_quotas.py`).
+- **In-Memory AST Cache Scope**: AST caches are in-memory and instance-local; multi-instance horizontal scaling relies on Firestore Native for authoritative incident, session, quota, and audit-chain state.
 
 ---
 

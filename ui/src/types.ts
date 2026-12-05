@@ -305,7 +305,7 @@ export interface ScenarioMeta {
   default_evidence_update?: string;
 }
 
-export type SteeringAction = 'guide' | 'pause' | 'redirect' | 'resume' | 'stop';
+export type SteeringAction = 'ask' | 'guide' | 'pause' | 'redirect' | 'resume' | 'stop';
 
 export interface TurnMeasurements {
   latency_ms?: number;

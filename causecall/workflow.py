@@ -122,6 +122,11 @@ class TurnCoordinator:
         with self._lock:
             return bool(self._active_tasks.get(key))
 
+    def has_active_tenant_turn(self, tenant_id: str) -> bool:
+        prefix = f"{tenant_id}:"
+        with self._lock:
+            return any(k.startswith(prefix) and bool(tasks) for k, tasks in self._active_tasks.items())
+
 
 _default_coordinator = TurnCoordinator()
 
@@ -144,6 +149,7 @@ class WorkflowState(TypedDict, total=False):
     modality: str
     auto_propose: bool
     read_only: bool
+    ask_only: bool
     human_context_source: str
     steering_action: Optional[str]
     attachment_ids: list[str]
@@ -559,6 +565,7 @@ class CauseCallWorkflow:
     def _compile_graph(self) -> Any:
         graph = StateGraph(WorkflowState)
         graph.add_node("intake", self._node_intake)
+        graph.add_node("ask_clarify", self._node_ask_clarify)
         graph.add_node("scoped_context", self._node_scoped_context)
         graph.add_node("investigate", self._node_investigate)
         graph.add_node("verify", self._node_verify)
@@ -570,9 +577,12 @@ class CauseCallWorkflow:
         graph.add_edge(START, "intake")
         graph.add_conditional_edges(
             "intake",
-            lambda s: "finalize" if (s.get("cancelled") or s.get("paused") or s.get("stopped")) else "scoped_context",
-            {"finalize": "finalize", "scoped_context": "scoped_context"},
+            lambda s: "finalize"
+            if (s.get("cancelled") or s.get("paused") or s.get("stopped"))
+            else ("ask_clarify" if s.get("ask_only") else "scoped_context"),
+            {"finalize": "finalize", "ask_clarify": "ask_clarify", "scoped_context": "scoped_context"},
         )
+        graph.add_edge("ask_clarify", "finalize")
         graph.add_conditional_edges(
             "scoped_context",
             lambda s: "finalize" if s.get("cancelled") else "investigate",
@@ -828,12 +838,110 @@ class CauseCallWorkflow:
                 {"status": IncidentStatus.INVESTIGATING.value},
             )
 
+        has_existing_evidence = bool(
+            incident.verified_report_ref or self._store.list_artifacts(tenant_id, incident_id)
+        )
+        ask_only = bool(state.get("read_only") and has_existing_evidence)
+
         return {
             "incident": incident,
             "human_context_source": effective_source,
             "is_contradiction_turn": is_contradiction,
+            "ask_only": ask_only,
             "cancelled": self._is_cancelled(state),
             **resumed_updates,
+        }
+
+    async def _node_ask_clarify(self, state: WorkflowState) -> dict[str, Any]:
+        """Answer follow-up questions strictly from existing verified evidence without re-running specialists or bumping revision."""
+        tenant_id = state["tenant_id"]
+        incident_id = state["incident_id"]
+        turn_id = state["turn_id"]
+        incident = self._store.get_incident(tenant_id, incident_id) or state["incident"]
+        clean_msg = state["clean_message"]
+
+        artifacts = self._store.list_artifacts(tenant_id, incident_id)
+        proposals = self._store.list_proposals(tenant_id, incident_id)
+        verifications = self._store.list_verifications(tenant_id, incident_id)
+        latest_prop = next((p for p in reversed(proposals) if p.status == "pending"), proposals[-1] if proposals else None)
+
+        evidence_lines = [
+            f"- [{a.kind.value}] {a.title}: {a.summary[:240]}"
+            for a in artifacts[:6]
+        ]
+        tx = incident.last_transaction or {}
+        tx_summary = (
+            f"Last sandbox tx: status={tx.get('status')}, error={tx.get('error_code')}, "
+            f"culprit={tx.get('culprit_file')}, amount_minor={tx.get('amount_minor')}, fee_minor={tx.get('fee_minor')}"
+            if tx
+            else "No sandbox tx snapshot."
+        )
+        verif_summary = (
+            f"Latest regression verification: passed={verifications[-1].passed}, sha={verifications[-1].runtime_sha[:10]}"
+            if verifications
+            else "No post-fix regression verification yet."
+        )
+        prop_summary = (
+            f"Latest proposal {latest_prop.proposal_id} (rev {latest_prop.action_revision}, status={latest_prop.status}): {latest_prop.action_kind.value}"
+            if latest_prop
+            else "No remediation proposal drafted yet."
+        )
+
+        answer: Optional[str] = None
+        runtime = get_ai_runtime()
+        if runtime.status.configured:
+            try:
+                prompt = (
+                    "You are CauseCall answering a read-only operator follow-up question.\n"
+                    "Use ONLY the verified incident context below. Do not invent facts or change the root cause.\n"
+                    f"Incident: {incident.incident_id} | Status: {incident.status.value} | Revision: {incident.revision} | "
+                    f"Culprit files: {incident.culprit_files}\n"
+                    f"{tx_summary}\n{prop_summary}\n{verif_summary}\n"
+                    "Verified artifacts:\n" + ("\n".join(evidence_lines) or "- None") + "\n\n"
+                    f"Operator question: {clean_msg}"
+                )
+                resp = await runtime.generate_text(
+                    prompt=prompt,
+                    model=get_flash_model(),
+                    max_output_tokens=360,
+                    temperature=0.1,
+                )
+                candidate = (resp.text or "").strip()
+                if candidate:
+                    answer = candidate
+            except Exception as exc:
+                logger.info("Ask/Clarify model fallback to deterministic evidence summary: %s", exc)
+
+        if not answer:
+            culprit_str = ", ".join(incident.culprit_files) if incident.culprit_files else "the verified trace findings"
+            top_ev = artifacts[0].summary if artifacts else incident.description
+            answer = (
+                f"Based on the verified evidence for {incident.incident_id} (rev {incident.revision}, {incident.status.value}), "
+                f"the identified culprit scope is {culprit_str}. {top_ev[:360]} "
+                f"({prop_summary}. {verif_summary}.)"
+            )
+
+        clean_answer = get_pii_guard().scrub(answer, max_chars=1500).scrubbed_text
+        self._emit(
+            tenant_id,
+            incident_id,
+            EventType.TRANSCRIPT_FINAL,
+            incident.revision,
+            {
+                "role": "assistant",
+                "text": clean_answer,
+                "turn_id": turn_id,
+                "read_only": True,
+                "modality": state.get("modality", "text"),
+            },
+            turn_id=turn_id,
+        )
+        return {
+            "incident": incident,
+            "artifacts": artifacts,
+            "proposal_id": latest_prop.proposal_id if latest_prop else None,
+            "assistant_message": clean_answer,
+            "measurements": {"route": "ask_clarify", "read_only": True},
         }
 
     async def _node_scoped_context(self, state: WorkflowState) -> dict[str, Any]:
@@ -1673,6 +1781,7 @@ class CauseCallWorkflow:
             "modality": req.modality,
             "auto_propose": auto_propose,
             "read_only": read_only,
+            "ask_only": False,
             "human_context_source": human_context_source,
             "steering_action": req.steering_action,
             "attachment_ids": list(req.attachment_ids or []),

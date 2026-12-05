@@ -3,11 +3,14 @@ import { VoiceState } from '../contracts';
 
 export type VoiceDisplayStatus =
   | 'Ready'
+  | 'Requesting Mic'
   | 'Connecting'
   | 'Listening'
   | 'Investigating'
   | 'Speaking'
   | 'Interrupted'
+  | 'Error'
+  | 'Quota Exhausted'
   | 'Disconnected';
 
 export function resolveVoiceDisplayStatus(
@@ -16,6 +19,8 @@ export function resolveVoiceDisplayStatus(
 ): VoiceDisplayStatus {
   if (opts?.interrupted) return 'Interrupted';
   switch (voiceState) {
+    case 'requesting_mic':
+      return 'Requesting Mic';
     case 'connecting':
     case 'reconnecting':
       return 'Connecting';
@@ -27,9 +32,12 @@ export function resolveVoiceDisplayStatus(
       return 'Speaking';
     case 'awaiting_approval':
       return 'Listening';
+    case 'quota_exhausted':
+      return 'Quota Exhausted';
+    case 'error':
+      return 'Error';
     case 'stopped':
     case 'unavailable':
-    case 'error':
       return 'Disconnected';
     case 'ready':
     default:
@@ -63,25 +71,29 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
 
   const ringColor =
     status === 'Listening'
-      ? 'border-[var(--cc-success)] bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)]'
+      ? 'border-[var(--cc-success)] bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] shadow-[0_0_0_1px_var(--cc-success-border)]'
       : status === 'Speaking'
-        ? 'border-[var(--cc-accent-fg)] bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)]'
-        : status === 'Investigating' || status === 'Connecting'
+        ? 'border-[var(--cc-accent)] bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] shadow-[0_0_0_1px_var(--cc-accent-border)]'
+        : status === 'Investigating' || status === 'Connecting' || status === 'Requesting Mic'
           ? 'border-[var(--cc-accent-border)] bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)]'
           : status === 'Interrupted'
             ? 'border-[var(--cc-warning-border)] bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)]'
-            : status === 'Disconnected'
-              ? 'border-[var(--cc-border-strong)] bg-[var(--cc-surface-alt)] text-[var(--cc-text-muted)]'
-              : 'border-[var(--cc-border-strong)] bg-[var(--cc-surface)] text-[var(--cc-accent-fg)]';
+            : status === 'Error' || status === 'Quota Exhausted'
+              ? 'border-[var(--cc-danger-border)] bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)]'
+              : status === 'Disconnected'
+                ? 'border-[var(--cc-border-strong)] bg-[var(--cc-surface-alt)] text-[var(--cc-text-muted)]'
+                : 'border-[var(--cc-accent-border)] bg-[var(--cc-surface-elevated)] text-[var(--cc-accent-fg)] shadow-[var(--cc-shadow-sm)]';
 
   const barColor =
     status === 'Listening'
       ? 'bg-[var(--cc-success)]'
       : status === 'Interrupted'
         ? 'bg-[var(--cc-warning)]'
-        : status === 'Disconnected'
-          ? 'bg-[var(--cc-text-muted)]/40'
-          : 'bg-[var(--cc-accent-fg)]';
+        : status === 'Error' || status === 'Quota Exhausted'
+          ? 'bg-[var(--cc-danger)]'
+          : status === 'Disconnected'
+            ? 'bg-[var(--cc-text-muted)]/50'
+            : 'bg-[var(--cc-accent)]';
 
   const scaleFactor =
     status === 'Listening' && !muted
