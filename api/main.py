@@ -178,8 +178,9 @@ app.add_middleware(
 )
 
 
-class _PayloadTooLargeError(Exception):
-    pass
+class _PayloadTooLargeError(HTTPException):
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__(status_code=413, detail=f"Request exceeds {max_bytes} byte limit")
 
 
 class RequestSizeLimitMiddleware:
@@ -224,7 +225,7 @@ class RequestSizeLimitMiddleware:
                 body = message.get("body", b"")
                 total_bytes += len(body)
                 if total_bytes > max_bytes:
-                    raise _PayloadTooLargeError()
+                    raise _PayloadTooLargeError(max_bytes)
             return message
 
         async def _tracking_send(message: Dict[str, Any]) -> None:
