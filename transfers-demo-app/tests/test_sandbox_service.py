@@ -395,3 +395,126 @@ def test_sandbox_fail_closed_without_firestore_in_live_mode_and_tenant_lookup(
     assert err and "firestore" in err.lower()
     monkeypatch.setenv("SANDBOX_MODE", "local")
     assert backend == "sqlite"
+
+
+def test_execute_and_regression_preserve_firestore_backend_when_db_path_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When SANDBOX_STATE_BACKEND=firestore and db_path=None, execution and regression read Firestore staged state."""
+    from app import sandbox_store
+    from app.models import SandboxRegressionRequest, SandboxTransferRequest
+
+    collections: dict[str, dict[str, dict]] = {}
+
+    class _FakeSnap:
+        def __init__(self, data: dict | None) -> None:
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self) -> dict | None:
+            return dict(self._data) if self._data is not None else None
+
+    class _FakeDoc:
+        def __init__(self, col: str, doc_id: str) -> None:
+            self._col = col
+            self._doc_id = doc_id
+
+        def get(self, transaction=None) -> _FakeSnap:  # noqa: ARG002
+            return _FakeSnap(collections.setdefault(self._col, {}).get(self._doc_id))
+
+        def set(self, data: dict, merge: bool = False) -> None:
+            col_map = collections.setdefault(self._col, {})
+            if merge and self._doc_id in col_map:
+                merged = dict(col_map[self._doc_id])
+                merged.update(data)
+                col_map[self._doc_id] = merged
+            else:
+                col_map[self._doc_id] = dict(data)
+
+    class _FakeQuery:
+        def __init__(self, col: str, limit_n: int | None = None) -> None:
+            self._col = col
+            self._limit = limit_n
+
+        def order_by(self, *_args, **_kwargs) -> "_FakeQuery":
+            return self
+
+        def limit(self, n: int) -> "_FakeQuery":
+            return _FakeQuery(self._col, n)
+
+        def stream(self):
+            docs = [_FakeSnap(v) for v in collections.setdefault(self._col, {}).values()]
+            return docs[: self._limit] if self._limit else docs
+
+    class _FakeCollection:
+        def __init__(self, col: str) -> None:
+            self._col = col
+
+        def document(self, doc_id: str) -> _FakeDoc:
+            return _FakeDoc(self._col, doc_id)
+
+        def order_by(self, *args, **kwargs) -> _FakeQuery:
+            return _FakeQuery(self._col).order_by(*args, **kwargs)
+
+    class _FakeTxn:
+        def set(self, doc_ref: _FakeDoc, data: dict) -> None:
+            doc_ref.set(data)
+
+    class _FakeDB:
+        def collection(self, name: str) -> _FakeCollection:
+            return _FakeCollection(name)
+
+        def transaction(self) -> _FakeTxn:
+            return _FakeTxn()
+
+    monkeypatch.setenv("SANDBOX_MODE", "live")
+    monkeypatch.setenv("SANDBOX_STATE_BACKEND", "firestore")
+    monkeypatch.setenv("SANDBOX_DEFAULT_ARTIFACT", "bad")
+    monkeypatch.setattr(sandbox_store, "_get_firestore_db", lambda: _FakeDB())
+
+    class _DirectTxn:
+        def __call__(self, fn):
+            return fn
+
+    import google.cloud.firestore as gc_fs  # type: ignore[import]
+    monkeypatch.setattr(gc_fs, "transactional", _DirectTxn(), raising=False)
+
+    tenant = "tenant-fs-reg-check"
+    sandbox_store.stage_artifact_in_store("fixed", "op-fs-stage-1", tenant_id=tenant)
+
+    baseline = SandboxTransferRequest(
+        tenant_id=tenant,
+        amount_minor=4500000,
+        transfer_type="same_day",
+        tier="standard",
+        clock_case="early_morning_ist",
+        idempotency_key="fs-base-1",
+    )
+    tx = sandbox_store.execute_sandbox_transaction(baseline, persist=True)
+    assert tx.artifact_id == "fixed"
+    assert tx.ok is True
+
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SANDBOX_REGRESSION_SUBPROCESS", "0")
+    monkeypatch.setattr(
+        sandbox_store.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="8 passed in 0.1s", stderr=""),
+    )
+
+    reg = sandbox_store.run_sandbox_regression(
+        SandboxRegressionRequest(
+            incident_id="INC-FS-1",
+            operation_id="op-fs-stage-1",
+            artifact_id="fixed",
+            baseline_input=baseline,
+            fresh_idempotency_key="fs-retest-1",
+        )
+    )
+    assert reg.pytest_passed is True, reg.pytest_summary
+    assert reg.after_outcome["artifact_id"] == "fixed"
+    assert reg.after_outcome["ok"] is True
+    assert reg.same_input_verified is True
+    assert reg.passed is True

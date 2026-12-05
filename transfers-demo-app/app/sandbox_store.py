@@ -808,7 +808,7 @@ def execute_sandbox_transaction(
     if force_artifact_id is not None:
         artifact_id = force_artifact_id
     else:
-        artifact_id = get_active_artifact_id(db_path=target_db, tenant_id=req.tenant_id)
+        artifact_id = get_active_artifact_id(db_path=db_path, tenant_id=req.tenant_id)
         if req.artifact_id is not None and req.artifact_id != artifact_id:
             raise ArtifactNotStagedError(
                 f"Requested artifact '{req.artifact_id}' is not staged; active artifact is '{artifact_id}'"
@@ -817,7 +817,7 @@ def execute_sandbox_transaction(
     bundle = _ARTIFACTS[artifact_id]
     bad_bundle = _ARTIFACTS["bad"]
     staged_mods = (
-        get_staged_modules(db_path=target_db, tenant_id=req.tenant_id)
+        get_staged_modules(db_path=db_path, tenant_id=req.tenant_id)
         if force_artifact_id is None and artifact_id == "fixed"
         else None
     )
@@ -1192,7 +1192,7 @@ def run_sandbox_regression(
         env["SANDBOX_STATE_BACKEND"] = "sqlite"
         env["PYTHONPATH"] = str(_SERVICE_ROOT)
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", str(test_file)],
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(test_file)],
             cwd=str(_SERVICE_ROOT),
             env=env,
             capture_output=True,
@@ -1228,11 +1228,11 @@ def run_sandbox_regression(
         after_input,
         force_artifact_id=None,
         persist=True,
-        db_path=target_db,
+        db_path=db_path,
         logs_path=logs_path,
     )
     ledger_record = (
-        get_sandbox_transaction(after_res.transfer_id, tenant_id=req.baseline_input.tenant_id, db_path=target_db)
+        get_sandbox_transaction(after_res.transfer_id, tenant_id=req.baseline_input.tenant_id, db_path=db_path)
         or after_res.model_dump()
     )
 

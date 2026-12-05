@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-05T17:19:32.112468+00:00",
+  "base_url": "https://causecall-staging-vwwtwgefpa-el.a.run.app",
+  "run_id": "d3cf02f6",
+  "summary": {
+    "total": 14,
+    "passed": 14,
+    "failed": 0,
+    "overall": "PASS"
+  },
+  "steps": [
+    {
+      "step": "healthz",
+      "status": "PASS",
+      "duration_ms": 842,
+      "details": {
+        "http_status": 404,
+        "gfe_reserved_fallback": "/readyz",
+        "readyz_status": 200
+      }
+    },
+    {
+      "step": "readyz",
+      "status": "PASS",
+      "duration_ms": 365,
+      "details": {
+        "http_status": 200,
+        "body": {
+          "status": "ok",
+          "git_sha": "475a2afac9ab21d52f4908fac6003bee7e34e302",
+          "ai_mode": "vertex_ai",
+          "ai_configured": true,
+          "execution_mode": "live",
+          "ai_ready": true,
+          "live_ready": true,
+          "voice_live": {
+            "configured": true,
+            "mode": "vertex_ai",
+            "model": "gemini-3.8-live",
+            "location": "asia-south1",
+            "reason": null
+          },
+          "runtime_quotas": {
+            "daily_visitor_sessions_limit": 200,
+            "concurrent_sessions_limit": 12,
+            "concurrent_voice_sessions_limit": 4,
+            "voice_seconds_per_session_limit": 600,
+            "daily_voice_seconds_limit": 7200,
+            "turns_per_session_limit": 40,
+            "reasoning_attempts_per_session_limit": 12,
+            "complex_escalations_per_session_limit": 3,
+            "voice_enabled": true,
+            "emergency_shutdown": false,
+            "updated_at": "2026-12-05T16:51:34.185836Z",
+            "updated_by": "release_engineer",
+            "note": "Temporary generous testing & demo-recording allowance",
+            "daily_session_count": 33,
+            "daily_voice_seconds_used": 0,
+            "active_voice_leases": 0
+          },
+          "sandbox_ready": true,
+          "sandbox_error": null,
+          "pii_presidio_active": false,
+          "persistence": "memory",
+          "state_backend": "firestore",
+          "state_backend_ready": true,
+          "persistence_requested": "memory",
+          "persistence_ready": true,
+          "persistence_error": null,
+          "defaults": {
+            "target_repo": "mahesh-mettireddy/causecall",
+            "target_jira_project": "CAUSE"
+          },
+          "audit": "_FirestoreStore"
+        }
+      }
+    },
+    {
+      "step": "a2a_agent_card",
+      "status": "PASS",
+      "duration_ms": 81,
+      "details": {
+        "http_status": 200,
+        "name": "CauseCall Autonomous Incident Analyst",
+        "protocolVersion": "0.2.1",
+        "skills_count": 3
+      }
+    },
+    {
+      "step": "unauthenticated_write_blocked",
+      "status": "PASS",
+      "duration_ms": 703,
+      "details": {
+        "http_status": 401
+      }
+    },
+    {
+      "step": "demo_session",
+      "status": "PASS",
+      "duration_ms": 356,
+      "details": {
+        "http_status": 200,
+        "role": "visitor",
+        "scopes": [
+          "incidents:read",
+          "incidents:write",
+          "sandbox:read",
+          "sandbox:write",
+          "proposals:create",
+          "proposals:decide",
+          "operations:read",
+          "verify:run",
+          "mcp:call",
+          "voice:live"
+        ],
+        "session_id": "ses-1bd5829c7f83b4e4"
+      }
+    },
+    {
+      "step": "sandbox_artifacts",
+      "status": "PASS",
+      "duration_ms": 774,
+      "details": {
+        "http_status": 200,
+        "artifacts_count": 2
+      }
+    },
+    {
+      "step": "sandbox_transaction_early_morning_ist",
+      "status": "PASS",
+      "duration_ms": 727,
+      "details": {
+        "http_status": 200,
+        "sandbox_http_status": 400,
+        "tx_ok": false,
+        "transfer_id": "TXN-SBX-52C9D027",
+        "trace_id": "trace-TXN-SBX-52C9D027",
+        "artifact_id": "bad",
+        "runtime_sha": "f5c00263fa10c7177a59c7a06b90bfc651e18f4b",
+        "error_code": "CutoffExceededException",
+        "incident_id": "INC-c94fc399ff"
+      }
+    },
+    {
+      "step": "incident_created_and_listed",
+      "status": "PASS",
+      "duration_ms": 649,
+      "details": {
+        "incident_id": "INC-c94fc399ff",
+        "revision": 1,
+        "status": "DETECTED"
+      }
+    },
+    {
+      "step": "turn_and_sse_stream",
+      "status": "PASS",
+      "duration_ms": 78048,
+      "details": {
+        "turn_http_status": 200,
+        "turn_id": "turn-1e5470519d",
+        "new_revision": 3,
+        "sse_live_count": 5,
+        "sse_replay_count": 7,
+        "event_types": [
+          "turn_started",
+          "route_selected",
+          "specialist_started",
+          "specialist_started",
+          "specialist_started"
+        ]
+      }
+    },
+    {
+      "step": "proposal_create",
+      "status": "PASS",
+      "duration_ms": 436,
+      "details": {
+        "http_status": 201,
+        "proposal_id": "PROP-68b6f059e0",
+        "action_revision": 1,
+        "status": "pending"
+      }
+    },
+    {
+      "step": "proposal_edit_invalidation",
+      "status": "PASS",
+      "duration_ms": 807,
+      "details": {
+        "edit_http_status": 200,
+        "new_proposal_id": "PROP-5cebf8c2ab",
+        "new_action_revision": 2,
+        "stale_approve_status": 409
+      }
+    },
+    {
+      "step": "proposal_reject",
+      "status": "PASS",
+      "duration_ms": 449,
+      "details": {
+        "http_status": 200,
+        "proposal_status": "rejected"
+      }
+    },
+    {
+      "step": "proposal_approve_and_operation_receipts",
+      "status": "PASS",
+      "duration_ms": 2164,
+      "details": {
+        "approve_http_status": 200,
+        "operation_id": "OP-2d868e2e30",
+        "operation_status": "COMPLETED",
+        "effects": {
+          "sandbox_stage": "VERIFIED"
+        },
+        "receipts_count": 1,
+        "replay_blocked_status": 409
+      }
+    },
+    {
+      "step": "mcp_initialize_and_tools_list",
+      "status": "PASS",
+      "duration_ms": 1607,
+      "details": {
+        "init_status": 200,
+        "tools_status": 200,
+        "negotiated_protocol": "2025-11-25",
+        "tool_names": [
+          "list_incidents",
+          "get_incident",
+          "query_runtime_logs",
+          "get_transaction_record",
+          "inspect_git_commit",
+          "search_runbooks",
+          "retrieve_resolution",
+          "investigate_incident",
+          "propose_action"
+        ],
+        "unauth_mcp_status": 401
+      }
+    }
+  ],
+  "evidence": {
+    "readiness": {
+      "status": "ok",
+      "git_sha": "475a2afac9ab21d52f4908fac6003bee7e34e302",
+      "ai_mode": "vertex_ai",
+      "ai_configured": true,
+      "execution_mode": "live",
+      "ai_ready": true,
+      "live_ready": true,
+      "voice_live": {
+        "configured": true,
+        "mode": "vertex_ai",
+        "model": "gemini-3.8-live",
+        "location": "asia-south1",
+        "reason": null
+      },
+      "runtime_quotas": {
+        "daily_visitor_sessions_limit": 200,
+        "concurrent_sessions_limit": 12,
+        "concurrent_voice_sessions_limit": 4,
+        "voice_seconds_per_session_limit": 600,
+        "daily_voice_seconds_limit": 7200,
+        "turns_per_session_limit": 40,
+        "reasoning_attempts_per_session_limit": 12,
+        "complex_escalations_per_session_limit": 3,
+        "voice_enabled": true,
+        "emergency_shutdown": false,
+        "updated_at": "2026-12-05T16:51:34.185836Z",
+        "updated_by": "release_engineer",
+        "note": "Temporary generous testing & demo-recording allowance",
+        "daily_session_count": 33,
+        "daily_voice_seconds_used": 0,
+        "active_voice_leases": 0
+      },
+      "sandbox_ready": true,
+      "sandbox_error": null,
+      "pii_presidio_active": false,
+      "persistence": "memory",
+      "state_backend": "firestore",
+      "state_backend_ready": true,
+      "persistence_requested": "memory",
+      "persistence_ready": true,
+      "persistence_error": null,
+      "defaults": {
+        "target_repo": "mahesh-mettireddy/causecall",
+        "target_jira_project": "CAUSE"
+      },
+      "audit": "_FirestoreStore"
+    }
+  }
+}
