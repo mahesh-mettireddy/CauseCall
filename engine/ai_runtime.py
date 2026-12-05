@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
-
-import httpx
+from typing import Any
 
 from engine.observability import emit_log, increment_metric
 
@@ -20,32 +17,43 @@ logger = logging.getLogger(__name__)
 
 
 def get_flash_model() -> str:
-    """Return the configured fast routing/synthesis model (default: gemini-2.5-flash)."""
+    """Return the configured fast routing/synthesis model (default: gemini-4-hydrogen)."""
     return (
         os.getenv("GEMINI_TEXT_MODEL")
         or os.getenv("TRIAGEPILOT_FLASH_MODEL")
         or os.getenv("TRIAGEPILOT_MODEL_FLASH")
-        or "gemini-2.5-flash"
+        or "gemini-4-hydrogen"
     ).strip()
 
 
 def get_pro_model() -> str:
-    """Return the configured deep reasoning/hypothesis model (default: gemini-2.5-pro)."""
+    """Return the configured deep reasoning/hypothesis model (default: gemini-4-argon)."""
     return (
         os.getenv("GEMINI_PRO_MODEL")
         or os.getenv("TRIAGEPILOT_PRO_MODEL")
         or os.getenv("TRIAGEPILOT_HYPOTHESIS_MODEL")
         or os.getenv("TRIAGEPILOT_MODEL_PRO")
-        or "gemini-2.5-pro"
+        or "gemini-4-argon"
     ).strip()
+
+
+def _get_vertex_location() -> str:
+    return (os.getenv("GOOGLE_CLOUD_LOCATION") or "global").strip() or "global"
+
+
+def _get_model_timeout_seconds() -> float:
+    raw = (os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS") or "60").strip()
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 60.0
 
 
 def _candidate_models(requested_model: str) -> list[str]:
     """
-    Build an ordered chain of candidate models starting with `requested_model`,
-    followed by any configured fallback model (`TRIAGEPILOT_FALLBACK_MODEL`)
-    and next-level active Gemini models so version transitions or retirements
-    route seamlessly without service interruption.
+    Build an ordered chain of candidate Gemini models starting with `requested_model`,
+    followed by any configured fallback model (`TRIAGEPILOT_FALLBACK_MODEL`) and
+    active Gemini 4 sibling model without calling third-party providers.
     """
     env_fallback = (os.getenv("TRIAGEPILOT_FALLBACK_MODEL") or "").strip()
     candidates: list[str] = [requested_model]
@@ -53,9 +61,9 @@ def _candidate_models(requested_model: str) -> list[str]:
         candidates.append(env_fallback)
     low = requested_model.lower()
     next_level = (
-        [get_flash_model(), "gemini-2.5-flash", "gemini-2.0-flash"]
-        if "pro" in low
-        else ["gemini-2.0-flash", "gemini-2.5-pro"]
+        [get_flash_model(), "gemini-4-hydrogen"]
+        if ("pro" in low or "argon" in low)
+        else [get_pro_model(), "gemini-4-argon"]
     )
     for m in next_level:
         if m and m not in candidates:
@@ -84,7 +92,7 @@ class AIRuntime:
     def _configure() -> AIRuntimeStatus:
         use_vertex = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"1", "true", "yes"}
         project = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT_ID")
-        location = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+        _ = _get_vertex_location()
         api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip() or None
         configured_models = (get_flash_model(), get_pro_model())
 
@@ -148,7 +156,7 @@ class AIRuntime:
                 self._client = genai.Client(
                     vertexai=True,
                     project=os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT_ID"),
-                    location=os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1"),
+                    location=_get_vertex_location(),
                 )
             else:
                 api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
@@ -179,7 +187,7 @@ class AIRuntime:
             out_tok = max(1, len(output_text) // 4)
         if total_tok <= 0:
             total_tok = in_tok + out_tok
-        if "pro" in model.lower():
+        if "pro" in model.lower() or "argon" in model.lower():
             cost = (in_tok * 1.25 + out_tok * 10.0) / 1_000_000.0
         else:
             cost = (in_tok * 0.15 + out_tok * 0.60) / 1_000_000.0
@@ -228,7 +236,7 @@ class AIRuntime:
                 started = time.perf_counter()
                 response = await asyncio.wait_for(
                     loop.run_in_executor(None, call),
-                    timeout=float(os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS", "25")),
+                    timeout=_get_model_timeout_seconds(),
                 )
                 latency_ms = int((time.perf_counter() - started) * 1000)
                 text = getattr(response, "text", None)
@@ -343,7 +351,7 @@ class AIRuntime:
             started = time.perf_counter()
             response = await asyncio.wait_for(
                 loop.run_in_executor(None, call),
-                timeout=float(os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS", "25")),
+                timeout=_get_model_timeout_seconds(),
             )
             latency_ms = int((time.perf_counter() - started) * 1000)
             text = getattr(response, "text", None)
@@ -398,154 +406,15 @@ class AIRuntime:
         operation: str,
     ) -> str | None:
         """
-        4-tier descending failover for text-based JSON generation:
-        1. Gemini 2.5 Flash (via generate_json)
-        2. Hugging Face Inference Router (HF_TOKEN env var)
-        3. Groq OpenAI-compatible API (GROQ_API_KEY env var)
-        4. Returns None → caller synthesises deterministic fallback
-
-        Only tiers with credentials present are attempted.
+        Delegate purely to configured Gemini SDK calls (no third-party Groq/HF calls
+        and never fabricate outputs on provider failure). Returns None if unavailable.
         """
-        # Tier 1: Google Gemini (existing path)
-        gemini_result = await self.generate_json(
-            model=model, prompt=prompt, config=config, operation=operation
+        return await self.generate_json(
+            model=model,
+            prompt=prompt,
+            config=config,
+            operation=operation,
         )
-        if gemini_result is not None:
-            return gemini_result
-
-        # Tier 2: Hugging Face Inference Router
-        hf_token = (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN") or "").strip()
-        if hf_token:
-            hf_model = (os.getenv("HF_MODEL") or "Qwen/Qwen2.5-72B-Instruct").strip()
-            hf_result = await self._call_openai_compat(
-                endpoint="https://router.huggingface.co/v1/chat/completions",
-                token=hf_token,
-                model=hf_model,
-                provider_name="huggingface",
-                operation=operation,
-                prompt=prompt,
-            )
-            if hf_result is not None:
-                return hf_result
-
-        # Tier 3: Groq
-        groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
-        if groq_key:
-            groq_result = await self._call_openai_compat(
-                endpoint="https://api.groq.com/openai/v1/chat/completions",
-                token=groq_key,
-                model="llama-3.3-70b-versatile",
-                provider_name="groq",
-                operation=operation,
-                prompt=prompt,
-            )
-            if groq_result is not None:
-                return groq_result
-
-        # Tier 4: caller handles deterministic fallback
-        return None
-
-    async def _call_openai_compat(
-        self,
-        *,
-        endpoint: str,
-        token: str,
-        model: str,
-        provider_name: str,
-        operation: str,
-        prompt: str,
-        timeout: float = 20.0,
-    ) -> str | None:
-        """Call any OpenAI-compatible chat endpoint, return raw text or None."""
-        bounded_prompt = prompt[: int(os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))]
-        payload = {
-            "model": model,
-            "temperature": 0.2,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are TriagePilot, an enterprise incident analyst. "
-                        "Return ONLY valid JSON matching the requested schema. No markdown fences."
-                    ),
-                },
-                {"role": "user", "content": bounded_prompt},
-            ],
-        }
-        if provider_name == "groq":
-            payload["response_format"] = {"type": "json_object"}
-
-        try:
-            started = time.perf_counter()
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(
-                    endpoint,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            if resp.status_code != 200:
-                logger.warning(
-                    "[%s] HTTP %d on operation %s", provider_name, resp.status_code, operation
-                )
-                self.calls.append({
-                    "operation": operation,
-                    "model": model,
-                    "provider": provider_name,
-                    "mode": provider_name,
-                    "latency_ms": latency_ms,
-                    "outcome": "error",
-                    "error": f"HTTP {resp.status_code}",
-                })
-                increment_metric("model_fallbacks")
-                return None
-
-            data = resp.json()
-            text = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-            if not text:
-                raise ValueError("empty response content")
-
-            tokens = data.get("usage", {}).get("total_tokens", max(1, len(text) // 4))
-            self.calls.append({
-                "operation": operation,
-                "model": model,
-                "provider": provider_name,
-                "mode": provider_name,
-                "latency_ms": latency_ms,
-                "tokens": tokens,
-                "cost_usd": 0.0,  # free-tier inference providers
-                "outcome": "success",
-            })
-            increment_metric("model_calls")
-            emit_log(
-                logger,
-                f"{provider_name} call completed",
-                operation=operation,
-                provider=provider_name,
-                model=model,
-                latency_ms=latency_ms,
-                outcome="success",
-            )
-            return text
-        except Exception as exc:
-            safe_err = re.sub(
-                r"(?i)(token|key|secret|password)\s*[=:]\s*\S+", r"\1=[REDACTED]", str(exc)
-            )[:300]
-            logger.warning("[%s] operation %s failed: %s", provider_name, operation, safe_err)
-            self.calls.append({
-                "operation": operation,
-                "model": model,
-                "provider": provider_name,
-                "mode": provider_name,
-                "latency_ms": 0,
-                "outcome": "fallback",
-                "error": safe_err,
-            })
-            increment_metric("model_fallbacks")
-            return None
 
 
 _runtime = AIRuntime()

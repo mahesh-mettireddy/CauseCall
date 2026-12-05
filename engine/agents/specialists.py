@@ -45,7 +45,7 @@ from engine.schemas import (
     VerificationResult,
     VerificationStatus,
 )
-from engine.adk_orchestration import build_adk_specialist_swarm, describe_adk_swarm
+from engine.ai_runtime import get_flash_model
 from engine.tool_budget import ToolBudget, budgeted_adapters
 
 logger = logging.getLogger(__name__)
@@ -678,6 +678,33 @@ async def _emit(
         await queue.put(event)
 
 
+def describe_langgraph_swarm(active_agents: list[str] | None = None, tool_budget: int = 12) -> dict[str, Any]:
+    """Return native LangGraph specialist swarm topology metadata (no ADK dependency)."""
+    active_set = set(active_agents or [])
+    all_specs = [
+        ("HistoryAgent", "Past tickets, Known Errors, and recent change log"),
+        ("KnowledgeAgent", "SOP runbooks and architecture docs"),
+        ("LogsAgent", "Structured runtime error logs and trace lookup"),
+        ("CodeAgent", "Git repository AST/code and commit SHA inspection"),
+        ("RecordAgent", "Masked ledger transaction snapshots"),
+    ]
+    return {
+        "orchestrator": "LangGraph",
+        "orchestrator_type": "StateGraph",
+        "adk_available": False,
+        "langgraph_available": True,
+        "total_budget_calls": tool_budget,
+        "sub_agents": [
+            {
+                "name": name,
+                "description": desc,
+                "active_for_ticket": (name in active_set) if active_agents is not None else True,
+            }
+            for name, desc in all_specs
+        ],
+    }
+
+
 async def run_active_agents(
     ticket: TicketDTO,
     plan: AgentRoutingPlan,
@@ -685,40 +712,25 @@ async def run_active_agents(
     event_queue: Optional[asyncio.Queue] = None,
 ) -> list[EvidenceCard]:
     """
-    Run all ACTIVE agents concurrently via asyncio.gather.
+    Run all ACTIVE agents concurrently via asyncio.gather inside the LangGraph swarm.
 
     Emits 'agent_skipped' SSEEvents for pruned agents.
     Returns the combined list of EvidenceCards from all active agents.
-
-    Args:
-        ticket:       The masked TicketDTO.
-        plan:         AgentRoutingPlan from the planner.
-        adapters:     Dict of port adapters from get_adapters().
-        event_queue:  asyncio.Queue to stream SSEEvents; None to discard.
     """
-    # Shared sequence counter (mutable list for closure mutation)
     seq: list[int] = [0]
     budget = ToolBudget(plan.max_tool_calls)
     guarded_adapters = budgeted_adapters(adapters, budget)
 
-    # Register reusable ADK contracts only.  The installed path is explicitly
-    # registration-only; deterministic ports remain the source of facts and
-    # the shared budget is passed into ADK registration as a hard invariant.
-    adk_swarm = build_adk_specialist_swarm(
-        adapters,
-        list(plan.active_agents),
-        budget=budget,
-    )
-    from engine.ai_runtime import get_flash_model
-    adk_meta = describe_adk_swarm(list(plan.active_agents))
-    await _emit(event_queue, _make_event(seq, "adk_orchestration", {
-        "native_adk_registered": adk_swarm is not None,
+    swarm_meta = describe_langgraph_swarm(list(plan.active_agents), tool_budget=budget.limit)
+    await _emit(event_queue, _make_event(seq, "route_selected", {
+        "orchestrator": "LangGraph",
+        "native_adk_registered": False,
         "native_adk_executed": False,
-        "execution": "registration_only",
+        "execution": "langgraph_parallel_swarm",
         "active_agents": list(plan.active_agents),
         "model": get_flash_model(),
         "tool_budget": budget.limit,
-        "swarm_topology": adk_meta,
+        "swarm_topology": swarm_meta,
     }))
 
     # Emit agent_skipped for pruned agents

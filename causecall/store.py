@@ -197,6 +197,74 @@ def _is_expired(expires_at: str, now_iso: Optional[str] = None) -> bool:
         return True
 
 
+def _session_is_active(session: DemoSessionInfo, now_iso: str) -> bool:
+    if _is_expired(session.expires_at, now_iso):
+        return False
+    if session.idle_expires_at and _is_expired(session.idle_expires_at, now_iso):
+        return False
+    return True
+
+
+def _max_concurrent_sessions() -> int:
+    return max(1, int(os.getenv("CAUSECALL_MAX_CONCURRENT_SESSIONS", "6")))
+
+
+def _max_daily_sessions() -> int:
+    return max(1, int(os.getenv("CAUSECALL_MAX_DAILY_SESSIONS", "30")))
+
+
+def _max_attachments_count() -> int:
+    return max(1, int(os.getenv("CAUSECALL_MAX_ATTACHMENTS_COUNT", "5")))
+
+
+def _max_attachment_bytes() -> int:
+    return max(1024, int(os.getenv("CAUSECALL_MAX_ATTACHMENT_BYTES", str(2 * 1024 * 1024))))
+
+
+def _max_total_attachment_bytes() -> int:
+    return max(1024, int(os.getenv("CAUSECALL_MAX_TOTAL_ATTACHMENT_BYTES", str(10 * 1024 * 1024))))
+
+
+def _utc_day_key(now_iso: Optional[str] = None) -> str:
+    dt = _parse_iso(now_iso) if now_iso else _utc_now()
+    return dt.strftime("%Y-%m-%d")
+
+
+def _apply_session_quota_delta(
+    session: DemoSessionInfo,
+    *,
+    turns: int = 0,
+    voice_seconds: int = 0,
+    tool_calls: int = 0,
+    argon_calls: int = 0,
+    for_verification: bool = False,
+) -> DemoSessionInfo:
+    if turns > 0 and session.quota_turns_remaining < turns:
+        raise StoreQuotaError("Session turn quota exhausted")
+    if voice_seconds > 0 and session.quota_voice_seconds_remaining < voice_seconds:
+        raise StoreQuotaError("Session voice quota exhausted")
+    if tool_calls > 0:
+        if session.tool_calls_used + tool_calls > session.tool_calls_limit:
+            raise StoreQuotaError("Session tool call budget exhausted")
+        if not for_verification:
+            non_ver_cap = max(0, session.tool_calls_limit - session.verification_calls_reserved)
+            if session.tool_calls_used + tool_calls > non_ver_cap:
+                raise StoreQuotaError(
+                    "Session tool call budget reached non-verification limit; remaining calls reserved for verification"
+                )
+    if argon_calls > 0:
+        if session.argon_calls_used + argon_calls > session.argon_calls_limit:
+            raise StoreQuotaError("Session Argon reasoning call budget exhausted")
+    return session.model_copy(
+        update={
+            "quota_turns_remaining": max(0, session.quota_turns_remaining - turns),
+            "quota_voice_seconds_remaining": max(0, session.quota_voice_seconds_remaining - voice_seconds),
+            "tool_calls_used": session.tool_calls_used + max(0, tool_calls),
+            "argon_calls_used": session.argon_calls_used + max(0, argon_calls),
+        }
+    )
+
+
 def _prepare_proposal_decision(
     *,
     proposal: ProposalRecord,
@@ -558,6 +626,42 @@ class SQLiteStateStore(StateStore):
                     json_data TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, summary_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS daily_session_counts (
+                    day_utc TEXT PRIMARY KEY,
+                    session_count INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+                    tenant_id TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    checkpoint_id TEXT NOT NULL,
+                    turn_id TEXT,
+                    step_name TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    json_data TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, incident_id),
+                    FOREIGN KEY (tenant_id, incident_id)
+                        REFERENCES incidents(tenant_id, incident_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS attachments (
+                    tenant_id TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    attachment_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    gcs_uri TEXT,
+                    created_at TEXT NOT NULL,
+                    json_data TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, incident_id, attachment_id),
+                    FOREIGN KEY (tenant_id, incident_id)
+                        REFERENCES incidents(tenant_id, incident_id) ON DELETE CASCADE
+                );
                 """
             )
 
@@ -565,9 +669,47 @@ class SQLiteStateStore(StateStore):
         self._conn.execute("BEGIN IMMEDIATE")
 
     def create_session(self, session: DemoSessionInfo) -> DemoSessionInfo:
+        now_iso = _utc_now_iso()
+        day_key = _utc_day_key(now_iso)
+        max_concurrent = _max_concurrent_sessions()
+        max_daily = _max_daily_sessions()
         with self._lock:
             self._begin_immediate()
             try:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM sessions WHERE session_id = ?",
+                    (session.session_id,),
+                ).fetchone()
+                if existing is None:
+                    rows = self._conn.execute("SELECT session_id, json_data FROM sessions").fetchall()
+                    active_count = 0
+                    for r in rows:
+                        try:
+                            s_obj = DemoSessionInfo.model_validate_json(r["json_data"])
+                        except Exception:
+                            continue
+                        if _session_is_active(s_obj, now_iso):
+                            active_count += 1
+                    if active_count >= max_concurrent:
+                        raise StoreQuotaError(
+                            f"Concurrent active session limit ({max_concurrent}) reached; please retry shortly."
+                        )
+                    day_row = self._conn.execute(
+                        "SELECT session_count FROM daily_session_counts WHERE day_utc = ?",
+                        (day_key,),
+                    ).fetchone()
+                    daily_count = int(day_row["session_count"]) if day_row is not None else 0
+                    if daily_count >= max_daily:
+                        raise StoreQuotaError(f"Daily session limit ({max_daily}) reached.")
+                    self._conn.execute(
+                        """
+                        INSERT INTO daily_session_counts (day_utc, session_count)
+                        VALUES (?, 1)
+                        ON CONFLICT(day_utc) DO UPDATE SET session_count = session_count + 1
+                        """,
+                        (day_key,),
+                    )
+
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO sessions
@@ -599,7 +741,39 @@ class SQLiteStateStore(StateStore):
             return None
         return DemoSessionInfo.model_validate_json(row["json_data"])
 
-    def consume_session_quota(self, session_id: str, *, turns: int = 0, voice_seconds: int = 0) -> DemoSessionInfo:
+    def touch_session(self, session_id: str, idle_expires_at: str) -> Optional[DemoSessionInfo]:
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT json_data FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                session = DemoSessionInfo.model_validate_json(row["json_data"])
+                updated = session.model_copy(update={"idle_expires_at": idle_expires_at})
+                self._conn.execute(
+                    "UPDATE sessions SET json_data = ? WHERE session_id = ?",
+                    (updated.model_dump_json(), session_id),
+                )
+                self._conn.execute("COMMIT")
+                return updated
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def consume_session_quota(
+        self,
+        session_id: str,
+        *,
+        turns: int = 0,
+        voice_seconds: int = 0,
+        tool_calls: int = 0,
+        argon_calls: int = 0,
+        for_verification: bool = False,
+    ) -> DemoSessionInfo:
         with self._lock:
             self._begin_immediate()
             try:
@@ -610,17 +784,13 @@ class SQLiteStateStore(StateStore):
                 if row is None:
                     raise StoreNotFoundError(f"Session {session_id} not found")
                 session = DemoSessionInfo.model_validate_json(row["json_data"])
-                if turns > 0:
-                    if session.quota_turns_remaining < turns:
-                        raise StoreQuotaError("Session turn quota exhausted")
-                if voice_seconds > 0:
-                    if session.quota_voice_seconds_remaining < voice_seconds:
-                        raise StoreQuotaError("Session voice quota exhausted")
-                updated = session.model_copy(
-                    update={
-                        "quota_turns_remaining": max(0, session.quota_turns_remaining - turns),
-                        "quota_voice_seconds_remaining": max(0, session.quota_voice_seconds_remaining - voice_seconds),
-                    }
+                updated = _apply_session_quota_delta(
+                    session,
+                    turns=turns,
+                    voice_seconds=voice_seconds,
+                    tool_calls=tool_calls,
+                    argon_calls=argon_calls,
+                    for_verification=for_verification,
                 )
                 self._conn.execute(
                     "UPDATE sessions SET json_data = ? WHERE session_id = ?",
@@ -1535,6 +1705,147 @@ class SQLiteStateStore(StateStore):
             ).fetchall()
         return [json.loads(r["json_data"]) for r in rows]
 
+    def save_checkpoint(self, tenant_id: str, incident_id: str, checkpoint: dict[str, Any]) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        cp = {
+            **checkpoint,
+            "tenant_id": tenant_id,
+            "incident_id": incident_id,
+            "checkpoint_id": str(checkpoint.get("checkpoint_id") or f"chk-{uuid.uuid4().hex[:10]}"),
+            "updated_at": now_iso,
+        }
+        with self._lock:
+            self._begin_immediate()
+            try:
+                inc_exists = self._conn.execute(
+                    "SELECT 1 FROM incidents WHERE tenant_id = ? AND incident_id = ?",
+                    (tenant_id, incident_id),
+                ).fetchone()
+                if inc_exists is None:
+                    raise StoreNotFoundError(f"Incident {incident_id} not found")
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO workflow_checkpoints
+                        (tenant_id, incident_id, checkpoint_id, turn_id, step_name, revision, status, updated_at, json_data)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tenant_id,
+                        incident_id,
+                        cp["checkpoint_id"],
+                        cp.get("turn_id"),
+                        str(cp.get("step_name") or "unknown"),
+                        int(cp.get("revision") or 1),
+                        str(cp.get("status") or "running"),
+                        now_iso,
+                        json.dumps(cp),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return cp
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_checkpoint(self, tenant_id: str, incident_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_data FROM workflow_checkpoints WHERE tenant_id = ? AND incident_id = ?",
+                (tenant_id, incident_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["json_data"])
+
+    def save_attachment(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        session_id: str,
+        attachment: dict[str, Any],
+    ) -> dict[str, Any]:
+        size_bytes = int(attachment.get("size_bytes") or 0)
+        if size_bytes > _max_attachment_bytes():
+            raise StoreValidationError(f"Attachment exceeds per-file limit of {_max_attachment_bytes():,} bytes")
+        max_files = _max_attachments_count()
+        max_total = _max_total_attachment_bytes()
+        with self._lock:
+            self._begin_immediate()
+            try:
+                inc_exists = self._conn.execute(
+                    "SELECT 1 FROM incidents WHERE tenant_id = ? AND incident_id = ?",
+                    (tenant_id, incident_id),
+                ).fetchone()
+                if inc_exists is None:
+                    raise StoreNotFoundError(f"Incident {incident_id} not found")
+                s_row = self._conn.execute(
+                    "SELECT json_data FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if s_row is None:
+                    raise StoreNotFoundError(f"Session {session_id} not found")
+                session = DemoSessionInfo.model_validate_json(s_row["json_data"])
+                if session.attachments_count + 1 > max_files:
+                    raise StoreQuotaError(f"Session attachment count limit ({max_files} files) reached")
+                if session.attachments_total_bytes + size_bytes > max_total:
+                    raise StoreQuotaError(f"Session total attachment size limit ({max_total:,} bytes) reached")
+
+                updated_sess = session.model_copy(
+                    update={
+                        "attachments_count": session.attachments_count + 1,
+                        "attachments_total_bytes": session.attachments_total_bytes + size_bytes,
+                    }
+                )
+                self._conn.execute(
+                    "UPDATE sessions SET json_data = ? WHERE session_id = ?",
+                    (updated_sess.model_dump_json(), session_id),
+                )
+                now_iso = str(attachment.get("created_at") or _utc_now_iso())
+                att_id = str(attachment.get("attachment_id") or f"att-{uuid.uuid4().hex[:10]}")
+                rec = {**attachment, "attachment_id": att_id, "tenant_id": tenant_id, "incident_id": incident_id, "created_at": now_iso}
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO attachments
+                        (tenant_id, incident_id, attachment_id, filename, mime_type, size_bytes, sha256, gcs_uri, created_at, json_data)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tenant_id,
+                        incident_id,
+                        att_id,
+                        str(rec.get("filename") or "attachment.txt"),
+                        str(rec.get("mime_type") or "application/octet-stream"),
+                        size_bytes,
+                        str(rec.get("sha256") or ""),
+                        rec.get("gcs_uri"),
+                        now_iso,
+                        json.dumps(rec),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return rec
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_attachment(self, tenant_id: str, incident_id: str, attachment_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_data FROM attachments WHERE tenant_id = ? AND incident_id = ? AND attachment_id = ?",
+                (tenant_id, incident_id, attachment_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["json_data"])
+
+    def list_attachments(self, tenant_id: str, incident_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT json_data FROM attachments WHERE tenant_id = ? AND incident_id = ? ORDER BY created_at ASC",
+                (tenant_id, incident_id),
+            ).fetchall()
+        return [json.loads(r["json_data"]) for r in rows]
+
 
 class FirestoreStateStore(StateStore):
     """Hosted Firestore StateStore using @firestore.transactional under tenants/{t}/incidents/{i}."""
@@ -1579,9 +1890,43 @@ class FirestoreStateStore(StateStore):
         return self._tenant_ref(tenant_id).collection("incidents").document(incident_id)
 
     def create_session(self, session: DemoSessionInfo) -> DemoSessionInfo:
+        from google.cloud import firestore  # type: ignore[import]
+
         db = self._require_db()
-        db.collection("sessions").document(session.session_id).set(session.model_dump(mode="json"))
-        return session
+        now_iso = _utc_now_iso()
+        day_key = _utc_day_key(now_iso)
+        max_concurrent = _max_concurrent_sessions()
+        max_daily = _max_daily_sessions()
+        sess_ref = db.collection("sessions").document(session.session_id)
+        day_ref = db.collection("quota_daily").document(day_key)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> DemoSessionInfo:
+            if not sess_ref.get(transaction=transaction).exists:
+                active_count = 0
+                for d in db.collection("sessions").stream():
+                    data = d.to_dict()
+                    if not data:
+                        continue
+                    try:
+                        s_obj = DemoSessionInfo.model_validate(data)
+                    except Exception:
+                        continue
+                    if _session_is_active(s_obj, now_iso):
+                        active_count += 1
+                if active_count >= max_concurrent:
+                    raise StoreQuotaError(
+                        f"Concurrent active session limit ({max_concurrent}) reached; please retry shortly."
+                    )
+                day_snap = day_ref.get(transaction=transaction)
+                daily_count = int((day_snap.to_dict() or {}).get("session_count", 0)) if day_snap.exists else 0
+                if daily_count >= max_daily:
+                    raise StoreQuotaError(f"Daily session limit ({max_daily}) reached.")
+                transaction.set(day_ref, {"day_utc": day_key, "session_count": daily_count + 1})
+            transaction.set(sess_ref, session.model_dump(mode="json"))
+            return session
+
+        return _txn(db.transaction())
 
     def get_session(self, session_id: str) -> Optional[DemoSessionInfo]:
         db = self._require_db()
@@ -1590,7 +1935,34 @@ class FirestoreStateStore(StateStore):
             return None
         return DemoSessionInfo.model_validate(snap.to_dict())
 
-    def consume_session_quota(self, session_id: str, *, turns: int = 0, voice_seconds: int = 0) -> DemoSessionInfo:
+    def touch_session(self, session_id: str, idle_expires_at: str) -> Optional[DemoSessionInfo]:
+        from google.cloud import firestore  # type: ignore[import]
+
+        db = self._require_db()
+        ref = db.collection("sessions").document(session_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> Optional[DemoSessionInfo]:
+            snap = ref.get(transaction=transaction)
+            if not snap.exists:
+                return None
+            session = DemoSessionInfo.model_validate(snap.to_dict())
+            updated = session.model_copy(update={"idle_expires_at": idle_expires_at})
+            transaction.set(ref, updated.model_dump(mode="json"))
+            return updated
+
+        return _txn(db.transaction())
+
+    def consume_session_quota(
+        self,
+        session_id: str,
+        *,
+        turns: int = 0,
+        voice_seconds: int = 0,
+        tool_calls: int = 0,
+        argon_calls: int = 0,
+        for_verification: bool = False,
+    ) -> DemoSessionInfo:
         from google.cloud import firestore  # type: ignore[import]
 
         db = self._require_db()
@@ -1602,15 +1974,13 @@ class FirestoreStateStore(StateStore):
             if not snap.exists:
                 raise StoreNotFoundError(f"Session {session_id} not found")
             session = DemoSessionInfo.model_validate(snap.to_dict())
-            if turns > 0 and session.quota_turns_remaining < turns:
-                raise StoreQuotaError("Session turn quota exhausted")
-            if voice_seconds > 0 and session.quota_voice_seconds_remaining < voice_seconds:
-                raise StoreQuotaError("Session voice quota exhausted")
-            updated = session.model_copy(
-                update={
-                    "quota_turns_remaining": max(0, session.quota_turns_remaining - turns),
-                    "quota_voice_seconds_remaining": max(0, session.quota_voice_seconds_remaining - voice_seconds),
-                }
+            updated = _apply_session_quota_delta(
+                session,
+                turns=turns,
+                voice_seconds=voice_seconds,
+                tool_calls=tool_calls,
+                argon_calls=argon_calls,
+                for_verification=for_verification,
             )
             transaction.set(ref, updated.model_dump(mode="json"))
             return updated
@@ -2148,6 +2518,88 @@ class FirestoreStateStore(StateStore):
     def list_knowledge_summaries(self, tenant_id: str) -> list[dict[str, Any]]:
         docs = self._tenant_ref(tenant_id).collection("knowledge").stream()
         return [d.to_dict() for d in docs]
+
+    def save_checkpoint(self, tenant_id: str, incident_id: str, checkpoint: dict[str, Any]) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        cp = {
+            **checkpoint,
+            "tenant_id": tenant_id,
+            "incident_id": incident_id,
+            "checkpoint_id": str(checkpoint.get("checkpoint_id") or f"chk-{uuid.uuid4().hex[:10]}"),
+            "updated_at": now_iso,
+        }
+        self._incident_ref(tenant_id, incident_id).collection("workflow_checkpoints").document("latest").set(cp)
+        return cp
+
+    def get_checkpoint(self, tenant_id: str, incident_id: str) -> Optional[dict[str, Any]]:
+        snap = self._incident_ref(tenant_id, incident_id).collection("workflow_checkpoints").document("latest").get()
+        if not snap.exists:
+            return None
+        return snap.to_dict()
+
+    def save_attachment(
+        self,
+        tenant_id: str,
+        incident_id: str,
+        session_id: str,
+        attachment: dict[str, Any],
+    ) -> dict[str, Any]:
+        from google.cloud import firestore  # type: ignore[import]
+
+        size_bytes = int(attachment.get("size_bytes") or 0)
+        if size_bytes > _max_attachment_bytes():
+            raise StoreValidationError(f"Attachment exceeds per-file limit of {_max_attachment_bytes():,} bytes")
+        max_files = _max_attachments_count()
+        max_total = _max_total_attachment_bytes()
+        db = self._require_db()
+        inc_ref = self._incident_ref(tenant_id, incident_id)
+        sess_ref = db.collection("sessions").document(session_id)
+        att_id = str(attachment.get("attachment_id") or f"att-{uuid.uuid4().hex[:10]}")
+        now_iso = str(attachment.get("created_at") or _utc_now_iso())
+        rec = {
+            **attachment,
+            "attachment_id": att_id,
+            "tenant_id": tenant_id,
+            "incident_id": incident_id,
+            "created_at": now_iso,
+        }
+        att_ref = inc_ref.collection("attachments").document(att_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any]:
+            if not inc_ref.get(transaction=transaction).exists:
+                raise StoreNotFoundError(f"Incident {incident_id} not found")
+            s_snap = sess_ref.get(transaction=transaction)
+            if not s_snap.exists:
+                raise StoreNotFoundError(f"Session {session_id} not found")
+            session = DemoSessionInfo.model_validate(s_snap.to_dict())
+            if session.attachments_count + 1 > max_files:
+                raise StoreQuotaError(f"Session attachment count limit ({max_files} files) reached")
+            if session.attachments_total_bytes + size_bytes > max_total:
+                raise StoreQuotaError(f"Session total attachment size limit ({max_total:,} bytes) reached")
+            updated_sess = session.model_copy(
+                update={
+                    "attachments_count": session.attachments_count + 1,
+                    "attachments_total_bytes": session.attachments_total_bytes + size_bytes,
+                }
+            )
+            transaction.set(sess_ref, updated_sess.model_dump(mode="json"))
+            transaction.set(att_ref, rec)
+            return rec
+
+        return _txn(db.transaction())
+
+    def get_attachment(self, tenant_id: str, incident_id: str, attachment_id: str) -> Optional[dict[str, Any]]:
+        snap = self._incident_ref(tenant_id, incident_id).collection("attachments").document(attachment_id).get()
+        if not snap.exists:
+            return None
+        return snap.to_dict()
+
+    def list_attachments(self, tenant_id: str, incident_id: str) -> list[dict[str, Any]]:
+        docs = self._incident_ref(tenant_id, incident_id).collection("attachments").stream()
+        items = [d.to_dict() for d in docs if d.to_dict()]
+        items.sort(key=lambda a: str(a.get("created_at") or ""))
+        return items
 
 
 _store_lock = threading.Lock()

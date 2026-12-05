@@ -30,7 +30,7 @@ from engine.pii_guard import get_pii_guard
 from engine.schemas import PolicyAction
 from engine.telemetry import TelemetrySnapshot, compute_roi, get_telemetry_store
 
-logger = logging.getLogger("triagepilot.api.chat")
+logger = logging.getLogger("causecall.api.chat")
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 

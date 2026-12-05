@@ -53,7 +53,7 @@ from engine.adapters.live_adapter import (
     sync_live_workspace,
     update_and_commit_live_file,
 )
-from engine.adk_orchestration import ADK_AVAILABLE, describe_adk_swarm
+from engine.agents.specialists import describe_langgraph_swarm
 from engine.orchestrator import InvestigationManager, get_manager
 from engine.ai_runtime import get_ai_runtime
 from engine.persistence import get_investigation_store
@@ -395,6 +395,18 @@ async def health_check() -> Dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/health")
+async def detailed_health_check() -> Dict[str, Any]:
+    """Health check with native LangGraph swarm metadata."""
+    swarm = describe_langgraph_swarm()
+    return {
+        "status": "ok",
+        "orchestrator": "LangGraph",
+        "langgraph": swarm,
+        "adk": swarm,
+    }
+
+
 @app.get("/readyz")
 async def readiness_check(request: Request) -> Dict[str, Any]:
     """Report dependency configuration without exposing credentials."""
@@ -666,9 +678,11 @@ async def get_audit_chain(
 
 @app.get("/api/connectors/status")
 async def connectors_status() -> Dict[str, Any]:
-    """Return live health of all 6 Hexagonal Ports, Git workspace SHA, ADK swarm, and A2A protocol."""
+    """Return live health of all 6 Hexagonal Ports, Git workspace SHA, LangGraph swarm, and A2A protocol."""
     health = get_connectors_health()
-    health["adk"] = describe_adk_swarm()
+    swarm_meta = describe_langgraph_swarm()
+    health["langgraph"] = swarm_meta
+    health["adk"] = swarm_meta
     health["a2a"] = {
         "enabled": True,
         "protocol_version": "0.2.1",

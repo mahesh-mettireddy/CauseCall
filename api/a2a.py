@@ -33,7 +33,7 @@ from slowapi.util import get_remote_address
 
 from causecall.auth import authenticate_optional, validate_origin
 from causecall.store import get_state_store
-from engine.adk_orchestration import describe_adk_swarm
+from engine.agents.specialists import describe_langgraph_swarm
 from engine.leakcheck import check_customer_reply, sanitize_or_flag
 from engine.orchestrator import get_manager
 from engine.pii_guard import get_pii_guard
@@ -87,12 +87,12 @@ def _resolve_a2a_scope(request: Request) -> str:
 def build_agent_card(base_url: str = "") -> Dict[str, Any]:
     """Construct the canonical Google A2A AgentCard descriptor (strictly read-only)."""
     root = base_url.rstrip("/") if base_url else ""
-    adk_info = describe_adk_swarm()
+    swarm_info = describe_langgraph_swarm()
     return {
         "name": "TriagePilot / CauseCall Autonomous Incident Analyst",
         "description": (
             "Read-only enterprise neuro-symbolic incident analyst and evidentiary bridge. "
-            "Coordinates a 5-specialist Google ADK swarm across Git repositories, "
+            "Coordinates a 5-specialist LangGraph StateGraph swarm across Git repositories, "
             "structured telemetry, transaction ledgers, and SOP runbooks with "
             "deterministic Python citation verification. External writes are disabled on A2A "
             "and require first-party authenticated CauseCall human approval."
@@ -116,15 +116,16 @@ def build_agent_card(base_url: str = "") -> Dict[str, Any]:
         },
         "defaultInputModes": ["text/plain", "application/json"],
         "defaultOutputModes": ["application/json", "text/markdown"],
-        "adkOrchestration": adk_info,
-        "adk_orchestration": adk_info,
+        "langgraphOrchestration": swarm_info,
+        "adkOrchestration": swarm_info,
+        "adk_orchestration": swarm_info,
         "skills": [
             {
                 "id": "incident_root_cause_triage",
                 "name": "Read-Only 4-Way Root Cause Triage",
                 "description": (
                     "Ingests incident reports, scrubs PII deterministically, and dispatches "
-                    "a selective Google ADK specialist swarm across Logs, Git AST, Records, Runbooks, and History."
+                    "a selective LangGraph specialist swarm across Logs, Git AST, Records, Runbooks, and History."
                 ),
                 "tags": ["incident-response", "sre", "root-cause-analysis", "read-only"],
                 "examples": [
