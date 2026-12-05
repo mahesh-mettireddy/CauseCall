@@ -9,8 +9,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-PROJECT_ID="${GCP_PROJECT_ID:-}"
+PROJECT_ID="${GCP_PROJECT_ID:-causecall}"
 REGION="${GCP_REGION:-us-central1}"
+CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
+LIVE_LOCATION="${GEMINI_LIVE_LOCATION:-asia-south1}"
+TEXT_MODEL="${GEMINI_TEXT_MODEL:-gemini-4-hydrogen}"
+PRO_MODEL="${GEMINI_PRO_MODEL:-gemini-4-argon}"
+LIVE_MODEL="${GEMINI_LIVE_MODEL:-gemini-3.8-live}"
+EVIDENCE_BUCKET="${CAUSECALL_EVIDENCE_BUCKET:-causecall-evidence-artifacts}"
 ARTIFACT_REPO="${ARTIFACT_REPO:-causecall}"
 MAIN_SERVICE_NAME="${MAIN_SERVICE_NAME:-causecall}"
 SANDBOX_SERVICE_NAME="${SANDBOX_SERVICE_NAME:-causecall-sandbox}"
@@ -117,6 +123,7 @@ if [[ "${SKIP_API_ENABLE}" != "true" ]]; then
     aiplatform.googleapis.com \
     firestore.googleapis.com \
     secretmanager.googleapis.com \
+    storage.googleapis.com \
     --project "${PROJECT_ID}"
 fi
 
@@ -266,14 +273,17 @@ run_gcloud run services add-iam-policy-binding "${SANDBOX_SERVICE_NAME}" \
 MAIN_ENV_ITEMS=(
   "CAUSECALL_MODE=live"
   "CAUSECALL_EXECUTION_MODE=live"
-  "TRIAGEPILOT_EXECUTION_MODE=live"
   "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false"
   "STATE_BACKEND=firestore"
-  "TRIAGEPILOT_PERSISTENCE=firestore"
   "GOOGLE_GENAI_USE_VERTEXAI=true"
   "GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
   "FIRESTORE_PROJECT=${PROJECT_ID}"
-  "GOOGLE_CLOUD_LOCATION=${REGION}"
+  "GOOGLE_CLOUD_LOCATION=${CLOUD_LOCATION}"
+  "GEMINI_LIVE_LOCATION=${LIVE_LOCATION}"
+  "GEMINI_TEXT_MODEL=${TEXT_MODEL}"
+  "GEMINI_PRO_MODEL=${PRO_MODEL}"
+  "GEMINI_LIVE_MODEL=${LIVE_MODEL}"
+  "CAUSECALL_EVIDENCE_BUCKET=${EVIDENCE_BUCKET}"
   "SANDBOX_URL=${SANDBOX_URL}"
   "SANDBOX_AUDIENCE=${SANDBOX_URL}"
   "SANDBOX_DEFAULT_ARTIFACT=bad"

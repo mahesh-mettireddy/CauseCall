@@ -44,14 +44,14 @@ RUN groupadd -r causecall && useradd -r -g causecall -m -d /home/causecall -s /s
 WORKDIR /app
 
 COPY requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY api/ /app/api/
 COPY causecall/ /app/causecall/
 COPY engine/ /app/engine/
-COPY eval/ /app/eval/
 COPY profiles/ /app/profiles/
-COPY data/ /app/data/
+COPY data/clientrepo/ /app/data/clientrepo/
+COPY data/clientrepo.bundle /app/data/clientrepo.bundle
 COPY scripts/ /app/scripts/
 COPY transfers-demo-app/artifacts/ /app/transfers-demo-app/artifacts/
 COPY LICENSE NOTICE /app/

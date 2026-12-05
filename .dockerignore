@@ -20,12 +20,19 @@ env/
 venv/
 .venv/
 
-# Testing & Coverage
+# Testing, Evals & Coverage
 .pytest_cache
 .coverage
 htmlcov/
+eval/
+evals/
+tests/
 
-# Logs, Runtime Audit & Brain
+# Replays, Logs, Runtime Audit & Scratch
+data/replays/
+data/bundles/
+data/history/
+data/fixtures/
 *.log
 brain/
 data/live/

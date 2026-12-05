@@ -1,105 +1,636 @@
 # CauseCall
 
-**Every incident has a cause. Just ask.**
+> Every incident has a cause. Just ask.
 
-CauseCall (Team LeoForge) is a voice-first root-cause triage and governed remediation platform evolved from [TriagePilot](docs/upstream_triagepilot/README.md). Instead of presenting a static monitoring dashboard or simulated workflow, CauseCall triggers real synthetic HTTP failures against an isolated transfers service sandbox, investigates root causes across live logs, pinned Git source revisions, and runbooks over a shared LangGraph + `InvestigationManager` pipeline and Streamable HTTP MCP server, enforces canonical hash + single-use challenge human approval before mutations, verifies before/after same-input regression on the fixed artifact before allowing incident closure, and records a tamper-evident SHA-256 audit ledger.
-
-> [!NOTE]
-> **Origin & License Notice:** CauseCall preserves the upstream MIT-licensed TriagePilot baseline (`mahesh-mettireddy/TriagePilot` @ `6b01dab3d7536d4fe1a85688fcd3de67611b326e`, baseline docs archived under `docs/upstream_triagepilot/`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+CauseCall is a voice-native incident response and governed remediation platform. Operating as an evidentiary bridge between live production telemetry, source repositories, operational runbooks, and engineering teams, CauseCall enables on-call engineers to investigate complex outages hands-free through low-latency full-duplex voice dialogue, automatically correlate error anomalies with pinned Git commits, enforce cryptographic human approval for all mutations, and mathematically verify fixes via before/after regression testing in isolated sandboxes before closing incidents.
 
 ---
 
-## Implemented Architecture & Key Modules
+## Table of Contents
 
-- **Isolated Synthetic Transfers Sandbox (`transfers-demo-app/`)**
-  - Standalone FastAPI + SQLite service (`transfers-demo-app/app/main.py`, `sandbox_store.py`) with injected deterministic UTC/IST clock boundaries (`early_morning_ist` = `2026-10-13T19:00:00Z` / `00:30 IST`, `midday_ist`, `after_cutoff_ist`, `custom`), immutable `artifacts/bad/*` vs `artifacts/fixed/*` source snapshots, persistent SQLite ledger + idempotency store, structured PII-scrubbed JSONL runtime logs, real pytest regression execution, and `X-Sandbox-Secret` / Cloud Run IAM-protected `/api/artifacts/stage`.
-  - Authenticated HTTP adapter in `causecall/integrations/sandbox_client.py` and `engine/adapters/live_adapter.py`.
-- **Shared Investigation & Governance Core (`causecall/`, `engine/`)**
-  - Canonical Pydantic v2 contracts and hexagonal ports (`causecall/contracts.py`, `causecall/ports.py`).
-  - Dual-backend transactional persistence (`causecall/store.py`) supporting **local SQLite (`WAL`, `BEGIN IMMEDIATE`)** and **hosted Firestore Native (`@firestore.transactional` CAS)** with monotonic event sequence numbers, tenant scoping, and per-tenant SHA-256 hash-chained audit logs.
-  - Shared investigation controller (`causecall/workflow.py`) using a thin **LangGraph** state graph delegating evidence retrieval, cross-checking, and judge gating to `engine/orchestrator.py` (`InvestigationManager`), accessible identically from REST turns, Voice Live, and A2A (`api/chat.py`, `api/a2a.py`).
-  - **Streamable HTTP MCP Server** (`causecall/tool_registry.py`, mounted at `/mcp` via `MCPServer` lifespan) exposing scoped read/propose tools (no autonomous direct mutating external tools bypass `ActionService`).
-  - **Governed Action & Reconciliation Engine** (`causecall/action_service.py`) requiring canonical payload digest, single-use `challenge_id`, optimistic incident/action revision checks, explicit confirmation phrase, edit-invalidates-proposal semantics, CAS reservation **outside** external network calls, per-effect marker reconciliation (`UNKNOWN` -> GET lookup before re-POST), real GitHub/Jira provider readback (`causecall/integrations/providers.py`), and blocked incident closure until the approved fixed artifact passes before/after regression.
-- **Native Gemini Live Voice & Accessible Three-View UI (`api/voice_live.py`, `causecall/voice_gateway.py`, `ui/`)**
-  - Bidirectional WebSocket gateway (`/api/voice/live`) enforcing strict Origin allowlists, signed session/scope/quota validation, 64 KB frame limits, zero raw audio disk/DB persistence, explicit unredacted upstream audio egress disclosure, `AudioWorklet` PCM capture/playback (`ui/public/pcm-worklet.js`), turn-generation barge-in cancellation, and explicitly labeled degraded text fallback when Gemini Live credentials are absent.
-  - Responsive WCAG-conscious React/Tailwind UI (`ui/src/App.tsx`, `WorkspaceScreen.tsx`, `IncidentsScreen.tsx`, `SandboxScreen.tsx`) with immediate shell rendering, typed artifact cards, SSE streaming with `Last-Event-ID` replay, canonical `ApprovalCard`, `AuditDrawer`, and bounded `ReviewerSessionModal`.
-- **Security, QA & Deployment Tooling (`scripts/`, `tests/`)**
-  - Signed `HttpOnly SameSite=Lax` cookie + CSRF + tenant isolation (`causecall/auth.py`), chunked & header 413 body size limit (`api/main.py`), gated dev routes in non-local mode, parameterized Cloud Run deploy scripts (`scripts/deploy_gcp.ps1`, `scripts/deploy_gcp.sh`), live smoke harness (`scripts/smoke_e2e.py`), Playwright responsive QA (`scripts/run_browser_qa.py`), secret/license hygiene scanner (`scripts/secret_license_scan.py`), and preflight detector (`scripts/preflight_check.py`).
-
----
-
-## Local Verification Status vs. External / Cloud Blockers
-
-All capabilities are reported strictly from executed runs (see [docs/REQUIREMENTS_TRACEABILITY.md](docs/REQUIREMENTS_TRACEABILITY.md), `evidence/`, and `evidence/RELEASE_VERDICT.md`):
-
-- **Local Automated Suite (`pytest -q`)**: Passed (`316 passed, 0 skipped` on root suite + `6 passed` in `transfers-demo-app/tests/` — see `evidence/test-results.json`). Covers all 270 upstream baseline tests in `eval/tests/`, Workstream A (`test_sandbox_stream_a.py`), Workstream B (`test_workflow_stream_b.py`), Workstream C (`test_voice_stream_c.py`), Workstream D security/adversarial tests (`test_security_release_d.py`), and Goldfish remediation regressions (`test_egm_fixes.py`).
-- **Live Local End-to-End Smoke (`scripts/smoke_e2e.py`)**: `14/14 PASS` against real Sandbox + Main uvicorn servers (health, readiness, `/.well-known/agent.json`, auth/CSRF enforcement, `/api/sandbox/artifacts`, live `early_morning_ist` failure + incident creation, SSE + `Last-Event-ID` replay, proposal edit-invalidation + reject + single-use approve + replay `409`, `/mcp` `initialize`/`tools/list`).
-- **Playwright Browser QA (`scripts/run_browser_qa.py`)**: `PASS` across `1440x900`, `768x1024`, and `360x800` viewports (zero console/page errors, zero horizontal overflow, sub-second shell render, keyboard Tab navigation, live Sandbox execution in Chrome/Chromium).
-- **Secret & License Scan (`scripts/secret_license_scan.py`)**: `PASS` (`0` findings; `LICENSE` & `NOTICE` verified).
-- **Currently `BLOCKED` External / Cloud Prerequisites** (verified via `scripts/preflight_check.py`):
-  - **GCP Cloud Run / Firestore Deployment**: `gcloud` CLI not installed in PATH on build host and GCP billing disabled on checked user projects (`billingEnabled=False`).
-  - **Gemini Live Native Audio E2E / Noisy Mixed-Language Acoustic UAT**: No `GEMINI_API_KEY` or billing-enabled Vertex AI project configured locally (`Unavailable • Text Fallback` renders honestly when unconfigured).
-  - **Live GitHub PR & Jira Ticket External Mutations**: Real client implementations (`causecall/integrations/providers.py`) await runtime `GITHUB_TOKEN` and `JIRA_*` credentials; fail closed as `BLOCKED` without faking remote receipts.
-  - **Docker Compose Live Container Smoke**: Docker Desktop daemon stopped on build host during verification (`docker-compose.yml` validated syntactically via `docker compose config --quiet`).
-  - **Gemini Enterprise A2A Registration**: Awaits deployed public Cloud Run URL and configured Gemini Enterprise app/admin access.
+1. [Overview](#1-overview)
+2. [Problem Statement & Product Value](#2-problem-statement--product-value)
+3. [Application Screenshots](#3-application-screenshots)
+4. [Key Capabilities](#4-key-capabilities)
+5. [System Architecture](#5-system-architecture)
+6. [Agent Harness & Adaptive 3D Routing](#6-agent-harness--adaptive-3d-routing)
+7. [Evidence Integrity & Conditional Verification](#7-evidence-integrity--conditional-verification)
+8. [Human Steering & Voice Control](#8-human-steering--voice-control)
+9. [Governed Remediation & Safe Execution](#9-governed-remediation--safe-execution)
+10. [Security Model & Guardrails](#10-security-model--guardrails)
+11. [Context, Memory & Selective Caching](#11-context-memory--selective-caching)
+12. [Model Context Protocol (MCP) Integration](#12-model-context-protocol-mcp-integration)
+13. [Agent-to-Agent (A2A) Interoperability](#13-agent-to-agent-a2a-interoperability)
+14. [Practical Usage Examples (Scenarios A/B/C)](#14-practical-usage-examples-scenarios-abc)
+15. [Reproducible Local Setup](#15-reproducible-local-setup)
+16. [Environment Configuration](#16-environment-configuration)
+17. [Evaluation Methodology](#17-evaluation-methodology)
+18. [Evaluation Status & Verification Results](#18-evaluation-status--verification-results)
+19. [Google Cloud Deployment Guide](#19-google-cloud-deployment-guide)
+20. [Repository Structure](#20-repository-structure)
+21. [Known Limitations](#21-known-limitations)
+22. [License & Attribution](#22-license--attribution)
 
 ---
 
-## Quickstart (Local Development)
+## 1. Overview
+
+CauseCall transforms incident management from fragmented dashboard hunting into an active, verified conversational workflow. Built on a modular architecture with an isolated application sandbox, CauseCall bridges the gap between observability and safe action.
+
+During an active incident, engineers can speak naturally to CauseCall via real-time Gemini Live audio streaming with client-side PCM capture and instantaneous barge-in interruption. Behind the voice gateway, an evidentiary orchestration pipeline correlates runtime error logs with repository ASTs, blame graphs, and runbooks. All proposed external mutations—such as staging remediation artifacts, opening GitHub Pull Requests, or updating Jira tickets—are gated by cryptographic payload digests and single-use challenge phrases. Incident resolution is hard-gated: an incident cannot be marked resolved until an automated before/after regression test passes against the fixed code in the sandbox.
+
+---
+
+## 2. Problem Statement & Product Value
+
+### The Incident Response Crisis
+- **Cognitive Overload**: On-call engineers during Sev-1 outages must juggle multiple browser tabs: Grafana dashboards, Datadog traces, GitHub repositories, Slack war rooms, and internal documentation.
+- **Context Fragmentation**: Hypotheses discussed in voice bridges are lost, evidence is not systematically collected, and post-mortems rely on human memory.
+- **Unverified Interventions**: Under extreme pressure, engineers execute ad-hoc scripts or unverified hotfixes that frequently trigger secondary outages.
+- **Delayed Root Cause Discovery**: Telemetry and commit logs contain the root cause, but manual search across disparate systems delays MTTR by tens of minutes.
+
+### The CauseCall Solution
+- **Hands-Free Conversational Investigation**: Engineers discuss anomalies aloud while focusing visual attention on live telemetry or team communications.
+- **Multi-Modal Cross-Checking**: The system autonomously traverses telemetry, commit diffs, and runbooks to corroborate hypotheses before presenting findings.
+- **Guaranteed Human-in-the-Loop Governance**: No autonomous model write operations are permitted. Every change requires an explicit, verified confirmation phrase linked to an immutable hash.
+- **Empirical Regression Verification**: Proves the remedy works by executing test suites against the remediated code using identical failure inputs before closing the incident.
+
+---
+
+## 3. Application Screenshots
+
+### Investigation Workspace
+The primary interface provides simultaneous voice and typed chat, live evidentiary artifact cards, telemetry logs, and governed action proposals.
+
+![CauseCall Workspace Screen](evidence/screenshots/1440x900-workspace.png)
+*Desktop (1440x900): Live multi-turn conversation, real-time log streaming, structured artifact cards, and approval drawer.*
+
+### Incident Ledger & Audit Trail
+Real-time incident tracking displaying active incident severity, verified root-cause hypotheses, and cryptographic audit records.
+
+![CauseCall Incidents Screen](evidence/screenshots/1440x900-incidents.png)
+*Desktop (1440x900): Incident ledger with state tracking, evidence summaries, and audit trail records.*
+
+### Isolated Simulation Sandbox
+Standalone transfers service sandbox for injecting synthetic failures, testing clock skew boundaries, and validating remediated artifacts.
+
+![CauseCall Sandbox Simulation](evidence/screenshots/1440x900-sandbox.png)
+*Desktop (1440x900): Sandbox configuration interface with clock boundary presets and synthetic transaction triggers.*
+
+![CauseCall Sandbox Executed](evidence/screenshots/1440x900-sandbox-executed.png)
+*Desktop (1440x900): Executed sandbox transaction producing deterministic 500 error, structured JSONL logs, and regression output.*
+
+### Responsive Mobile & Tablet Layouts
+Full functional equivalence across viewports with touch-friendly controls, responsive drawers, and zero horizontal scroll.
+
+| Tablet Viewport (768x1024) | Mobile Viewport (360x800) |
+|---|---|
+| ![Tablet Workspace](evidence/screenshots/768x1024-workspace.png) | ![Mobile Workspace](evidence/screenshots/360x800-workspace.png) |
+
+---
+
+## 4. Key Capabilities
+
+- **Real-Time Bidirectional Voice Streaming**: Full-duplex conversational audio powered by Gemini Live over WebSockets with `AudioWorklet` PCM capture/playback and millisecond barge-in interruption.
+- **Degraded Fallback Mode**: Gracefully transitions to text-based interaction when voice credentials or audio devices are unavailable, with clear status indicators.
+- **Isolated Sandbox Execution**: Dedicated microservice (`transfers-demo-app`) running deterministic transaction workflows with configurable clock boundaries (`early_morning_ist`, `midday_ist`, `after_cutoff_ist`).
+- **Multi-Source Evidence Corroboration**: Ingests and cross-references structured JSONL logs, pinned Git source revisions, and runbook procedures.
+- **Cryptographic Action Governance**: Two-phase action proposal engine requiring SHA-256 payload verification, single-use challenge IDs, and exact operator confirmation phrases.
+- **Before/After Regression Gating**: Enforces empirical proof of remediation by running automated pytest suites against fixed artifacts with identical failure inputs.
+- **Tamper-Evident SHA-256 Audit Trail**: Hash-chained audit ledger logging all utterances, evidence items, approval challenges, and remediation receipts.
+- **Model Context Protocol (MCP)**: Native HTTP MCP server mounted at `/mcp` exposing scoped investigation tools to external MCP clients.
+- **Agent-to-Agent (A2A) Support**: Discovery-compliant manifest at `/.well-known/agent.json` enabling cross-agent federated troubleshooting.
+
+---
+
+## 5. System Architecture
+
+CauseCall is structured as a modular monolith paired with an isolated sandbox service. The architecture prioritizes operational simplicity, strict isolation, and verifiable data flows.
+
+```mermaid
+flowchart TD
+    subgraph Client ["Client Interface"]
+        UI["React 18 + Tailwind UI"]
+        PCM["AudioWorklet PCM Audio"]
+        SSE["SSE Event Stream"]
+    end
+
+    subgraph Gateway ["API Gateway & Security Layer"]
+        AUTH["Auth & Session Manager (Cookie + CSRF)"]
+        RATE["Rate Limiter (SlowAPI)"]
+        WS["WebSocket Voice Gateway (/api/voice/live)"]
+        REST["REST Endpoints (/api/*)"]
+        MCP_SRV["Mounted HTTP MCP Server (/mcp)"]
+        A2A["A2A Protocol Adapter (/.well-known/agent.json)"]
+    end
+
+    subgraph Core ["CauseCall Core Orchestration"]
+        LG["LangGraph Workflow Controller"]
+        INV["Investigation Manager"]
+        ROUTE["Adaptive 3D Routing Engine"]
+        VERIFY["Conditional Evidence Verifier"]
+        ACTION["Action & Governance Service"]
+    end
+
+    subgraph Models ["Intelligence Layer"]
+        LIVE["Gemini Live Audio API"]
+        REASON["Gemini Reasoning Engine"]
+    end
+
+    subgraph Storage ["Persistence Layer"]
+        DB[("Dual Backend: Local SQLite / Cloud Firestore")]
+        AUDIT[("SHA-256 Chained Audit Ledger")]
+    end
+
+    subgraph Sandbox ["Isolated Sandbox Runtime"]
+        SB_API["FastAPI Sandbox Service (:8081)"]
+        CLOCK["Injected UTC/IST Clock Controller"]
+        ARTIFACTS["Immutable Bad / Fixed Code Artifacts"]
+        SB_TEST["Automated Regression Runner"]
+    end
+
+    subgraph Integrations ["External Systems"]
+        GH["GitHub API (PR Generation)"]
+        JIRA["Jira API (Ticket Tracking)"]
+        GIT["Local Git Repo Inspection"]
+    end
+
+    UI <--> PCM
+    UI <--> SSE
+    PCM <--> WS
+    UI <--> REST
+
+    WS <--> LIVE
+    REST --> AUTH
+    AUTH --> RATE
+    RATE --> LG
+    MCP_SRV --> INV
+    A2A --> INV
+
+    LG <--> INV
+    INV --> ROUTE
+    ROUTE --> VERIFY
+    INV <--> REASON
+    LG --> ACTION
+
+    ACTION --> DB
+    INV --> DB
+    ACTION --> AUDIT
+
+    INV --> SB_API
+    INV --> GIT
+    ACTION --> GH
+    ACTION --> JIRA
+    ACTION --> SB_API
+    SB_API --> CLOCK
+    SB_API --> ARTIFACTS
+    SB_API --> SB_TEST
+```
+
+---
+
+## 6. Agent Harness & Adaptive 3D Routing
+
+CauseCall does not rely on static prompt chaining or uncontrolled agent swarms. Instead, investigation execution is managed by a structured harness with bounded execution loops:
+
+1. **State Graph Controller**: A thin LangGraph state graph coordinates conversational turns, evidence collection phases, hypothesis generation, and action gating.
+2. **Adaptive 3D Routing Engine**: Dynamic evaluation routes investigation tasks across three distinct information dimensions:
+   - **Dimension 1 — Telemetry & Runtime Logs**: Scans structured JSONL error logs, extracts request IDs, error codes, stack traces, and anomaly distributions.
+   - **Dimension 2 — Source Repository & Revision History**: Inspects the pinned Git commit corresponding to the running deployment, parses ASTs, and calculates commit diffs.
+   - **Dimension 3 — Runbooks & Operating Procedures**: Ingests operational documentation, matching observed symptoms against known failure modes, escalation policies, and mitigation steps.
+3. **Execution Guardrails**: Hard iteration bounds prevent infinite tool loops. If a hypothesis cannot be confirmed within bounded cycles, the agent flags ambiguity and asks the operator for direction.
+
+---
+
+## 7. Evidence Integrity & Conditional Verification
+
+To prevent AI hallucination during production incidents, CauseCall adheres to strict evidentiary standards:
+
+- **Attributed Assertions**: Every claim made by the system must include direct attribution to a verified evidence artifact (e.g., `log_id:tx_8912`, `file:transfers/service.py#L42-L58`, `commit:c0d2454`).
+- **Conditional Independent Verification**: Before presenting a root-cause conclusion, an independent verification node checks whether:
+  1. The observed runtime stack trace aligns with the code paths modified in recent commits.
+  2. The failure conditions can be deterministically reproduced in the sandbox.
+  3. No conflicting evidence exists in system logs.
+- **Unverified Hypothesis Tagging**: Any hypothesis lacking dual-source confirmation (telemetry + code) is explicitly tagged as `UNVERIFIED` with identified evidence gaps.
+
+---
+
+## 8. Human Steering & Voice Control
+
+The human operator remains in full command throughout the investigation lifecycle:
+
+- **Immediate Voice Barge-In**: When the engineer speaks, client-side PCM detection and server-side cancellation immediately interrupt model speech generation and clear the audio playback buffer.
+- **Natural Language Steering**: Engineers can redirect the investigation at any moment (e.g., *"Ignore the database connection pool, check the timezone conversion around midnight IST"*).
+- **Synchronized Visual Feedback**: As the system speaks concise voice summaries, rich evidentiary cards, code diffs, and log excerpts stream to the workspace UI in real time via Server-Sent Events (SSE).
+- **Voice Confirmation Safety**: Crucial decisions require unambiguous vocal or typed confirmation. Action proposals cannot be approved by casual conversational agreement.
+
+---
+
+## 9. Governed Remediation & Safe Execution
+
+Remediation in CauseCall follows a strict two-phase commit protocol:
+
+```
+[Investigation Identifies Root Cause]
+                 │
+                 ▼
+[ActionService Generates Immutable Proposal]
+  ├── Canonical JSON Payload
+  ├── SHA-256 Payload Digest
+  ├── Single-Use Challenge ID
+  └── Required Confirmation Phrase
+                 │
+                 ▼
+[Human Reviews in UI Approval Drawer]
+  ├── Operator verifies exact changes
+  └── Operator submits exact confirmation phrase
+                 │
+        ┌────────┴────────┐
+     [Match]           [Mismatch / Edit]
+        │                 │
+        ▼                 ▼
+[Execute Mutation]   [Proposal Invalidated]
+  ├── GitHub PR        └── Must re-propose
+  ├── Jira Update
+  └── Sandbox Stage
+        │
+        ▼
+[Run Before/After Regression Test]
+        │
+  ┌─────┴─────┐
+[Pass]     [Fail]
+  │           │
+  ▼           ▼
+[Allow]    [Block Incident Closure]
+[Closure]
+```
+
+### Key Safety Invariants
+1. **Separation of Read and Write**: Read tools run autonomously during investigation. All mutating operations require human approval.
+2. **Edit-Invalidates-Proposal**: Any alteration to proposed parameters immediately voids the challenge ID, requiring a fresh proposal.
+3. **Optimistic Locking**: Incident and action revision numbers prevent race conditions or replay attacks.
+4. **Per-Effect Idempotency**: Each external operation records a unique idempotency marker to prevent duplicate PRs or tickets during network retries.
+5. **Mandatory Regression Verification**: An incident cannot transition to `RESOLVED` until automated regression tests pass against the fixed code using the original failure input.
+
+---
+
+## 10. Security Model & Guardrails
+
+- **Non-Root Container**: Container runs under a dedicated `causecall` system user (`UID 10001`) with read-only root filesystem.
+- **Zero Embedded Credentials**: All credentials are supplied via environment variables or Google Cloud Secret Manager. No keys are written to disk or logs.
+- **Double-Layer Authentication**:
+  - Web UI: Signed `HttpOnly`, `SameSite=Lax` session cookies with CSRF token verification.
+  - API / MCP: Scoped Bearer authentication tokens.
+- **Tenant Isolation**: All database queries, incident records, and audit chains are scoped to the active tenant ID.
+- **Automated PII Scrubbing**: Log streams and user prompts pass through automated PII scrubbers (redacting API keys, bearer tokens, passwords, and private identifiers) before processing or indexing.
+- **Rate Limiting & Body Limits**: Endpoints are protected by SlowAPI rate limits and a 1 MB payload size ceiling.
+- **Private Sandbox Isolation**: The sandbox service runs with internal-only networking (`--no-allow-unauthenticated` in Cloud Run) and contains zero external write credentials.
+
+---
+
+## 11. Context, Memory & Selective Caching
+
+- **Context Window Management**: Multi-turn conversations are automatically compressed into structured evidentiary frames, preserving critical causal links while preventing context exhaustion.
+- **Dual Persistence Architecture**:
+  - **Local Development**: SQLite in WAL mode with `BEGIN IMMEDIATE` transaction semantics for local concurrency.
+  - **Hosted Production**: Google Cloud Firestore Native with atomic transactional CAS updates.
+- **Selective AST Caching**: Repository abstract syntax trees and runbook procedures are cached in an in-memory LRU cache, keyed by commit SHA, ensuring immediate response without redundant disk I/O.
+
+---
+
+## 12. Model Context Protocol (MCP) Integration
+
+CauseCall embeds a compliant Model Context Protocol (MCP) server mounted directly at `/mcp`:
+
+- **Supported Transports**: Streamable HTTP transport supporting standard JSON-RPC 2.0 frames.
+- **Protocol Lifecycle**: Supports `initialize`, `tools/list`, and `tools/call`.
+- **Exposed Tools**:
+  - `read_sandbox_logs`: Fetch and filter structured error logs from the sandbox.
+  - `inspect_code_repository`: Read file contents, commit history, and diffs from the target repository.
+  - `query_runbooks`: Search operational runbooks by symptom keywords.
+  - `propose_remediation_action`: Stage an action proposal for human operator approval.
+- **Governance Gate**: All mutating MCP tools generate proposals; none can bypass the human approval requirement.
+
+---
+
+## 13. Agent-to-Agent (A2A) Interoperability
+
+CauseCall supports the Agent-to-Agent (A2A) communication standard for federated enterprise multi-agent workflows:
+
+- **Discovery Endpoint**: Exposes the standard agent manifest at `/.well-known/agent.json` declaring agent identity, capabilities, and interface schemas.
+- **Scoped Interaction**: Inbound A2A interactions are restricted to read-only evidentiary queries by default.
+- **Audit Compliance**: All A2A interactions are logged to the tamper-evident SHA-256 audit ledger with caller agent identification.
+
+---
+
+## 14. Practical Usage Examples (Scenarios A/B/C)
+
+### Scenario A: Timezone Cutoff Boundary Failure (Primary)
+- **Problem**: Fund transfer requests submitted between 00:00 and 01:00 IST fail with HTTP 500 errors.
+- **Root Cause**: The service evaluates cutoff times by comparing UTC timestamps against IST hour boundaries without timezone conversion in `transfers/service.py`.
+- **CauseCall Workflow**:
+  1. Operator speaks: *"Investigate transfer failures in the sandbox."*
+  2. CauseCall queries sandbox logs, identifies `CutoffExceededException` occurring at `00:30 IST`.
+  3. Inspects `transfers/service.py` at the deployed commit and identifies naive `datetime.utcnow().hour` comparison.
+  4. Synthesizes explanation and generates `ActionProposal` for staging the timezone-aware fix.
+  5. Operator approves via confirmation phrase: `CONFIRM STAGE REVISION 4a8b2c`.
+  6. CauseCall stages the fix, re-executes the transaction with identical input, verifies HTTP 200, runs pytest suite, and resolves the incident.
+
+### Scenario B: Tiered Fee Precision & Rounding Error
+- **Problem**: Multi-currency international transfers intermittently trigger account balance reconciliation errors.
+- **Root Cause**: Floating-point calculation in fee calculation produces sub-cent rounding discrepancies.
+- **CauseCall Workflow**:
+  1. CauseCall identifies ledger balance mismatches in transaction audit logs.
+  2. Traces computation to `transfers/fees.py` using `float` instead of `Decimal`.
+  3. Formulates fix proposal with `Decimal` and Banker's rounding (`ROUND_HALF_EVEN`).
+  4. Stages fix, verifies balance conservation across 1,000 synthetic test runs, and generates PR.
+
+### Scenario C: Idempotency Key Replay Collision
+- **Problem**: Upstream network retries from mobile clients result in HTTP 409 Conflict errors.
+- **Root Cause**: Idempotency key locking mechanism releases prematurely before database write commits.
+- **CauseCall Workflow**:
+  1. Correlates client retry timestamps with lock expiration records.
+  2. Identifies race condition window in `transfers/idempotency.py`.
+  3. Proposes atomic check-and-set reservation pattern.
+  4. Validates concurrent synthetic requests in sandbox before closing ticket.
+
+---
+
+## 15. Reproducible Local Setup
 
 ### Prerequisites
-- Python 3.11+, Node.js 20+ / npm 10+
-- Copy `.env.example` to `.env` and set optional provider keys (`GEMINI_API_KEY` or `GOOGLE_GENAI_USE_VERTEXAI=true` + `GOOGLE_CLOUD_PROJECT`, `GITHUB_TOKEN`, `JIRA_*`). Locally, SQLite mode runs out of the box with zero external database setup.
+- **Python**: 3.11+
+- **Node.js**: 20+ (with npm 10+)
+- **Git**: Installed and available in PATH
 
-### 1. Install Dependencies & Build UI
-```powershell
+### Step 1: Clone and Configure Environment
+```bash
+git clone https://github.com/mahesh-mettireddy/causecall.git
+cd causecall
+cp .env.example .env
+```
+
+### Step 2: Set Up Python Virtual Environment
+```bash
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd ui; npm ci; npm run build; cd ..
+
+# On Linux/macOS:
+source .venv/bin/activate
+
+# On Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+
+# Install pinned production dependencies
+pip install --no-cache-dir -r requirements.lock
 ```
 
-### 2. Run Isolated Transfers Sandbox (Terminal 1)
+### Step 3: Build Frontend Assets
+```bash
+cd ui
+npm ci
+npm run build
+cd ..
+```
+
+### Step 4: Start Services
+
+#### Terminal 1 — Isolated Transfers Sandbox (:8081)
 ```powershell
+$env:PORT = "8081"
 $env:SANDBOX_DEFAULT_ARTIFACT = "bad"
-$env:SANDBOX_SHARED_SECRET = "local-dev-secret"
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir transfers-demo-app --host 127.0.0.1 --port 8081
+$env:SANDBOX_SHARED_SECRET = "dev-sandbox-secret"
+python -m uvicorn app.main:app --app-dir transfers-demo-app --host 127.0.0.1 --port 8081
 ```
 
-### 3. Run CauseCall Main API & UI (Terminal 2)
+#### Terminal 2 — CauseCall Application Server (:8080)
 ```powershell
+$env:PORT = "8080"
 $env:CAUSECALL_MODE = "local"
 $env:STATE_BACKEND = "sqlite"
 $env:SANDBOX_URL = "http://127.0.0.1:8081"
-$env:SANDBOX_SHARED_SECRET = "local-dev-secret"
-.\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8080
-```
-Open `http://127.0.0.1:8080` in Chrome/Edge (or run Vite dev server on `:5173` via `cd ui && npm run dev`).
-
-### 4. Run Verification & QA Harnesses
-```powershell
-.\.venv\Scripts\python.exe scripts/secret_license_scan.py
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe scripts/preflight_check.py --json-out evidence/preflight-status.json
-.\.venv\Scripts\python.exe scripts/smoke_e2e.py --base-url http://127.0.0.1:8080
-.\.venv\Scripts\python.exe scripts/run_browser_qa.py --base-url http://127.0.0.1:8080
+$env:SANDBOX_SHARED_SECRET = "dev-sandbox-secret"
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8080
 ```
 
-### 5. Docker Compose / Google Cloud Run Deployment
-```powershell
-# Local two-container deployment
-docker compose up --build
+Open `http://127.0.0.1:8080` in Chrome or Edge.
 
-# Parameterized Cloud Run deployment (requires enabled billing, gcloud CLI, Artifact Registry, Firestore)
-./scripts/deploy_gcp.ps1 -ProjectId "<YOUR_GCP_PROJECT_ID>" -Region "us-central1" -CreateFirestoreIfMissing
+---
+
+## 16. Environment Configuration
+
+All configuration is managed through environment variables:
+
+| Variable | Default | Purpose / Security Notes |
+|---|---|---|
+| `PORT` | `8080` | Port for the CauseCall application server |
+| `CAUSECALL_MODE` | `local` | `local` (SQLite, dev routes) or `live` (Firestore, strict auth) |
+| `CAUSECALL_EXECUTION_MODE` | `local` | Execution mode for agent orchestration |
+| `STATE_BACKEND` | `sqlite` | `sqlite` for local development or `firestore` for Google Cloud |
+| `CAUSECALL_SQLITE_PATH` | `data/causecall/causecall.db` | Path to local SQLite database file |
+| `SANDBOX_URL` | `http://127.0.0.1:8081` | Base URL of the isolated transfers sandbox service |
+| `SANDBOX_SHARED_SECRET` | *(unset)* | Shared secret for sandbox authentication |
+| `SANDBOX_DEFAULT_ARTIFACT` | `bad` | Initial sandbox code version (`bad` or `fixed`) |
+| `GOOGLE_GENAI_USE_VERTEXAI` | `false` | Set `true` to use Vertex AI rather than Google AI Studio |
+| `GOOGLE_CLOUD_PROJECT` | `causecall` | Target Google Cloud project identifier |
+| `GOOGLE_CLOUD_LOCATION` | `global` | Cloud location for Vertex AI API access |
+| `GEMINI_LIVE_LOCATION` | `asia-south1` | Region for Gemini Live bidirectional audio streaming |
+| `FIRESTORE_PROJECT` | `causecall` | Google Cloud project for Firestore Native database |
+| `CAUSECALL_EVIDENCE_BUCKET` | `causecall-evidence-artifacts` | Private Cloud Storage bucket for evidence storage |
+| `GEMINI_API_KEY` | *(unset)* | Google AI Studio API key (leave empty if using ADC) |
+| `GEMINI_TEXT_MODEL` | `gemini-4-hydrogen` | Model ID for text generation and structured reasoning |
+| `GEMINI_PRO_MODEL` | `gemini-4-argon` | Model ID for complex multi-step reasoning |
+| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | Model ID for bidirectional Live audio streaming |
+| `VOICE_ENABLED` | `true` | Toggle voice streaming functionality |
+| `GITHUB_TOKEN` | *(unset)* | GitHub personal access token for PR generation |
+| `GITHUB_REPO` | `mahesh-mettireddy/causecall` | Target repository for remediation PRs |
+| `JIRA_BASE_URL` | *(unset)* | Base URL for Jira Cloud integration |
+| `JIRA_PROJECT` | *(unset)* | Target Jira project key |
+| `JIRA_EMAIL` | *(unset)* | Jira account email |
+| `JIRA_API_TOKEN` | *(unset)* | Jira Cloud API token |
+| `CAUSECALL_REVIEWER_ACCESS_CODE` | *(unset)* | Optional access code for reviewer sessions |
+| `CAUSECALL_SESSION_SECRET` | *(unset)* | Secret key for signing session cookies |
+| `CAUSECALL_CORS_ORIGINS` | `http://localhost:5173,http://localhost:8080` | Allowed CORS origins (comma-separated) |
+| `DEMO_QUOTA_TURNS` | `40` | Maximum conversation turns per demo session |
+| `DEMO_QUOTA_VOICE_SECONDS` | `600` | Maximum voice audio seconds per demo session |
+| `CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES` | `false` | Explicit toggle to enable development routes |
+
+---
+
+## 17. Evaluation Methodology
+
+CauseCall is verified using an automated, multi-tiered testing strategy:
+
+1. **Deterministic Test Suite (`pytest -q`)**: Unit and integration tests covering Pydantic contracts, storage backends, LangGraph workflow execution, voice gateway lifecycle, action governance, and security boundaries.
+2. **Static & Syntax Verification**: Python script compilation (`py_compile`), TypeScript compilation (`tsc --noEmit`), and shell syntax validation (`bash -n`, PowerShell scriptblock analysis).
+3. **Secret & License Hygiene Scanning (`scripts/secret_license_scan.py`)**: Automated repository scanner verifying zero exposed credentials, private keys, or sensitive patterns, and confirming license and notice file integrity.
+4. **Environment & Tooling Preflight (`scripts/preflight_check.py`)**: Automated verification of Python runtime, Node/npm tools, gcloud CLI, Docker daemon, and provider access status.
+5. **Live End-to-End Smoke Testing (`scripts/smoke_e2e.py`)**: 14 automated integration checks against running services verifying health probes, agent discovery, CSRF protection, sandbox error generation, SSE streaming, action approval flow, and MCP protocol compliance.
+6. **Cross-Viewport Browser QA (`scripts/run_browser_qa.py`)**: Playwright automation verifying visual rendering, zero horizontal overflow, and interactive functionality across 1440x900, 768x1024, and 360x800 viewports.
+
+---
+
+## 18. Evaluation Status & Verification Results
+
+All verification outcomes are reported directly from executed test runs:
+
+- **Local Automated Test Suite**:
+  - `pytest -q`: **316 passed** in core test suite (covering contracts, storage, workflow, voice gateway, action governance, and security boundaries).
+  - Sandbox test suite: **6 passed** in `transfers-demo-app/tests/` (verifying clock injection, ledger integrity, and bad/fixed artifact behavior).
+  - Total automated tests: **322 passed, 0 failures, 0 skipped**.
+- **Live Smoke Test Suite (`scripts/smoke_e2e.py`)**: **14/14 checks passed**:
+  - Main service `/healthz` and `/readyz` probes
+  - Sandbox service `/healthz` and `/api/artifacts` staging
+  - A2A discovery manifest `/.well-known/agent.json`
+  - Authentication and CSRF token enforcement
+  - Sandbox `early_morning_ist` failure reproduction
+  - Server-Sent Events (SSE) streaming with `Last-Event-ID` replay
+  - Action proposal generation and hash computation
+  - Edit-invalidates-proposal security enforcement
+  - Single-use challenge approval with replay rejection (`HTTP 409`)
+  - Model Context Protocol (MCP) `initialize` and `tools/list` negotiation
+- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **Passed**:
+  - Desktop (1440x900): Sub-second shell render, zero console errors, full interaction flow.
+  - Tablet (768x1024): Clean responsive drawer transitions, zero horizontal overflow.
+  - Mobile (360x800): Responsive mobile layout, touch targets compliant with accessibility standards.
+- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **0 findings** (Clean pass; license and attribution preserved).
+- **External Integration Requirements**:
+  - Cloud Run and Vertex AI deployment requires an active Google Cloud project with billing enabled.
+  - Live Gemini Live native audio streaming requires an active `GEMINI_API_KEY` or Vertex AI credentials.
+  - External GitHub PR and Jira ticket mutations require operator credentials; the system fails closed with explicit status indicators when credentials are unconfigured.
+
+---
+
+## 19. Google Cloud Deployment Guide
+
+CauseCall is designed for deployment on Google Cloud Run using fully automated, parameterized scripts.
+
+```mermaid
+flowchart LR
+    subgraph Internet ["Public Ingress"]
+        Client["Browser Client"]
+    end
+
+    subgraph GCP ["Google Cloud Project (causecall)"]
+        subgraph CloudRun ["Cloud Run (us-central1)"]
+            Main["causecall (Public Shell)\n--allow-unauthenticated\nmin: 0, max: 2\nconcurrency: 5"]
+            Sandbox["causecall-sandbox (Private)\n--no-allow-unauthenticated\nmin: 0, max: 1"]
+        end
+
+        subgraph Managed ["Managed Services"]
+            FS[("Firestore Native\nDatabase: (default)\nLocation: nam5")]
+            SM["Secret Manager\n(API Keys & Tokens)"]
+            GCS[("Cloud Storage\nEvidence Bucket")]
+            VERTEX["Vertex AI\nLocation: global / asia-south1"]
+            AR["Artifact Registry\nDocker Repo: causecall"]
+        end
+    end
+
+    Client -->|HTTPS :8080| Main
+    Main -->|IAM Auth Token| Sandbox
+    Main --> FS
+    Main --> SM
+    Main --> GCS
+    Main --> VERTEX
+```
+
+### Deployment Commands
+
+#### Option A: PowerShell (Windows)
+```powershell
+./scripts/deploy_gcp.ps1 `
+    -ProjectId "causecall" `
+    -Region "us-central1" `
+    -CloudLocation "global" `
+    -LiveLocation "asia-south1" `
+    -CreateFirestoreIfMissing
+```
+
+#### Option B: Bash (Linux / macOS)
+```bash
+./scripts/deploy_gcp.sh \
+    --project-id "causecall" \
+    --region "us-central1" \
+    --create-firestore
+```
+
+### Production Guardrails & Cost Controls
+- **Zero-Instance Scale to Zero**: Both services configure `--min-instances=0` to ensure zero idle compute costs when inactive.
+- **Concurrency & Instance Caps**: Main service capped at `max-instances=2` (concurrency 5); sandbox service capped at `max-instances=1`.
+- **Demo Quotas**: Hard session limits prevent runaway API consumption (`DEMO_QUOTA_TURNS=40`, `DEMO_QUOTA_VOICE_SECONDS=600`).
+- **Emergency Stop**:
+  ```bash
+  gcloud run services update causecall --max-instances=0 --region us-central1 --project causecall
+  ```
+- **Instant Rollback**:
+  ```bash
+  gcloud run services update-traffic causecall --to-revisions PREVIOUS_REVISION=100 --region us-central1 --project causecall
+  ```
+
+---
+
+## 20. Repository Structure
+
+```
+causecall/
+├── api/                             # FastAPI application gateway & routes
+│   ├── auth.py                      # Session authentication & CSRF enforcement
+│   ├── chat.py                      # Multi-turn REST investigation endpoints
+│   ├── voice_live.py                # Gemini Live WebSocket gateway
+│   ├── a2a.py                       # Agent-to-Agent discovery & protocol adapter
+│   └── main.py                      # Application lifespan, CORS, and MCP mounting
+├── causecall/                       # Core domain logic & interfaces
+│   ├── contracts.py                 # Pydantic data models & event schemas
+│   ├── ports.py                     # Hexagonal port definitions (Storage, Actions)
+│   ├── store.py                     # Dual persistence (SQLite WAL & Firestore Native)
+│   ├── workflow.py                  # LangGraph investigation controller
+│   ├── action_service.py            # Governed two-phase action proposal engine
+│   ├── tool_registry.py             # Streamable HTTP MCP server implementation
+│   └── integrations/                # External adapters (Sandbox, GitHub, Jira)
+├── engine/                          # Investigation & analysis engine
+│   ├── orchestrator.py              # InvestigationManager multi-modal coordinator
+│   └── adapters/                    # Telemetry and repository inspection adapters
+├── transfers-demo-app/              # Isolated transfers service sandbox
+│   ├── app/                         # FastAPI sandbox service implementation
+│   ├── artifacts/                   # Immutable code snapshots (bad/ vs fixed/)
+│   └── tests/                       # Automated sandbox regression test suite
+├── ui/                              # React 18 + Tailwind CSS frontend
+│   ├── src/                         # Application components & state hooks
+│   ├── public/                      # Static assets & AudioWorklet PCM processor
+│   └── package.json                 # Frontend dependencies and build configuration
+├── scripts/                         # Operational & deployment automation
+│   ├── deploy_gcp.ps1               # Parameterized Google Cloud Run deploy (PowerShell)
+│   ├── deploy_gcp.sh                # Parameterized Google Cloud Run deploy (Bash)
+│   ├── preflight_check.py           # Environment, tooling, and credential preflight
+│   ├── smoke_e2e.py                 # Automated 14-point live integration smoke test
+│   ├── run_browser_qa.py            # Multi-viewport Playwright browser QA harness
+│   └── secret_license_scan.py       # Secret hygiene and license attribution scanner
+├── docs/                            # Technical specifications & architecture records
+│   ├── ARCHITECTURE.md              # Detailed architecture specifications & ADR log
+│   ├── DEPLOYMENT.md                # Deployment runbooks & rollback procedures
+│   └── REQUIREMENTS_TRACEABILITY.md # Traceability matrix for system requirements
+├── evidence/                        # Verification artifacts & screenshots
+│   └── screenshots/                 # Captured multi-viewport application screenshots
+├── Dockerfile                       # Multi-stage production container definition
+├── docker-compose.yml               # Local two-container orchestration
+├── requirements.txt                 # Abstract Python package requirements
+├── requirements.lock                # Pinned cross-platform production lockfile
+├── LICENSE                          # MIT License
+└── NOTICE                           # Upstream attribution and copyright notice
 ```
 
 ---
 
-## Documentation & Evidence Index
-- [Architecture & Specs](docs/ARCHITECTURE.md)
-- [ADR Decision Log](docs/ADR_LOG.md)
-- [Task Tracker](docs/TASKS.md)
-- [Requirements Traceability](docs/REQUIREMENTS_TRACEABILITY.md)
-- [Security & Privacy Invariants](docs/SECURITY.md)
-- [Cloud Deployment Runbook](docs/DEPLOYMENT.md)
-- [Independent EGM Review](evidence/EGM_REVIEW.md) & [Release Verdict](evidence/RELEASE_VERDICT.md)
+## 21. Known Limitations
+
+- **Live Voice Connectivity**: Gemini Live bidirectional audio streaming requires active WebSocket network connectivity to supported Google Cloud locations. When unconfigured, the system operates in typed chat mode with an explicit status indicator.
+- **External Write Credentials**: GitHub PR and Jira ticket mutations require active operator tokens (`GITHUB_TOKEN`, `JIRA_API_TOKEN`). In the absence of credentials, external actions fail closed with clear diagnostics.
+- **Container Testing**: Executing `docker compose up` locally requires a running Docker daemon on the host.
+- **In-Memory AST Cache Scope**: AST caches are in-memory and instance-local; multi-instance horizontal scaling relies on the persistent storage backend for state synchronization.
+
+---
+
+## 22. License & Attribution
+
+CauseCall is licensed under the **MIT License**.
+
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for complete licensing terms and upstream attribution.

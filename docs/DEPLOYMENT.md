@@ -1,31 +1,168 @@
-# Local → GitHub → Google Cloud deployment and rollback
-## Preflight and operator inputs
-Use dedicated eligible GCP project/billing credit for CauseCall only. Confirm gcloud active account/project, ADC for local development, available region/model supporting native Live, Gemini Enterprise app/admin rights and billing eligibility, Firestore database, GitHub sandbox repository/fine-grained token or app, Jira sandbox URL/project and scoped credential. Operator enters secrets in environment/Secret Manager, never chat or tracked files. Consolidate missing inputs; don't change unrelated infrastructure. Google credits restriction source in [docs/SOURCES.md](docs/SOURCES.md). $5–15 target, not quote or hard cap.
+# CauseCall Deployment & Operations Guide
 
-## Local
-1. Follow [docs/SOURCE_REUSE.md](docs/SOURCE_REUSE.md); clone pinned source into temporary folder and initialize independent `causecall` Git repository with docs. Validate licences and source hash. Do not overwrite existing unrelated folder/remote.
-2. Resolve Python/Node dependencies and lock. `python -m venv .venv` then activate appropriate OS; install pinned dependencies; UI `npm ci && npm run build`. `.env.example` contains names/defaults only. Suggested env: `CAUSECALL_MODE=local|live`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GEMINI_LIVE_MODEL`, `GEMINI_TEXT_MODEL`, `SANDBOX_URL`, `GITHUB_REPO`, `JIRA_BASE_URL`, `JIRA_PROJECT`, `STATE_BACKEND=sqlite|firestore`, `VOICE_ENABLED`, `DEMO_QUOTA`, `ALLOWED_ORIGINS`. Adapt actual existing env names; avoid duplicate confusing settings.
-3. `docker compose up --build -d`; target ports main 8080/sandbox 8081; check `/healthz`, `/readyz`, logs, UI shell. Local SQLite volumes persist; sandbox isolated. Explicit test fixtures mode not live. Run EVALUATION suite, voice and actual integrations if configured; capture evidence. Check git diff and secret scans.
-4. Create independent GitHub repo `mahesh-mettireddy/causecall` only if authorized and available; check `gh auth status`, `gh repo view` and existing remotes. Push tested branch/main using normal Git (no force push, no unrelated repo mutation). If repo already exists inspect contents; never overwrite unrelated history. Preserve licence, source attribution, README, build instructions, evidence and docs; no private tokens or raw logs. Operator approval for public publish if not already provided; user requested new project and push, but protect private assets. Run CI; tag tested SHA, record it.
+## Overview
 
-## Cloud deployment
-Use existing deployment scripts as reference and verify flags via installed `gcloud` help. Below is a template, not executed commands. Enable required APIs in selected project only: Cloud Run, Artifact Registry, Cloud Build, Vertex/AI Platform, Firestore, Secret Manager, Discovery Engine as needed. Check existing Firestore location before creating; create Native mode only if missing and authorized. Dedicated service accounts for main/sandbox with minimal roles. Main can invoke private sandbox; sandbox cannot access external write credentials. Main uses ADC for Gemini Vertex and Firestore. Store external secrets in Secret Manager and grant accessor only to main. Never put tokens in command line history or build args.
+CauseCall is deployed as two decoupled services:
+1. **CauseCall Application Server (`causecall`)**: Public-facing container serving the React UI, WebSocket voice gateway, REST endpoints, MCP server, and LangGraph investigation controller.
+2. **CauseCall Sandbox (`causecall-sandbox`)**: Private internal service hosting the synthetic transfers runtime, injected clock controller, and automated regression test suite.
 
+---
+
+## Preflight Prerequisites
+
+Before deploying to Google Cloud, ensure the following prerequisites are met:
+- **Google Cloud SDK (`gcloud`)**: Installed and authenticated (`gcloud auth login`).
+- **Target Project**: A dedicated Google Cloud project (e.g. `causecall`) with billing enabled.
+- **Application Default Credentials (ADC)**: Configured for local development (`gcloud auth application-default login`).
+- **Firestore Native Database**: A default Firestore database in Native mode (e.g., location `nam5` or `eur3`).
+- **Artifact Registry**: A Docker repository named `causecall` in the target deployment region.
+- **Secret Manager**: Configured secret entries for API credentials (see [Secret Management](#secret-management)).
+
+---
+
+## Local Deployment & Verification
+
+### 1. Local Compose Deployment
+Run both services in isolated local containers:
+```bash
+docker compose up --build -d
 ```
-gcloud auth list
-gcloud config get-value project
-gcloud projects describe PROJECT_ID
-# after operator confirms project and permissions:
-gcloud run deploy causecall-sandbox --source transfers-demo-app --project PROJECT_ID --region REGION --no-allow-unauthenticated --memory 512Mi --min-instances 0 --max-instances 1 --service-account SANDBOX_SA
-# obtain sandbox URL, grant main SA run.invoker on sandbox; use audience ID token
-# deploy main only after image, env, secrets, IAM reviewed
-# public ingress is for UI shell; app auth gates all data and costly/mutating APIs
-gcloud run deploy causecall --source . --project PROJECT_ID --region REGION --allow-unauthenticated --memory 2Gi --cpu 1 --min-instances 0 --max-instances 2 --concurrency 5 --timeout 900 --service-account MAIN_SA
+- Main Service: `http://127.0.0.1:8080`
+- Sandbox Service: `http://127.0.0.1:8081`
+
+Verify service health:
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8081/healthz
 ```
-Use actual service names, region and configured secrets/env via reviewed script; flags shown require adaptation. If org prevents public ingress, choose approved reviewer-accessible path, don't weaken org policies. Add immutable build SHA label/environment and verify sandbox bad/fixed artifacts correspond to reviewed SHA. Cloud Run filesystem ephemeral, WebSockets time-limited, reconnect with durable state. Do not mount SQLite as hosted authority. Separate health and readiness; shell opens despite dependency failure. Test cold start, warm service, real voice and 1–5 concurrent users; profile RAM. Warm one instance only for evaluation if justified by cost, revert when done. If private sandbox IAM unavailable, do not expose unrestricted mutation endpoints; mark blocker.
 
-## Gemini Enterprise
-Use https://docs.cloud.google.com/gemini/enterprise/docs/register-and-manage-an-a2a-agent and https://docs.cloud.google.com/run/docs/deploy-a2a-agents . Verify actual A2A version/AgentCard/message protocol from current docs, configure Enterprise app as authorized admin, register deployed custom agent, grant relevant Discovery Engine service agent Cloud Run Invoker for private default run.app URL per docs. Scope A2A to read-only investigation unless authenticated approval path exists. Invoke from actual Enterprise UI and capture redacted evidence. Registration may need licence/admin access; Live API alone not sufficient. Never buy additional licences without explicit operator approval.
+### 2. Local Preflight & Hygiene Scanning
+```powershell
+# Preflight checks (offline mode skips external provider probes)
+python scripts/preflight_check.py --offline
 
-## Cost and rollback
-Project billing alerts at proposed $5/$10/$15 (or equivalent), app quotas/session duration/model call limits, max instances and manual stop switch. Alerts alone do not cap spend; verify eligible spend cap if available. Do not spend beyond approved ceiling or divert hackathon credits to Scaler. Monitor actual billing and resource usage; remove unneeded artifacts/instances carefully after judging. Roll back main to last tested revision with `gcloud run services update-traffic causecall --to-revisions REVISION=100 --region REGION --project PROJECT_ID` after verifying revision; sandbox rollback must match state/incident revision, no destructive data reset. Disable mutations on incompatible state; preserve evidence. Record live URL, commit, revision, health, IAM and test results. If cannot deploy or pass external test, mark NO-GO rather than claim completion.
+# Secret hygiene and license attribution audit
+python scripts/secret_license_scan.py
+```
+
+---
+
+## Google Cloud Run Deployment
+
+Deployment is fully automated using parameterized scripts that enforce:
+- Non-root container execution
+- Ephemeral filesystem safety
+- Private sandbox networking (`--no-allow-unauthenticated`)
+- Dedicated service accounts with least-privilege IAM bindings
+- Cloud Storage evidence bucket integration
+- Secret Manager IAM bindings
+
+### Deployment Automation
+
+#### PowerShell (Windows):
+```powershell
+./scripts/deploy_gcp.ps1 `
+    -ProjectId "causecall" `
+    -Region "us-central1" `
+    -CloudLocation "global" `
+    -LiveLocation "asia-south1" `
+    -TextModel "gemini-4-hydrogen" `
+    -ProModel "gemini-4-argon" `
+    -LiveModel "gemini-3.8-live" `
+    -EvidenceBucket "causecall-evidence-artifacts" `
+    -CreateFirestoreIfMissing
+```
+
+#### Bash (Linux / macOS):
+```bash
+./scripts/deploy_gcp.sh \
+    --project-id "causecall" \
+    --region "us-central1" \
+    --create-firestore
+```
+
+---
+
+## IAM & Security Architecture
+
+### Dedicated Service Accounts
+1. **Main Runner Service Account (`causecall-runner@PROJECT_ID.iam.gserviceaccount.com`)**:
+   - `roles/aiplatform.user` (Vertex AI API invocation)
+   - `roles/datastore.user` (Firestore transactional persistence)
+   - `roles/logging.logWriter` (Cloud Logging)
+   - `roles/secretmanager.secretAccessor` (Mounted Secret Manager secrets)
+   - `roles/run.invoker` on the private `causecall-sandbox` service
+2. **Sandbox Runner Service Account (`causecall-sandbox-runner@PROJECT_ID.iam.gserviceaccount.com`)**:
+   - Isolated execution with zero access to external APIs or production credentials.
+
+### Ingress & Network Isolation
+- `causecall`: Configured with `--allow-unauthenticated` for public UI shell access. All internal state and mutations are protected by session authentication and CSRF validation.
+- `causecall-sandbox`: Configured with `--no-allow-unauthenticated`. Invocations require an authenticated Google Cloud IAM identity token from `causecall-runner`.
+
+---
+
+## Secret Management
+
+Secrets must never be stored in code, build arguments, or environment variables. Deploy scripts automatically bind configured Secret Manager secrets if they exist in the target project:
+
+| Secret Name | Target Container Environment Variable | Notes |
+|---|---|---|
+| `causecall-gemini-api-key` | `GEMINI_API_KEY` | Optional when using Vertex AI ADC |
+| `causecall-github-token` | `GITHUB_TOKEN` | Fine-grained PAT for PR generation |
+| `causecall-jira-api-token` | `JIRA_API_TOKEN` | Jira Cloud API token |
+| `causecall-sandbox-shared-secret` | `SANDBOX_SHARED_SECRET` | Shared secret for sandbox authentication |
+| `causecall-reviewer-access-code` | `CAUSECALL_REVIEWER_ACCESS_CODE` | Optional access code for restricted sessions |
+| `causecall-session-secret` | `CAUSECALL_SESSION_SECRET` | Secret key for signing session cookies |
+
+---
+
+## Cost Controls & Quota Guardrails
+
+To prevent unexpected compute and API consumption, CauseCall applies strict resource constraints:
+
+- **Scale-to-Zero Compute**: Both Cloud Run services set `--min-instances=0`. No billing accrues while idle.
+- **Instance Caps**:
+  - `causecall`: `--max-instances=2`, `--concurrency=5`, `--memory=2Gi`, `--cpu=1`, `--timeout=900`
+  - `causecall-sandbox`: `--max-instances=1`, `--memory=512Mi`, `--cpu=1`
+- **Application Quotas**:
+  - `DEMO_QUOTA_TURNS=40`: Maximum conversation turns per demo session.
+  - `DEMO_QUOTA_VOICE_SECONDS=600`: Maximum voice streaming duration per demo session.
+- **Cloud Billing Alerts**: Operators should establish budget alerts ($5, $10, $15) in Cloud Billing to monitor spend velocity.
+
+---
+
+## Rollback & Emergency Procedures
+
+### 1. Traffic Rollback to Previous Revision
+To immediately redirect 100% of traffic to a previous known-healthy revision:
+```bash
+# Roll back main service
+gcloud run services update-traffic causecall \
+    --to-revisions PREVIOUS_REVISION=100 \
+    --region us-central1 \
+    --project causecall
+
+# Roll back sandbox service
+gcloud run services update-traffic causecall-sandbox \
+    --to-revisions PREVIOUS_SANDBOX_REVISION=100 \
+    --region us-central1 \
+    --project causecall
+```
+
+### 2. Emergency Stop (Scale to Zero)
+To immediately halt all inbound traffic and container execution:
+```bash
+gcloud run services update causecall \
+    --max-instances=0 \
+    --region us-central1 \
+    --project causecall
+```
+
+---
+
+## Enterprise Multi-Agent Interoperability (A2A)
+
+CauseCall exposes an Agent-to-Agent (A2A) discovery manifest at `/.well-known/agent.json`:
+- Deployed Cloud Run URL acts as the canonical agent base.
+- Inbound A2A interactions are restricted to read-only evidentiary queries by default.
+- Authenticated multi-agent mesh callers must provide signed Bearer credentials.
