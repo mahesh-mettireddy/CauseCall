@@ -89,7 +89,7 @@ def build_agent_card(base_url: str = "") -> Dict[str, Any]:
     root = base_url.rstrip("/") if base_url else ""
     swarm_info = describe_langgraph_swarm()
     return {
-        "name": "TriagePilot / CauseCall Autonomous Incident Analyst",
+        "name": "CauseCall Autonomous Incident Analyst",
         "description": (
             "Read-only enterprise neuro-symbolic incident analyst and evidentiary bridge. "
             "Coordinates a 5-specialist LangGraph StateGraph swarm across Git repositories, "

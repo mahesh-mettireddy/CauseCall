@@ -1,49 +1,95 @@
 {
   "schema_version": 1,
   "project": "CauseCall",
-  "team": "LeoForge",
-  "timestamp_utc": "2026-12-05T06:31:50Z",
+  "branch": "feat/causecall-release",
+  "timestamp_utc": "2026-12-05T11:12:24Z",
   "overall_local_gate": "PASS",
-  "overall_cloud_gate": "BLOCKED",
+  "overall_cloud_deployment": "NOT_DEPLOYED",
+  "overall_manual_voice_uat": "PENDING_MANUAL",
   "suites": {
     "root_pytest": {
-      "command": ".\\.venv\\Scripts\\python.exe -m pytest -q",
+      "command": ".\\.venv\\Scripts\\python.exe -m pytest -q --import-mode=importlib",
       "status": "PASS",
-      "total": 316,
-      "passed": 316,
+      "total": 326,
+      "passed": 326,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "warnings": 32,
-      "duration_seconds": 115.43,
-      "scope": [
-        "baseline_triagepilot_eval_tests",
-        "test_contracts_freeze.py",
-        "test_sandbox_stream_a.py",
-        "test_workflow_stream_b.py",
-        "test_voice_stream_c.py",
-        "test_security_release_d.py",
-        "test_egm_fixes.py"
-      ],
-      "notes": "Verified after all Round 1 & Round 2 Goldfish fixes. External cloud/provider APIs tested via local fakes or fail-closed assertions."
+      "warnings": 1,
+      "warning_note": "ParallelAgent deprecation warning in legacy baseline test eval/tests/test_live_adk_a2a.py",
+      "duration_seconds": 203.99
     },
     "sandbox_service_pytest": {
-      "command": "cd transfers-demo-app; ..\\.venv\\Scripts\\python.exe -m pytest -q",
+      "command": "Push-Location transfers-demo-app; ..\\.venv\\Scripts\\python.exe -m pytest -q",
       "status": "PASS",
       "total": 6,
       "passed": 6,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "duration_seconds": 1.63
+      "duration_seconds": 1.84
+    },
+    "security_reliability_benchmarks": {
+      "command": ".\\.venv\\Scripts\\python.exe evals\\run_benchmarks.py",
+      "status": "PASS",
+      "total": 25,
+      "passed": 25,
+      "failed": 0,
+      "groups": {
+        "pii_egress": "8/8",
+        "ssrf_block": "9/9",
+        "telemetry_roi_determinism": "4/4",
+        "deterministic_baseline_failover": "4/4"
+      }
+    },
+    "bounded_live_vertex_ablation": {
+      "command": "GOOGLE_GENAI_USE_VERTEXAI=true GOOGLE_CLOUD_PROJECT=causecall GOOGLE_CLOUD_LOCATION=global GEMINI_TEXT_MODEL=gemini-4-hydrogen GEMINI_PRO_MODEL=gemini-4-argon TRIAGEPILOT_MODEL_TIMEOUT_SECONDS=90 run_matched_ablation_async(scenarios=['S01','S11'])",
+      "status": "PASS",
+      "artifact": "evidence/live-vertex-eval.json",
+      "provider": "vertex_ai",
+      "models": [
+        "gemini-4-hydrogen",
+        "gemini-4-argon"
+      ],
+      "scenarios": [
+        "S01",
+        "S11"
+      ],
+      "modes": {
+        "mode_a": {
+          "root_cause_hit_rate": 0.5,
+          "false_conclusion_rate": 0.5,
+          "citation_validity": 0.967,
+          "avg_latency_ms": 24518.53,
+          "avg_tokens": 3521.0,
+          "avg_cost_usd": 0.000517
+        },
+        "mode_b": {
+          "root_cause_hit_rate": 1.0,
+          "false_conclusion_rate": 0.0,
+          "citation_validity": 0.967,
+          "avg_latency_ms": 65398.44,
+          "avg_tokens": 2888.5,
+          "avg_cost_usd": 0.00353
+        },
+        "mode_c": {
+          "root_cause_hit_rate": 1.0,
+          "false_conclusion_rate": 0.0,
+          "citation_validity": 0.967,
+          "avg_latency_ms": 34266.63,
+          "avg_tokens": 3428.5,
+          "avg_cost_usd": 0.003943
+        }
+      },
+      "notes": "Arm A isolated strictly to Hydrogen Routine Pass (budget=8, disable_pro_escalation=True) and missed S01; Arm B/C escalated S01 to Argon and hit S01; Goldfish invoked on config_c (S01=agreed, S11=disputed); held_out_test_hit_rate=null."
     },
     "frontend_build": {
       "command": "cd ui; npm run build",
       "status": "PASS",
       "modules_transformed": 1590,
-      "bundle_js_kb": 316.4,
-      "bundle_css_kb": 47.13,
-      "duration_seconds": 8.9
+      "bundle_js_kb": 344.25,
+      "bundle_css_kb": 48.25,
+      "duration_seconds": 8.22
     },
     "live_smoke_e2e": {
       "command": ".\\.venv\\Scripts\\python.exe scripts\\smoke_e2e.py --out evidence\\smoke-e2e-local.json",
@@ -51,24 +97,7 @@
       "artifact": "evidence/smoke-e2e-local.json",
       "total": 14,
       "passed": 14,
-      "failed": 0,
-      "mode": "local_sqlite_plus_http_sandbox_without_live_llm_or_external_tokens",
-      "verified_checks": [
-        "healthz_200",
-        "readyz_sqlite_and_sandbox_ready",
-        "a2a_agent_card_0_2_1",
-        "unauthenticated_write_401",
-        "demo_session_reviewer",
-        "sandbox_artifacts_200",
-        "sandbox_transaction_early_morning_ist_400_CutoffExceededException",
-        "incident_created_and_listed",
-        "turn_and_sse_stream_live_and_replay",
-        "proposal_create_201",
-        "proposal_edit_invalidates_prior_409",
-        "proposal_reject_200",
-        "proposal_approve_executes_sandbox_stage_and_blocks_replay_409",
-        "mcp_initialize_and_9_tools_plus_unauth_401"
-      ]
+      "failed": 0
     },
     "playwright_browser_qa": {
       "command": ".\\.venv\\Scripts\\python.exe scripts\\run_browser_qa.py --out-dir evidence\\screenshots",
@@ -77,7 +106,7 @@
       "viewports": {
         "1440x900": {
           "status": "PASS",
-          "shell_load_ms": 518,
+          "shell_load_ms": 1680,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
@@ -86,16 +115,15 @@
         },
         "768x1024": {
           "status": "PASS",
-          "shell_load_ms": 406,
+          "shell_load_ms": 461,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
-          "keyboard_tab_focus": true,
-          "visual_header_fix_verified": true
+          "keyboard_tab_focus": true
         },
         "360x800": {
           "status": "PASS",
-          "shell_load_ms": 672,
+          "shell_load_ms": 705,
           "console_errors": 0,
           "page_errors": 0,
           "overflow": false,
@@ -106,9 +134,14 @@
     "secret_and_license_scan": {
       "command": ".\\.venv\\Scripts\\python.exe scripts\\secret_license_scan.py",
       "status": "PASS",
-      "tracked_files_scanned": 316,
+      "tracked_files_scanned": 318,
       "allowlisted_test_canaries": 9,
       "findings": 0
+    },
+    "syntax_and_config_checks": {
+      "docker_compose_config": "PASS",
+      "deploy_gcp_ps1_scriptblock": "PASS",
+      "deploy_gcp_sh_bash_n": "PASS"
     },
     "preflight_cloud_and_providers": {
       "command": ".\\.venv\\Scripts\\python.exe scripts\\preflight_check.py --json-out evidence\\preflight-status.json",
@@ -118,9 +151,9 @@
       "blocked": 7,
       "blocked_items": [
         "docker_daemon_stopped",
-        "gcloud_cli_absent",
-        "gemini_vertex_live_unconfigured_or_unbilled",
-        "firestore_project_unconfigured",
+        "gcloud_version_probe_timed_out_under_parallel_load",
+        "gemini_vertex_env_vars_not_set_in_default_shell",
+        "firestore_env_vars_not_set_in_default_shell",
         "jira_credentials_absent",
         "github_token_absent",
         "reviewer_access_code_absent"

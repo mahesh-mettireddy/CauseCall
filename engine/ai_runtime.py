@@ -9,7 +9,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from engine.observability import emit_log, increment_metric
 
@@ -42,11 +42,34 @@ def _get_vertex_location() -> str:
 
 
 def _get_model_timeout_seconds() -> float:
-    raw = (os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS") or "60").strip()
+    raw = (os.getenv("TRIAGEPILOT_MODEL_TIMEOUT_SECONDS") or "90").strip()
     try:
         return max(1.0, float(raw))
     except ValueError:
-        return 60.0
+        return 90.0
+
+
+def build_thinking_config(
+    model: str,
+    *,
+    level: str = "LOW",
+    legacy_budget: Optional[int] = None,
+) -> Any:
+    """Return a model-compatible `types.ThinkingConfig` (thinking_level on Gemini 3/4, thinking_budget on Gemini 2.x)."""
+    try:
+        from google.genai import types  # type: ignore[import]
+    except Exception:
+        return None
+    if not hasattr(types, "ThinkingConfig"):
+        return None
+    low_model = (model or "").lower()
+    if "gemini-2." in low_model:
+        budget = 0 if legacy_budget is None else max(0, int(legacy_budget))
+        return types.ThinkingConfig(thinking_budget=budget)
+    lvl_name = (level or "LOW").strip().upper()
+    if hasattr(types, "ThinkingLevel") and hasattr(types.ThinkingLevel, lvl_name):
+        return types.ThinkingConfig(thinking_level=getattr(types.ThinkingLevel, lvl_name))
+    return types.ThinkingConfig(thinking_level=lvl_name.lower())
 
 
 def _candidate_models(requested_model: str) -> list[str]:

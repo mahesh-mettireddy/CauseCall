@@ -131,9 +131,12 @@ def compute_scenario_metrics(
         )
     ]
     cause_reproduced_count = len(cause_reproduced_cards)
-    cause_reproduced = bool(
-        rc_hit and (cause_reproduced_count > 0 or not expected_culprit or is_healthy_op)
-    )
+    if not expected_culprit and not is_healthy_op:
+        cause_reproduced: Optional[bool] = None
+    else:
+        cause_reproduced = bool(
+            rc_hit and (cause_reproduced_count > 0 or is_healthy_op)
+        )
 
     # 4. Hallucinations & Unsupported Material Claims
     dropped_count = report.dropped_claims_count
@@ -281,7 +284,8 @@ def aggregate_benchmark_metrics(scenario_results: List[Dict[str, Any]]) -> Dict[
         sum(r.get("citation_validity", 0.0) for r in scenario_results) / total
     )
     source_validated_count = sum(1 for r in scenario_results if r.get("source_validated", False))
-    cause_reproduced_count = sum(1 for r in scenario_results if r.get("cause_reproduced", False))
+    repro_applicable = [r for r in scenario_results if isinstance(r.get("cause_reproduced"), bool)]
+    cause_reproduced_count = sum(1 for r in repro_applicable if r.get("cause_reproduced"))
 
     false_conclusions = sum(
         1
@@ -314,7 +318,7 @@ def aggregate_benchmark_metrics(scenario_results: List[Dict[str, Any]]) -> Dict[
         "root_cause_hit_rate": round(rc_hits / total, 3),
         "post_verifier_citation_validity": round(avg_citation_validity, 3),
         "source_validation_rate": round(source_validated_count / total, 3),
-        "cause_reproduction_rate": round(cause_reproduced_count / total, 3),
+        "cause_reproduction_rate": round(cause_reproduced_count / len(repro_applicable), 3) if repro_applicable else 0.0,
         "unsupported_claims_total": total_unsupported,
         "hallucinations_dropped_total": total_dropped,
         "false_conclusion_rate": round(false_conclusions / total, 3),

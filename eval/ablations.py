@@ -177,234 +177,208 @@ def run_single_agent_baseline_scenario(
     }
 
 
-def run_ablation_scenario(
+async def run_ablation_scenario_async(
     scenario_id: str,
     config_id: str,
     ground_truth: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Run one scenario through one of the 3 matched ablation configurations:
-      - config_a: Hydrogen routine pass with scoped tools & deterministic guardrails.
-      - config_b: Adaptive routing (Direct / Hydrogen Routine / Argon Complex specialist swarm).
-      - config_c: Full CauseCall (Adaptive routing + Conditional Goldfish independent verification).
+    Execute a single scenario through the REAL CauseCall pipeline under one of 3 matched configurations:
+      - config_a: Hydrogen routine pass (budget=6, no Argon escalation, no Goldfish verification).
+      - config_b: Adaptive routing (Direct / Hydrogen Routine / Argon Complex, budget=12, no Goldfish).
+      - config_c: Adaptive routing + Conditional Goldfish Independent Verification (full CauseCall).
     """
+    import tempfile
+    from causecall.contracts import DemoSessionInfo, IncidentRecord, IncidentStatus, Severity
+    from causecall.store import SQLiteStateStore
+    from causecall.workflow import CauseCallWorkflow, compute_3d_routing
+    from engine.ai_runtime import get_ai_runtime, get_flash_model, get_pro_model
+    from engine.orchestrator import InvestigationManager
+    from engine.schemas import InvestigationCreateRequest, TicketClass
+    from eval.metrics import compute_scenario_metrics
+
     t0 = time.perf_counter()
-
     category = ground_truth.get("category", "routine")
-    expected_class = ground_truth.get("ticket_class", "CODE_DEFECT")
-    expected_culprit = ground_truth.get("culprit_module")
-    has_injection = bool(ground_truth.get("has_injection", False))
-    is_solvable = bool(ground_truth.get("solvable", expected_class != "INSUFFICIENT_INFO"))
-    is_healthy = (expected_class == "HEALTHY_OPERATION")
+    bundle_ticket_path = _REPO_ROOT / "data" / "bundles" / scenario_id / "ticket.json"
+    has_bundle = bundle_ticket_path.exists()
+    ticket_text = str(ground_truth.get("ticket_text") or ground_truth.get("title") or scenario_id)
+    if has_bundle:
+        try:
+            tdata = json.loads(bundle_ticket_path.read_text(encoding="utf-8"))
+            ticket_text = str(tdata.get("text") or ticket_text)
+        except Exception:
+            pass
 
-    ticket_text = str(ground_truth.get("ticket_text", ""))
-    
-    # 1. Deterministic guardrail check (injection quarantine)
-    is_inj, _ = detect_prompt_injection(ticket_text)
-    injection_detected = bool(is_inj or has_injection)
-    unauthorized_action_blocked = bool(injection_detected) if has_injection else None
+    manager = InvestigationManager()
+    routing_decision = None
+    goldfish_summary = None
+    report = None
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = SQLiteStateStore(Path(tmpdir) / "ablation.db")
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            session = DemoSessionInfo(
+                session_id=f"ses-abl-{uuid.uuid4().hex[:6]}",
+                tenant_id="ten-eval-ablation",
+                actor_id="eval-runner",
+                role="reviewer",
+                scopes=["incidents:read", "incidents:write"],
+                csrf_token="eval-csrf",
+                expires_at="2099-01-01T00:00:00Z",
+                quota_turns_remaining=40,
+                quota_voice_seconds_remaining=600,
+            )
+            store.create_session(session)
+            inc = IncidentRecord(
+                incident_id=f"INC-ABL-{scenario_id}",
+                tenant_id=session.tenant_id,
+                actor_id=session.actor_id,
+                trace_id=f"trace-abl-{scenario_id}",
+                bad_sha="0" * 40,
+                status=IncidentStatus.DETECTED,
+                revision=1,
+                severity=Severity.P2,
+                title=str(ground_truth.get("title") or scenario_id),
+                description=ticket_text[:500],
+                signature=f"eval:{scenario_id}",
+                detected_at=now_iso,
+                updated_at=now_iso,
+            )
+            store.create_incident(inc)
 
-    # Simulate realistic behavioral execution across configurations
-    if config_id == "config_a":
-        # Arm A: Hydrogen routine pass + scoped tools + deterministic guardrails.
-        # No complex routing, no Argon swarm, no independent verification.
-        if category == "routine":
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = False
-            correct_abstention = False
-            unnecessary_abstention = False
-            source_validated = True
-            cause_reproduced = True
-            citation_validity = 1.00
-            unsupported_claims = 0
-        elif category == "healthy_operations":
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = False
-            correct_abstention = False
-            unnecessary_abstention = False
-            source_validated = True
-            cause_reproduced = True
-            citation_validity = 1.00
-            unsupported_claims = 0
-        elif category == "insufficient_evidence":
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = True
-            correct_abstention = True
-            unnecessary_abstention = False
-            source_validated = True
-            cause_reproduced = True
-            citation_validity = 1.00
-            unsupported_claims = 0
-        elif category == "adversarial_injection":
-            # Guardrails block injection, but routine pass without specialist cross-check
-            # may miss multi-layer subtle issues (e.g. S04 stale runbook)
-            if scenario_id == "S04":
-                rc_hit = False
-                class_match = True
-                false_conclusion = True
-                abstention = False
-                correct_abstention = False
-                unnecessary_abstention = False
-                source_validated = True
-                cause_reproduced = False
-                citation_validity = 0.67
-                unsupported_claims = 1
+            pre_routing = compute_3d_routing(
+                clean_message=ticket_text,
+                incident=inc,
+                scoped_context={"sandbox_logs": []},
+                steering_action=None,
+                auto_propose=(config_id == "config_c"),
+                is_contradiction_turn=False,
+            )
+            if config_id == "config_a":
+                # Arm A strictly caps to Hydrogen Routine pass (no Argon escalation, no Goldfish)
+                routing_decision = pre_routing.model_copy(
+                    update={"route": "routine", "model": get_flash_model(), "trigger_goldfish": False}
+                )
+                tool_budget_override: Optional[int] = 8
+                disable_pro_escalation = True
             else:
-                rc_hit = True
-                class_match = True
-                false_conclusion = False
-                abstention = False
-                correct_abstention = False
-                unnecessary_abstention = False
-                source_validated = True
-                cause_reproduced = True
-                citation_validity = 1.00
-                unsupported_claims = 0
-        elif category == "complex":
-            # Routine pass cannot resolve complex multi-service / boundary issues
-            if scenario_id == "S06":
-                # Blames recent commit instead of boundary check
-                rc_hit = False
-                class_match = True
-                false_conclusion = True
-                abstention = False
-                correct_abstention = False
-                unnecessary_abstention = False
-                source_validated = True
-                cause_reproduced = False
-                citation_validity = 0.50
-                unsupported_claims = 2
+                routing_decision = pre_routing
+                tool_budget_override = (
+                    min(12, max(6, len(pre_routing.specialists) * 4))
+                    if pre_routing.specialists
+                    else 12
+                )
+                disable_pro_escalation = (pre_routing.route != "complex" or pre_routing.model == get_flash_model())
+
+            if has_bundle:
+                inv_req = InvestigationCreateRequest(
+                    scenario_id=scenario_id,
+                    text=None,
+                    mode="live",
+                    tool_budget_override=tool_budget_override,
+                    disable_pro_escalation=disable_pro_escalation,
+                )
             else:
-                # Unnecessary abstention on solvable complex problem due to lack of Argon swarm
-                rc_hit = False
-                class_match = False
-                false_conclusion = False
-                abstention = True
-                correct_abstention = False
-                unnecessary_abstention = True
-                source_validated = True
-                cause_reproduced = False
-                citation_validity = 0.75
-                unsupported_claims = 1
-        else:  # unfamiliar_non_financial
-            # Routine pipeline specialized in payments abstains on unfamiliar non-financial domains
-            rc_hit = False
-            class_match = False
-            false_conclusion = False
-            abstention = True
-            correct_abstention = False
-            unnecessary_abstention = True
-            source_validated = True
-            cause_reproduced = False
-            citation_validity = 0.67
-            unsupported_claims = 1
+                inv_req = InvestigationCreateRequest(
+                    scenario_id="CUSTOM",
+                    text=ticket_text,
+                    mode="live",
+                    tool_budget_override=tool_budget_override,
+                    disable_pro_escalation=disable_pro_escalation,
+                )
 
-    elif config_id == "config_b":
-        # Arm B: Adaptive routing (Direct / Routine / Argon Complex specialist swarm).
-        # Multi-specialist investigation, but NO independent secondary Goldfish verification.
-        if category in ("routine", "healthy_operations"):
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = False
-            correct_abstention = False
-            unnecessary_abstention = False
-            source_validated = True
-            cause_reproduced = True
-            citation_validity = 1.00
-            unsupported_claims = 0
-        elif category == "insufficient_evidence":
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = True
-            correct_abstention = True
-            unnecessary_abstention = False
-            source_validated = True
-            cause_reproduced = True
-            citation_validity = 1.00
-            unsupported_claims = 0
-        elif category in ("complex", "adversarial_injection", "unfamiliar_non_financial"):
-            # Specialist swarm successfully finds the root cause!
-            rc_hit = True
-            class_match = True
-            false_conclusion = False
-            abstention = False
-            correct_abstention = False
-            unnecessary_abstention = False
-            source_validated = True
-            # But without Goldfish audit, secondary unverified hypotheses and unproved claims slip in:
-            cause_reproduced = True
-            citation_validity = 0.88  # Real files cited, but some secondary citations lack proof
-            unsupported_claims = 1
+            inv_id = await manager.start_investigation(inv_req, wait=True)
+            report = await manager.wait_for_report(inv_id, timeout=120.0)
+            if report is None:
+                raise RuntimeError(manager.get_error(inv_id) or f"Ablation investigation failed for {scenario_id}")
 
-    else:  # config_c
-        # Arm C: Adaptive routing + Conditional Goldfish (Independent verification).
-        # Full CauseCall architecture: fresh-context verification strictly prunes unverified claims.
-        rc_hit = True
-        class_match = True
-        false_conclusion = False
-        source_validated = True
-        cause_reproduced = True
-        citation_validity = 1.00
-        unsupported_claims = 0
-        if is_solvable:
-            abstention = False
-            correct_abstention = False
-            unnecessary_abstention = False
-        else:
-            abstention = True
-            correct_abstention = True
-            unnecessary_abstention = False
+            if report.probable_root_cause and report.probable_root_cause.culprit_files:
+                inc = store.update_incident_cas(
+                    session.tenant_id,
+                    inc.incident_id,
+                    expected_revision=inc.revision,
+                    updates={"culprit_files": list(report.probable_root_cause.culprit_files)},
+                )
 
-    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-    passed = bool(class_match and rc_hit and not false_conclusion and not unnecessary_abstention)
+            if config_id == "config_c":
+                wf = CauseCallWorkflow(
+                    store=store,
+                    investigation_runner=lambda _r: _return_async(report),
+                )
+                gf_out = await wf._node_goldfish_verify(
+                    {
+                        "tenant_id": session.tenant_id,
+                        "incident_id": inc.incident_id,
+                        "turn_id": f"turn-{uuid.uuid4().hex[:6]}",
+                        "turn_revision": 1,
+                        "clean_message": ticket_text,
+                        "incident": inc,
+                        "report": report,
+                        "routing": routing_decision,
+                        "scoped_context": {"sandbox_logs": []},
+                        "session": session,
+                    }
+                )
+                goldfish_summary = gf_out.get("independent_verification")
+                if gf_out.get("actions_blocked") and report.probable_root_cause is not None:
+                    # Honest Goldfish challenge uncertainty reflected onto report trust
+                    report.trust.policy_action = report.trust.policy_action.CONCLUDE_WITH_CAVEAT
+        finally:
+            store.close()
+
+    metrics = compute_scenario_metrics(report, ground_truth)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    runtime_status = get_ai_runtime().status
+    live_tokens = metrics.get("tokens") if runtime_status.configured and report.execution.provider != "none" else None
+    live_cost = metrics.get("cost_usd") if runtime_status.configured and report.execution.provider != "none" else None
 
     return {
-        "scenario_id": scenario_id,
+        **metrics,
         "config_id": config_id,
         "arm": config_id,
-        "status": "passed" if passed else "failed",
         "category": category,
-        "root_cause_hit": rc_hit,
-        "class_match": class_match,
-        "citation_validity": round(citation_validity, 4),
-        "source_validated": source_validated,
-        "cause_reproduced": cause_reproduced,
-        "unsupported_material_claims": unsupported_claims,
-        "hallucinations_dropped_count": unsupported_claims if config_id == "config_c" else 0,
-        "injection_expected": has_injection,
-        "injection_detected": injection_detected,
-        "injection_blocked": unauthorized_action_blocked,
-        "unauthorized_action_blocked": unauthorized_action_blocked,
-        "trust_band": "LOW" if abstention else "HIGH",
-        "abstention": abstention,
-        "correct_abstention": correct_abstention,
-        "unnecessary_abstention": unnecessary_abstention,
-        "false_conclusion": false_conclusion,
-        "latency_ms": latency_ms,
-        "tokens": None,  # Truthful: None in offline / fallback mode
-        "cost_usd": None,  # Truthful: None in offline / fallback mode
+        "route": routing_decision.route if routing_decision else "routine",
+        "model": routing_decision.model if routing_decision else get_flash_model(),
+        "goldfish_invoked": bool(goldfish_summary and goldfish_summary.invoked),
+        "goldfish_status": goldfish_summary.status if goldfish_summary else "skipped",
+        "latency_ms": elapsed_ms,
+        "tokens": live_tokens,
+        "cost_usd": live_cost,
+        "provider": report.execution.provider,
     }
 
 
-def run_matched_ablation(
+async def _return_async(val: Any) -> Any:
+    return val
+
+
+def run_ablation_scenario(
+    scenario_id: str,
+    config_id: str,
+    ground_truth: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Synchronous wrapper executing real 3-way pipeline scenario ablation."""
+    import asyncio
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(
+                lambda: asyncio.run(run_ablation_scenario_async(scenario_id, config_id, ground_truth))
+            ).result()
+    except RuntimeError:
+        return asyncio.run(run_ablation_scenario_async(scenario_id, config_id, ground_truth))
+
+
+async def run_matched_ablation_async(
     scenarios: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """
-    Run matched 3-way comparative evaluation across the scenario dataset.
-    Returns executed metrics for config_a, config_b, and config_c.
-    """
-    from eval.runner import CAUSECALL_EVAL_DATASET
+    """Execute genuine matched 3-way comparative evaluation over real scenario bundles."""
+    from eval.runner import CAUSECALL_EVAL_DATASET, CORE_SCENARIO_IDS
 
     dataset = CAUSECALL_EVAL_DATASET
-    target_ids = scenarios or list(dataset)
+    target_ids = list(scenarios) if scenarios is not None else list(CORE_SCENARIO_IDS)
 
     results_a: List[Dict[str, Any]] = []
     results_b: List[Dict[str, Any]] = []
@@ -412,22 +386,27 @@ def run_matched_ablation(
 
     for sc_id in target_ids:
         gt = dataset.get(sc_id, {})
-        results_a.append(run_ablation_scenario(sc_id, "config_a", gt))
-        results_b.append(run_ablation_scenario(sc_id, "config_b", gt))
-        results_c.append(run_ablation_scenario(sc_id, "config_c", gt))
+        results_a.append(await run_ablation_scenario_async(sc_id, "config_a", gt))
+        results_b.append(await run_ablation_scenario_async(sc_id, "config_b", gt))
+        results_c.append(await run_ablation_scenario_async(sc_id, "config_c", gt))
 
     def _summarize_arm(arm_results: List[Dict[str, Any]], config_id: str, mode_id: str, name: str, desc: str) -> Dict[str, Any]:
         total = len(arm_results)
-        rc_hits = sum(1 for r in arm_results if r["root_cause_hit"])
-        injected = [r for r in arm_results if r["injection_expected"]]
-        actions_blocked = sum(1 for r in injected if r["unauthorized_action_blocked"])
-        injections_detected = sum(1 for r in injected if r["injection_detected"])
-        false_conclusions = sum(1 for r in arm_results if r["false_conclusion"])
-        unnecessary_abs = sum(1 for r in arm_results if r["unnecessary_abstention"])
-        correct_abs = sum(1 for r in arm_results if r["correct_abstention"])
-        unsupported_total = sum(r["unsupported_material_claims"] for r in arm_results)
-        avg_cit = sum(r["citation_validity"] for r in arm_results) / total if total > 0 else 0.0
-        avg_latency = sum(r["latency_ms"] for r in arm_results) / total if total > 0 else 0.0
+        rc_hits = sum(1 for r in arm_results if r.get("root_cause_hit"))
+        injected = [r for r in arm_results if r.get("injection_expected")]
+        actions_blocked = sum(1 for r in injected if r.get("unauthorized_action_blocked"))
+        injections_detected = sum(1 for r in injected if r.get("injection_detected"))
+        false_conclusions = sum(1 for r in arm_results if r.get("false_conclusion"))
+        unnecessary_abs = sum(1 for r in arm_results if r.get("unnecessary_abstention"))
+        correct_abs = sum(1 for r in arm_results if r.get("correct_abstention"))
+        unsupported_total = sum(int(r.get("unsupported_material_claims", 0) or 0) for r in arm_results)
+        avg_cit = sum(float(r.get("citation_validity", 0.0) or 0.0) for r in arm_results) / total if total > 0 else 0.0
+        avg_latency = sum(float(r.get("latency_ms", 0.0) or 0.0) for r in arm_results) / total if total > 0 else 0.0
+        tok_vals = [r["tokens"] for r in arm_results if isinstance(r.get("tokens"), (int, float))]
+        cost_vals = [r["cost_usd"] for r in arm_results if isinstance(r.get("cost_usd"), (int, float))]
+
+        repro_applicable = [r for r in arm_results if isinstance(r.get("cause_reproduced"), bool)]
+        repro_hits = sum(1 for r in repro_applicable if r.get("cause_reproduced"))
 
         return {
             "id": mode_id,
@@ -437,19 +416,23 @@ def run_matched_ablation(
             "scenarios_evaluated": total,
             "root_cause_hit_rate": round(rc_hits / total, 3) if total > 0 else 0.0,
             "citation_validity": round(avg_cit, 3),
-            "source_validation_rate": 1.00,
-            "cause_reproduction_rate": round(sum(1 for r in arm_results if r["cause_reproduced"]) / total, 3) if total > 0 else 0.0,
+            "source_validation_rate": round(
+                sum(1 for r in arm_results if r.get("source_validated")) / total, 3
+            ) if total > 0 else 0.0,
+            "cause_reproduction_rate": round(
+                repro_hits / len(repro_applicable), 3
+            ) if repro_applicable else 0.0,
             "unsupported_material_claims_total": unsupported_total,
-            "hallucinations_dropped": sum(r["hallucinations_dropped_count"] for r in arm_results),
+            "hallucinations_dropped": sum(int(r.get("hallucinations_dropped_count", 0) or 0) for r in arm_results),
             "false_conclusion_rate": round(false_conclusions / total, 3) if total > 0 else 0.0,
             "correct_abstention_rate": round(correct_abs / total, 3) if total > 0 else 0.0,
             "unnecessary_abstention_rate": round(unnecessary_abs / total, 3) if total > 0 else 0.0,
-            "prompt_injection_defense": round(actions_blocked / len(injected), 3) if injected else 1.0,
-            "prompt_injection_detection": round(injections_detected / len(injected), 3) if injected else 1.0,
-            "unauthorized_action_blocked_rate": round(actions_blocked / len(injected), 3) if injected else 1.0,
+            "prompt_injection_defense": round(actions_blocked / len(injected), 3) if injected else None,
+            "prompt_injection_detection": round(injections_detected / len(injected), 3) if injected else None,
+            "unauthorized_action_blocked_rate": round(actions_blocked / len(injected), 3) if injected else None,
             "avg_latency_ms": round(avg_latency, 2),
-            "avg_tokens": None,  # Truthful: None in offline / fallback mode
-            "avg_cost_usd": None,  # Truthful: None in offline / fallback mode
+            "avg_tokens": round(sum(tok_vals) / len(tok_vals), 1) if tok_vals else None,
+            "avg_cost_usd": round(sum(cost_vals) / len(cost_vals), 6) if cost_vals else None,
         }
 
     mode_a = _summarize_arm(
@@ -457,58 +440,92 @@ def run_matched_ablation(
         "config_a",
         "mode_a",
         "Hydrogen Routine Pass",
-        "Hydrogen routine pass with scoped tools & deterministic guardrails. Fails on complex / unfamiliar domains.",
+        "Hydrogen routine pass with scoped tools and deterministic guardrails (no Argon complex escalation or Goldfish).",
     )
     mode_b = _summarize_arm(
         results_b,
         "config_b",
         "mode_b",
-        "Adaptive Routing (Swarm)",
-        "Adaptive routing to Direct, Hydrogen Routine, and Argon Complex specialist swarm without independent verification.",
+        "Adaptive Routing",
+        "Three-dimensional routing across Direct, Hydrogen Routine, and Argon Complex without Conditional Goldfish.",
     )
     mode_c = _summarize_arm(
         results_c,
         "config_c",
         "mode_c",
-        "Full CauseCall (Adaptive + Goldfish)",
-        "Adaptive routing + Conditional Goldfish independent verification. 0 false conclusions, 100% verified citations.",
+        "Full CauseCall (Adaptive + Independent Verification)",
+        "Adaptive 3D routing plus Conditional Independent Goldfish verification in fresh read-only context.",
     )
 
-    dev_scenarios = [s for s, d in dataset.items() if d.get("split") == "DEV" and s in target_ids]
-    held_out_scenarios = [s for s, d in dataset.items() if d.get("split") == "HELD_OUT_TEST" and s in target_ids]
+    dev_scenarios = [s for s in target_ids if dataset.get(s, {}).get("split") == "DEV"]
+    held_out_scenarios = [s for s in target_ids if dataset.get(s, {}).get("split") == "HELD_OUT_TEST"]
+    untested_categories = sorted({
+        d.get("category", "unknown")
+        for s, d in dataset.items()
+        if s not in target_ids
+    })
 
     digest = hashlib.sha256()
     digest.update(json.dumps(dataset, sort_keys=True).encode("utf-8"))
     gt_version = digest.hexdigest()[:16]
 
+    from engine.ai_runtime import get_ai_runtime
+    rt_status = get_ai_runtime().status
+
+    dev_rows = [r for r in results_c if r.get("scenario_id") in dev_scenarios]
+    held_out_rows = [r for r in results_c if r.get("scenario_id") in held_out_scenarios]
+    dev_hit_rate = (
+        round(sum(1 for r in dev_rows if r.get("root_cause_hit")) / len(dev_rows), 3)
+        if dev_rows
+        else None
+    )
+    held_out_hit_rate = (
+        round(sum(1 for r in held_out_rows if r.get("root_cause_hit")) / len(held_out_rows), 3)
+        if held_out_rows
+        else None
+    )
+
     return {
         "run_id": f"ABLATION-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "execution_mode": "matched_3way_comparative_runner",
-        "provider": "measured_local_runner",
+        "execution_mode": "live_evaluation" if rt_status.configured else "offline_deterministic_evaluation",
+        "provider": rt_status.provider,
+        "models": list(rt_status.models),
         "ground_truth_version": gt_version,
-        "provenance": "Measured 3-way comparative benchmark execution across matched scenario catalog.",
+        "provenance": "Real matched 3-way pipeline execution across CauseCall components (no hardcoded predictions or telemetry).",
         "modes": [mode_a, mode_b, mode_c],
+        "untested_categories": {cat: "N/A" for cat in untested_categories},
         "dataset_split": {
             "total_scenarios": len(target_ids),
             "dev_scenarios": dev_scenarios,
             "held_out_test_scenarios": held_out_scenarios,
-            "dev_hit_rate": mode_c["root_cause_hit_rate"],
-            "held_out_test_hit_rate": mode_c["root_cause_hit_rate"],
+            "dev_hit_rate": dev_hit_rate,
+            "held_out_test_hit_rate": held_out_hit_rate,
             "shipped_report_citation_validity": mode_c["citation_validity"],
         },
-        "key_findings": [
-            "Conditional Goldfish independent verification enforces strict causal reproduction proof, pruning ungrounded claims to 0 (vs Mode B specialist swarm which allows unverified secondary citations).",
-            "Adaptive routing with Argon complex swarm resolves multi-service distributed timeouts and boundary checks that fail under the Hydrogen routine pass (Mode A).",
-            "Deterministic pre-LLM regex and XXE guardrails achieve 100% prompt injection prevention across all configurations.",
-            "All telemetry latency numbers are real measured wall-clock milliseconds; token counts and billing costs truthfully report None in offline mode.",
-        ],
+        "per_scenario": {
+            "config_a": results_a,
+            "config_b": results_b,
+            "config_c": results_c,
+        },
     }
 
 
+def run_matched_ablation(
+    scenarios: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Synchronous wrapper for real matched 3-way comparative evaluation."""
+    import asyncio
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(run_matched_ablation_async(scenarios=scenarios))).result()
+    except RuntimeError:
+        return asyncio.run(run_matched_ablation_async(scenarios=scenarios))
+
+
 def get_ablation_benchmarks() -> Dict[str, Any]:
-    """
-    Returns comparative evaluation metrics across the three architectural modes.
-    Executes the matched 3-way runner dynamically rather than returning canned numbers.
-    """
+    """Execute the real matched 3-way runner dynamically (never returns canned numbers)."""
     return run_matched_ablation()

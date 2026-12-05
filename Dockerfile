@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r causecall && useradd -r -g causecall -m -d /home/causecall -s /sbin/nologin causecall
+RUN groupadd -r -g 10001 causecall && useradd -r -u 10001 -g causecall -m -d /home/causecall -s /sbin/nologin causecall
 
 WORKDIR /app
 

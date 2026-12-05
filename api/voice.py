@@ -26,7 +26,7 @@ from causecall.auth import authenticate_request
 from causecall.store import get_state_store
 from engine.voice import VoiceTranscriber, VoiceSpeaker
 
-logger = logging.getLogger("triagepilot.api.voice")
+logger = logging.getLogger("causecall.api.voice")
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -107,7 +107,7 @@ class TranscribeResponse(BaseModel):
 @router.post(
     "/transcribe",
     response_model=TranscribeResponse,
-    summary="Transcribe base64-encoded audio via Gemini 2.5 Flash.",
+    summary="Transcribe base64-encoded audio via Gemini multimodal.",
     response_description="Transcribed text with confidence and source provenance.",
 )
 @limiter.limit("10/minute")
@@ -117,7 +117,7 @@ async def transcribe_audio(
 ) -> TranscribeResponse:
     """Transcribe a base64-encoded audio clip.
 
-    The audio is decoded and forwarded to Gemini 2.5 Flash multimodal.
+    The audio is decoded and forwarded to Gemini multimodal.
     If the ``audio_b64`` field is empty the endpoint returns an empty
     transcript rather than raising an error.
 

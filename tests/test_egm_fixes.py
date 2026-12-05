@@ -160,20 +160,37 @@ def test_voice_live_confirm_speech_with_wired_main_app(tmp_path: Path, monkeypat
 
             ws.send_json({"type": "confirm_speech", "transcript": f"Confirm {prop.challenge_id}"})
             conf = None
-            executed = None
             for _ in range(8):
                 msg = ws.receive_json()
                 if msg.get("type") == "confirmation_result":
                     conf = msg
-                elif msg.get("type") == "confirmation_executed":
-                    executed = msg
-                if conf is not None and executed is not None:
                     break
             assert conf is not None and conf["accepted"] is True
-            assert executed is not None
-            assert executed["proposal_id"] == prop.proposal_id
-            assert executed["result"]["operation"]["status"] == "COMPLETED"
-            assert dummy_sbx.staged.get(sess.tenant_id) == executed["result"]["operation"]["operation_id"]
+            # Section 11 invariant: voice NEVER executes mutations directly; on-screen approval required
+            assert conf.get("requires_on_screen_approval") is True
+            assert conf.get("executed") is False
+            assert dummy_sbx.staged.get(sess.tenant_id) is None
+
+            # Explicit authenticated on-screen approval executes the operation cleanly via ActionService
+            prop_out, op = svc.decide(
+                session=sess,
+                proposal_id=prop.proposal_id,
+                decision=ProposalDecisionRequest(
+                    decision="approve",
+                    challenge_id=prop.challenge_id,
+                    expected_incident_revision=prop.incident_revision,
+                    expected_action_revision=prop.action_revision,
+                    expected_hash=prop.canonical_hash,
+                    client_request_id="ui-approve-after-voice",
+                    confirmation_phrase=None,
+                ),
+            )
+            assert prop_out.status == "approved"
+            assert op is not None
+            import asyncio
+            completed_op = asyncio.run(svc.execute_operation(sess.tenant_id, op.operation_id))
+            assert completed_op.status.value == "COMPLETED"
+            assert dummy_sbx.staged.get(sess.tenant_id) == completed_op.operation_id
     finally:
         main_mod.app.state.causecall_store = orig_store
         main_mod.app.state.state_store = orig_store

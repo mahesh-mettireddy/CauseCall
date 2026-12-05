@@ -469,6 +469,27 @@ def _prepare_proposal_decision(
     return approved, None, operation, next_inc
 
 
+def _verify_audit_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify hash-chained tamper-evident integrity across ordered audit entries."""
+    if not entries:
+        return {"valid": True, "entries_checked": 0, "first_broken_seq": None}
+    prev_hash = "0" * 64
+    for entry in entries:
+        body = {
+            "seq": entry["seq"],
+            "ts": entry["ts"],
+            "tenant_id": entry["tenant_id"],
+            "incident_id": entry["incident_id"],
+            "step": entry["step"],
+            "payload": entry["payload"],
+        }
+        expected = hashlib.sha256((prev_hash + canonical_json_dumps(body)).encode("utf-8")).hexdigest()
+        if entry.get("prev_hash") != prev_hash or entry.get("hash") != expected:
+            return {"valid": False, "entries_checked": entry["seq"], "first_broken_seq": entry["seq"]}
+        prev_hash = entry["hash"]
+    return {"valid": True, "entries_checked": len(entries), "first_broken_seq": None}
+
+
 class SQLiteStateStore(StateStore):
     """Durable local SQLite StateStore with WAL mode, FK/UNIQUE constraints, and CAS."""
 
@@ -1654,24 +1675,7 @@ class SQLiteStateStore(StateStore):
         return [json.loads(r["json_data"]) for r in rows]
 
     def verify_tenant_audit_chain(self, tenant_id: str) -> dict[str, Any]:
-        entries = self.list_audit_entries(tenant_id)
-        if not entries:
-            return {"valid": True, "entries_checked": 0, "first_broken_seq": None}
-        prev_hash = "0" * 64
-        for entry in entries:
-            body = {
-                "seq": entry["seq"],
-                "ts": entry["ts"],
-                "tenant_id": entry["tenant_id"],
-                "incident_id": entry["incident_id"],
-                "step": entry["step"],
-                "payload": entry["payload"],
-            }
-            expected = hashlib.sha256((prev_hash + canonical_json_dumps(body)).encode("utf-8")).hexdigest()
-            if entry.get("prev_hash") != prev_hash or entry.get("hash") != expected:
-                return {"valid": False, "entries_checked": entry["seq"], "first_broken_seq": entry["seq"]}
-            prev_hash = entry["hash"]
-        return {"valid": True, "entries_checked": len(entries), "first_broken_seq": None}
+        return _verify_audit_entries(self.list_audit_entries(tenant_id))
 
     def save_knowledge_summary(self, tenant_id: str, summary: dict[str, Any]) -> None:
         with self._lock:
@@ -1704,6 +1708,9 @@ class SQLiteStateStore(StateStore):
                 (tenant_id,),
             ).fetchall()
         return [json.loads(r["json_data"]) for r in rows]
+
+    def verify_tenant_audit_chain(self, tenant_id: str) -> dict[str, Any]:
+        return _verify_audit_entries(self.list_audit_entries(tenant_id))
 
     def save_checkpoint(self, tenant_id: str, incident_id: str, checkpoint: dict[str, Any]) -> dict[str, Any]:
         now_iso = _utc_now_iso()
@@ -1845,6 +1852,9 @@ class SQLiteStateStore(StateStore):
                 (tenant_id, incident_id),
             ).fetchall()
         return [json.loads(r["json_data"]) for r in rows]
+
+    def verify_tenant_audit_chain(self, tenant_id: str) -> dict[str, Any]:
+        return _verify_audit_entries(self.list_audit_entries(tenant_id))
 
 
 class FirestoreStateStore(StateStore):
@@ -2511,6 +2521,9 @@ class FirestoreStateStore(StateStore):
         if incident_id:
             return [e for e in entries if e.get("incident_id") == incident_id]
         return entries
+
+    def verify_tenant_audit_chain(self, tenant_id: str) -> dict[str, Any]:
+        return _verify_audit_entries(self.list_audit_entries(tenant_id))
 
     def save_knowledge_summary(self, tenant_id: str, summary: dict[str, Any]) -> None:
         self._tenant_ref(tenant_id).collection("knowledge").document(str(summary["summary_id"])).set(summary)

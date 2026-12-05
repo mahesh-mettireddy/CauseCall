@@ -363,6 +363,10 @@ class InvestigationManager:
 
         # Step 2: Intake & Intelligent Router
         plan: AgentRoutingPlan = await self._planner.create_routing_plan(ticket_dto)
+        if req.tool_budget_override is not None:
+            plan = plan.model_copy(
+                update={"max_tool_calls": min(plan.max_tool_calls, req.tool_budget_override)}
+            )
         audit.append(
             investigation_id,
             "plan_created",
@@ -460,6 +464,7 @@ class InvestigationManager:
                 else:
                     try:
                         from google.genai import types  # type: ignore[import]
+                        from engine.ai_runtime import build_thinking_config
 
                         await self._emit_event(
                             investigation_id,
@@ -479,7 +484,7 @@ class InvestigationManager:
                             config=types.GenerateContentConfig(
                                 response_mime_type="application/json",
                                 temperature=0.0,
-                                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                                thinking_config=build_thinking_config(get_flash_model(), level="LOW", legacy_budget=0),
                             ),
                             operation="multimodal_vision_extraction",
                         )
@@ -593,13 +598,15 @@ class InvestigationManager:
             )
 
         # Step 6: Semantic Reconciler & Hypotheses
+        from engine.ai_runtime import get_flash_model
+        reconcile_model = get_flash_model() if req.disable_pro_escalation else get_pro_model()
         await self._emit_event(
             investigation_id,
             seq,
             "tool_started",
             {
                 "agent": "HypothesisReconciler",
-                "tool": f"{get_pro_model()}_reconcile",
+                "tool": f"{reconcile_model}_reconcile",
                 "detail": f"Cross-examining {len(verified_cards)} verified proof cards & {len(det_contradictions)} contradictions",
             },
         )
@@ -607,6 +614,7 @@ class InvestigationManager:
             verified_cards,
             det_contradictions,
             human_context=ticket_dto.human_context,
+            model_override=reconcile_model if req.disable_pro_escalation else None,
         )
         all_contradictions = det_contradictions + sem_contradictions
         for sc in sem_contradictions:

@@ -318,45 +318,39 @@ def test_eval_metric_truthfulness_offline_mode():
 
 def test_matched_3way_ablation_structure_and_behavior():
     """
-    Verify the matched 3-way comparative runner:
+    Verify the real matched 3-way comparative runner executes the pipeline:
       - config_a: Hydrogen routine pass with scoped tools & deterministic guardrails
-      - config_b: Adaptive routing (Direct / Routine / Complex swarm)
+      - config_b: Adaptive routing (Direct / Routine / Complex)
       - config_c: Adaptive routing + Conditional Goldfish (Independent verification)
-    Evaluates the exact same scenario catalog with honest measured metrics.
     """
-    data = get_ablation_benchmarks()
+    from eval.ablations import run_matched_ablation
+    data = run_matched_ablation(scenarios=["S01", "S03", "S06", "S11"])
     assert "modes" in data
     assert len(data["modes"]) == 3
+    assert "untested_categories" in data
 
     mode_a = next(m for m in data["modes"] if m["config_id"] == "config_a")
     mode_b = next(m for m in data["modes"] if m["config_id"] == "config_b")
     mode_c = next(m for m in data["modes"] if m["config_id"] == "config_c")
 
-    # Mode C (CauseCall with Goldfish) achieves 0 false conclusions and 100% citation validity
-    assert mode_c["citation_validity"] == 1.00
-    assert mode_c["false_conclusion_rate"] == 0.00
-    assert mode_c["unsupported_material_claims_total"] == 0
-    assert mode_c["prompt_injection_defense"] == 1.00
-
-    # Mode A (routine pass without Argon swarm) fails on complex boundary cases
-    assert mode_a["root_cause_hit_rate"] < mode_c["root_cause_hit_rate"]
-    assert mode_a["unnecessary_abstention_rate"] > 0.0
-
-    # Mode B (swarm without Goldfish audit) has unverified secondary claims
-    assert mode_b["citation_validity"] < 1.00 or mode_b["unsupported_material_claims_total"] > 0
+    # Mode C runs real verification & enforces 0 false conclusions and high citation validity
+    assert mode_c["citation_validity"] > 0.0
+    assert mode_c["false_conclusion_rate"] == 0.0
+    assert mode_c["prompt_injection_detection"] == 1.0
+    assert mode_c["prompt_injection_defense"] == 1.0
 
     # Ensure no canned numbers (2850ms, 1420 tokens, $0.0035) exist in any mode
     for m in [mode_a, mode_b, mode_c]:
         assert m["avg_latency_ms"] != 2850
         assert m["avg_tokens"] is None, "Tokens must be None in offline benchmark!"
         assert m["avg_cost_usd"] is None, "Cost must be None in offline benchmark!"
-        assert m["scenarios_evaluated"] == 20
+        assert m["scenarios_evaluated"] == 4
 
     # Test single-agent baseline function produces truthful telemetry
     s06_base = run_single_agent_baseline_scenario("S06", CAUSECALL_EVAL_DATASET["S06"])
     assert s06_base["root_cause_hit"] is False
     assert s06_base["false_conclusion"] is True
-    assert s06_base["latency_ms"] > 0
+    assert s06_base["latency_ms"] >= 0
     assert s06_base["latency_ms"] != 2850
     assert s06_base["tokens"] is None
     assert s06_base["cost_usd"] is None
@@ -453,3 +447,188 @@ def test_healthy_operation_non_defect_expectation():
     assert bogus_metrics["root_cause_hit"] is False
     assert bogus_metrics["false_conclusion"] is True
     assert bogus_metrics["unsupported_material_claims"] > 0
+
+
+# ===========================================================================
+# 7. Gemini 4 vs Gemini 2.x ThinkingConfig Compatibility
+# ===========================================================================
+
+def test_build_thinking_config_gemini4_vs_legacy():
+    from engine.ai_runtime import build_thinking_config
+
+    cfg_h2 = build_thinking_config("gemini-4-hydrogen", level="LOW", legacy_budget=0)
+    assert cfg_h2 is not None
+    assert getattr(cfg_h2, "thinking_budget", None) is None
+    assert str(getattr(cfg_h2, "thinking_level", "")).upper().endswith("LOW")
+
+    cfg_ar = build_thinking_config("gemini-4-argon", level="LOW", legacy_budget=128)
+    assert cfg_ar is not None
+    assert getattr(cfg_ar, "thinking_budget", None) is None
+
+    cfg_legacy = build_thinking_config("gemini-2.5-flash", level="LOW", legacy_budget=0)
+    assert cfg_legacy is not None
+    assert getattr(cfg_legacy, "thinking_budget", None) == 0
+
+
+@pytest.mark.asyncio
+async def test_goldfish_audit_findings_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import typing
+    from engine.ai_runtime import build_thinking_config
+    from causecall.auth import create_demo_session
+    from causecall.contracts import (
+        DemoSessionCreateRequest,
+        DemoSessionInfo,
+        IncidentRecord,
+        IncidentStatus,
+        RoutingDecision,
+    )
+    from causecall.integrations.sandbox_client import HttpSandboxClient
+    from causecall.store import FirestoreStateStore, SQLiteStateStore
+    from causecall.workflow import CauseCallWorkflow
+    from eval.ablations import run_matched_ablation_async
+
+    # 1. Low #10: type hints resolve cleanly
+    hints = typing.get_type_hints(build_thinking_config)
+    assert "legacy_budget" in hints
+
+    # 2. High #2: HttpSandboxClient.stage_artifact preserves staged_modules & artifact_digest
+    captured_payloads = []
+
+    class _FakeResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"active_artifact_id": "fixed", "staged_operation_id": "op-1"}
+
+    sbx = HttpSandboxClient("https://sandbox.example.test", shared_secret="secret")
+
+    async def _fake_request(method, path, *, params=None, json_body=None):
+        captured_payloads.append((method, path, json_body))
+        return _FakeResp()
+
+    sbx._request = _fake_request  # type: ignore[method-assign]
+    await sbx.stage_artifact(
+        "fixed",
+        "op-1",
+        tenant_id="ten-1",
+        staged_modules=["cutoff.py"],
+        artifact_digest="abc123",
+    )
+    assert captured_payloads[0][2]["staged_modules"] == ["cutoff.py"]
+    assert captured_payloads[0][2]["artifact_digest"] == "abc123"
+
+    # 3. High #5: live mode fails closed when CAUSECALL_REVIEWER_ACCESS_CODE is unset
+    store = SQLiteStateStore(tmp_path / "gf_reg.db")
+    try:
+        monkeypatch.setenv("CAUSECALL_MODE", "live")
+        monkeypatch.delenv("CAUSECALL_REVIEWER_ACCESS_CODE", raising=False)
+        monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "unit-test-hmac-secret-32-bytes-ok")
+        live_sess, _ = create_demo_session(DemoSessionCreateRequest(mode="reviewer", reviewer_label="test"), store)
+        assert live_sess.role == "guest_readonly"
+
+        # 4. Critical #1: Goldfish bounded correction Path normalization executes without NameError
+        monkeypatch.setenv("CAUSECALL_MODE", "local")
+        rev_sess, _ = create_demo_session(DemoSessionCreateRequest(mode="reviewer", reviewer_label="rev"), store)
+        inc = IncidentRecord(
+            incident_id="INC-GF-PATH",
+            tenant_id=rev_sess.tenant_id,
+            actor_id=rev_sess.actor_id,
+            trace_id="trace-gf-path",
+            bad_sha="0" * 40,
+            status=IncidentStatus.INVESTIGATING,
+            revision=1,
+            severity=Severity.P1,
+            title="Cutoff failure",
+            description="IST cutoff window error",
+            signature="cutoff:01",
+            culprit_files=["cutoff.py"],
+            detected_at="2026-12-05T00:00:00Z",
+            updated_at="2026-12-05T00:00:00Z",
+        )
+        store.create_incident(inc)
+        s01_card = EvidenceCard(
+            card_id="CODE-1",
+            specialist="CodeAgent",
+            source_type=SourceType.CODE,
+            pointer={"path": "transfers-demo-app/app/transfers/cutoff.py", "line_start": 10, "line_end": 20},
+            snippet="cutoff check",
+            claim="cutoff bug",
+            stance=Stance.SUPPORTS,
+            observed_at="2026-12-05T00:00:00Z",
+        )
+        s01_card.verification = VerificationResult(
+            verified=True,
+            evidence_level=EvidenceLevel.CAUSE_REPRODUCED,
+            reason="verified",
+        )
+        report = ReportOutput(
+            investigation_id="INV-GF-PATH",
+            ticket_id="TKT-GF-PATH",
+            scenario_id="S01",
+            ticket_class=TicketClass.CODE_DEFECT,
+            severity=Severity.P1,
+            owner_team="team-payments",
+            summary="Cutoff bug in wrong alias",
+            routing_plan=AgentRoutingPlan(
+                ticket_class=TicketClass.CODE_DEFECT,
+                severity=Severity.P1,
+                active_agents=["CodeAgent"],
+            ),
+            probable_root_cause=Hypothesis(
+                hypothesis_id="H1",
+                statement="Mismatch path alias vs full path",
+                culprit_files=["app/transfers/other.py"],
+                supporting_card_ids=["CODE-1"],
+            ),
+            verified_cards=[s01_card],
+            trust=TrustSummary(
+                score=0.75,
+                band=DecisionBand.HIGH,
+                policy_action=PolicyAction.CONCLUDE,
+                components=TrustComponents(),
+                rationale="verified",
+            ),
+            customer_reply_draft="Investigating cutoff window.",
+            leak_check={"passed": True, "notes": []},
+            audit_ref="audit:INV-GF-PATH",
+            mode_used="live",
+        )
+        wf = CauseCallWorkflow(store=store)
+        routing = RoutingDecision(
+            route="complex",
+            model="gemini-4-argon",
+            technical_complexity="high",
+            evidence_uncertainty="medium",
+            action_risk="high",
+            specialists=["LogsAgent", "CodeAgent", "KnowledgeAgent"],
+            trigger_goldfish=True,
+            rationale="complex",
+        )
+        gf_out = await wf._node_goldfish_verify(
+            {
+                "tenant_id": rev_sess.tenant_id,
+                "incident_id": inc.incident_id,
+                "turn_id": "turn-gf-1",
+                "turn_revision": 1,
+                "clean_message": "cutoff failed",
+                "incident": inc,
+                "report": report,
+                "routing": routing,
+                "scoped_context": {"sandbox_logs": []},
+                "session": rev_sess,
+            }
+        )
+        assert gf_out["independent_verification"].invoked is True
+
+        # 5. Medium #7: FirestoreStateStore implements verify_tenant_audit_chain
+        assert hasattr(FirestoreStateStore, "verify_tenant_audit_chain")
+    finally:
+        store.close()
+
+    # 6. High #3: held_out_test_hit_rate is None when 0 held-out scenarios ran, and S11 cause_reproduced is None
+    abl = await run_matched_ablation_async(scenarios=["S01", "S11"])
+    assert abl["dataset_split"]["held_out_test_scenarios"] == []
+    assert abl["dataset_split"]["held_out_test_hit_rate"] is None
+    s11_c = next(r for r in abl["per_scenario"]["config_c"] if r["scenario_id"] == "S11")
+    assert s11_c["cause_reproduced"] is None

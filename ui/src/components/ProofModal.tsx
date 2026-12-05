@@ -171,7 +171,7 @@ export const ProofModal: React.FC<ProofModalProps> = ({ card, onClose }) => {
           {(card.source_type === 'visual' || card.pointer?.image_url) && (
             <div>
               <span className="text-xs font-semibold uppercase tracking-wider text-teal-400 block mb-1.5">
-                Multimodal Visual Evidence Attachment (Gemini 2.5 Flash Vision OCR)
+                Multimodal Visual Evidence Attachment (Gemini Vision OCR)
               </span>
               <div className="bg-slate-950 p-3 rounded-lg border border-teal-500/30 overflow-hidden">
                 <img

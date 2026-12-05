@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T06:33:48.487147+00:00",
+  "timestamp_utc": "2026-12-05T11:12:14.310056+00:00",
   "offline": false,
   "repo_root": "C:\\Users\\Admin\\Dev\\causecall",
   "summary": {
@@ -40,8 +40,8 @@
     "git": {
       "status": "PASS",
       "version": "git version 2.51.0.windows.1",
-      "branch": "integration/causecall",
-      "head_sha": "fcce84e60ef5fb64a9c2155bea445b1d321802fe"
+      "branch": "feat/causecall-release",
+      "head_sha": "68a5acfb32760760cb6215a2cb26812fad2bc159"
     },
     "docker": {
       "status": "BLOCKED",
@@ -53,8 +53,11 @@
     },
     "gcloud": {
       "status": "BLOCKED",
-      "installed": false,
-      "notes": "gcloud CLI not found in PATH"
+      "installed": true,
+      "version": "",
+      "active_account": "maheshmettireddy55@gmail.com",
+      "configured_project": "causecall",
+      "offline": false
     },
     "github_cli": {
       "status": "PASS",
@@ -73,9 +76,12 @@
       "api_key_present": false,
       "use_vertexai": false,
       "project_configured": false,
-      "location": "us-central1",
-      "text_model": "gemini-2.5-flash",
-      "live_model": "gemini-live-2.5-flash-native-audio",
+      "location": "global",
+      "live_location": "asia-south1",
+      "text_model": "gemini-4-hydrogen",
+      "pro_model": "gemini-4-argon",
+      "live_model": "gemini-3.8-live",
+      "evidence_bucket": "causecall-evidence-artifacts",
       "status": "BLOCKED",
       "notes": "Missing configuration: GEMINI_API_KEY (or Vertex AI config)"
     },

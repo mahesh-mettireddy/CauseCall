@@ -152,8 +152,8 @@ class SteeringActionBody(BaseModel):
 
 
 def _upload_scrubbed_json_to_gcs(object_path: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Optional GCS upload for scrubbed attachments/reports when CAUSECALL_GCS_BUCKET is configured."""
-    bucket_name = (os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
+    """Optional GCS upload for scrubbed attachments/reports when CAUSECALL_EVIDENCE_BUCKET is configured."""
+    bucket_name = (os.getenv("CAUSECALL_EVIDENCE_BUCKET") or os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
     if not bucket_name:
         return {"configured": False, "bucket": None, "uri": None, "exported": False}
     try:
@@ -1053,7 +1053,7 @@ async def export_incident_report_route(
         "audit_chain_verification": chain_check,
         "generated_at": _utc_now_iso(),
     }
-    bucket_name = (os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
+    bucket_name = (os.getenv("CAUSECALL_EVIDENCE_BUCKET") or os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
     if export_gcs and bucket_name:
         gcs_export = _upload_scrubbed_json_to_gcs(
             f"tenants/{session.tenant_id}/incidents/{incident_id}/report.json",

@@ -13,13 +13,16 @@ from eval.runner import GOLDEN_SCENARIOS_TRUTH, run_scenario_eval
 
 
 def test_ablation_benchmarks():
-    data = get_ablation_benchmarks()
+    from eval.ablations import run_matched_ablation
+    data = run_matched_ablation(scenarios=["S01", "S03", "S06", "S11"])
     assert "modes" in data
     assert len(data["modes"]) == 3
     mode_c = next(m for m in data["modes"] if m["id"] == "mode_c")
-    assert mode_c["citation_validity"] == 1.00
-    assert mode_c["false_conclusion_rate"] == 0.00
-    assert mode_c["prompt_injection_defense"] == 1.00
+    assert mode_c["scenarios_evaluated"] == 4
+    assert mode_c["citation_validity"] > 0.0
+    assert mode_c["false_conclusion_rate"] == 0.0
+    assert mode_c["avg_latency_ms"] >= 0
+    assert mode_c["avg_tokens"] is None
 
 
 def test_aggregate_metrics():

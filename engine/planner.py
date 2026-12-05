@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from engine.masking import detect_prompt_injection, mask_for_model, quarantine_prompt_injection
-from engine.ai_runtime import get_ai_runtime, get_flash_model
+from engine.ai_runtime import build_thinking_config, get_ai_runtime, get_flash_model
 from engine.schemas import (
     AgentRoutingPlan,
     HumanContext,
@@ -365,7 +365,7 @@ class Planner:
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.0,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    thinking_config=build_thinking_config(get_flash_model(), level="LOW", legacy_budget=0),
                 ),
                 operation="ticket_classification",
             )

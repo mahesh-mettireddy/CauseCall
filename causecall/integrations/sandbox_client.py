@@ -315,10 +315,16 @@ class HttpSandboxClient(SandboxClient):
         operation_id: str,
         *,
         tenant_id: Optional[str] = None,
+        staged_modules: Optional[list[str]] = None,
+        artifact_digest: Optional[str] = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"artifact_id": artifact_id, "operation_id": operation_id}
         if tenant_id:
             body["tenant_id"] = tenant_id
+        if staged_modules is not None:
+            body["staged_modules"] = list(staged_modules)
+        if artifact_digest:
+            body["artifact_digest"] = str(artifact_digest)
         resp = await self._request(
             "POST",
             "/api/artifacts/stage",

@@ -397,7 +397,7 @@ Write-Host "  Sandbox Revision:     $NewSandboxRev" -ForegroundColor Cyan
 Write-Host "  Secrets Mounted:      $(if ($MainSecrets.Count -gt 0) { $MainSecrets -join ', ' } else { 'none configured in Secret Manager' })" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Billing / Quota Guardrails Configured:" -ForegroundColor Yellow
-Write-Host "    - causecall:         min-instances=0, max-instances=2, concurrency=5, memory=2Gi, cpu=1, timeout=900s"
+Write-Host "    - causecall:         min-instances=0, max-instances=1, concurrency=5, memory=2Gi, cpu=1, timeout=900s"
 Write-Host "    - causecall-sandbox: min-instances=0, max-instances=1, memory=512Mi, private (--no-allow-unauthenticated)"
 Write-Host "    - App Quotas:        DEMO_QUOTA_TURNS=40, DEMO_QUOTA_VOICE_SECONDS=600"
 Write-Host "    - Billing Alert Tip: Configure `$5 / `$10 / `$15 budget alerts in Cloud Billing (alerts do not auto-cap spend)."

@@ -29,7 +29,7 @@ from engine.schemas import (
     SourceType,
     Stance,
 )
-from engine.ai_runtime import get_ai_runtime, get_pro_model
+from engine.ai_runtime import build_thinking_config, get_ai_runtime, get_pro_model
 from engine.masking import quarantine_prompt_injection
 
 logger = logging.getLogger(__name__)
@@ -324,6 +324,7 @@ async def _llm_hypotheses(
     verified_cards: list[EvidenceCard],
     contradictions: list[Contradiction],
     human_context: Optional[Any] = None,
+    model_override: Optional[str] = None,
 ) -> tuple[list[Hypothesis], list[Contradiction]]:
     """Use gemini-2.5-pro to generate hypotheses from verified evidence."""
     runtime = get_ai_runtime()
@@ -378,14 +379,13 @@ async def _llm_hypotheses(
             "response_mime_type": "application/json",
             "temperature": 0.0,
         }
-        if hasattr(types, "ThinkingConfig"):
-            try:
-                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=128)
-            except Exception:
-                pass
+        target_model = model_override or get_pro_model()
+        tc = build_thinking_config(target_model, level="LOW", legacy_budget=128)
+        if tc is not None:
+            config_kwargs["thinking_config"] = tc
 
         raw = await runtime.generate_json(
-            model=get_pro_model(),
+            model=target_model,
             prompt=prompt,
             config=types.GenerateContentConfig(**config_kwargs),
             operation="hypothesis_reconciliation",
@@ -490,16 +490,22 @@ async def generate_hypotheses(
     verified_cards: list[EvidenceCard],
     contradictions: list[Contradiction],
     human_context: Optional[Any] = None,
+    model_override: Optional[str] = None,
 ) -> tuple[list[Hypothesis], list[Contradiction]]:
     """
     Generate hypotheses and semantic contradictions.
 
-    Uses gemini-2.5-pro if GOOGLE_API_KEY is set; otherwise falls back to
-    deterministic pattern matching.
+    Uses the configured reasoning model (Argon or Hydrogen override) if live inference
+    is active; otherwise falls back to deterministic pattern matching.
 
     Returns:
         (hypotheses, semantic_contradictions)
     """
     if get_ai_runtime().status.configured:
-        return await _llm_hypotheses(verified_cards, contradictions, human_context=human_context)
+        return await _llm_hypotheses(
+            verified_cards,
+            contradictions,
+            human_context=human_context,
+            model_override=model_override,
+        )
     return _fallback_hypotheses(verified_cards, contradictions, human_context=human_context)

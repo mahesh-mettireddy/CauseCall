@@ -55,9 +55,10 @@ def test_a2a_agent_card_and_jsonrpc_delegation() -> None:
     assert card_resp.status_code == 200
     card = card_resp.json()
     assert str(card["protocolVersion"]).startswith("0.2")
-    assert card["name"].startswith("TriagePilot")
+    assert "CauseCall" in card["name"]
     assert len(card["skills"]) >= 3
-    assert card["adk_orchestration"]["adk_available"] is True
+    assert card["langgraphOrchestration"]["langgraph_available"] is True
+    assert card["adk_orchestration"]["adk_available"] is False
 
     # Test JSON-RPC 2.0 tasks/send via POST /a2a
     rpc_payload = {

@@ -206,7 +206,7 @@ CauseCall does not rely on static prompt chaining or uncontrolled agent swarms. 
 
 To prevent AI hallucination during production incidents, CauseCall adheres to strict evidentiary standards:
 
-- **Attributed Assertions**: Every claim made by the system must include direct attribution to a verified evidence artifact (e.g., `log_id:tx_8912`, `file:transfers/service.py#L42-L58`, `commit:c0d2454`).
+- **Attributed Assertions**: Claims cite verified evidence artifacts (`app/transfers/cutoff.py`, sandbox log records, pinned Git commit diffs, or attached evidence excerpts).
 - **Conditional Independent Verification**: Before presenting a root-cause conclusion, an independent verification node checks whether:
   1. The observed runtime stack trace aligns with the code paths modified in recent commits.
   2. The failure conditions can be deterministically reproduced in the sandbox.
@@ -222,7 +222,7 @@ The human operator remains in full command throughout the investigation lifecycl
 - **Immediate Voice Barge-In**: When the engineer speaks, client-side PCM detection and server-side cancellation immediately interrupt model speech generation and clear the audio playback buffer.
 - **Natural Language Steering**: Engineers can redirect the investigation at any moment (e.g., *"Ignore the database connection pool, check the timezone conversion around midnight IST"*).
 - **Synchronized Visual Feedback**: As the system speaks concise voice summaries, rich evidentiary cards, code diffs, and log excerpts stream to the workspace UI in real time via Server-Sent Events (SSE).
-- **Voice Confirmation Safety**: Crucial decisions require unambiguous vocal or typed confirmation. Action proposals cannot be approved by casual conversational agreement.
+- **Voice Confirmation Safety**: Live voice can summarize proposals and read back challenge details, while mutating execution strictly requires explicit authenticated on-screen operator approval (spoken confirmation alone never executes mutations).
 
 ---
 
@@ -276,14 +276,14 @@ Remediation in CauseCall follows a strict two-phase commit protocol:
 
 ## 10. Security Model & Guardrails
 
-- **Non-Root Container**: Container runs under a dedicated `causecall` system user (`UID 10001`) with read-only root filesystem.
+- **Non-Root Container**: Container runs under a dedicated `causecall` system user (`UID 10001`), keeping runtime writable state scoped to `/app/data`.
 - **Zero Embedded Credentials**: All credentials are supplied via environment variables or Google Cloud Secret Manager. No keys are written to disk or logs.
 - **Double-Layer Authentication**:
   - Web UI: Signed `HttpOnly`, `SameSite=Lax` session cookies with CSRF token verification.
   - API / MCP: Scoped Bearer authentication tokens.
 - **Tenant Isolation**: All database queries, incident records, and audit chains are scoped to the active tenant ID.
 - **Automated PII Scrubbing**: Log streams and user prompts pass through automated PII scrubbers (redacting API keys, bearer tokens, passwords, and private identifiers) before processing or indexing.
-- **Rate Limiting & Body Limits**: Endpoints are protected by SlowAPI rate limits and a 1 MB payload size ceiling.
+- **Rate Limiting & Body Limits**: Endpoints are protected by SlowAPI rate limits, a `64 KB` default request-body ceiling, and a `2 MB` per-file upload limit on `/api/ingest/upload` (`5` files / `10 MB` per investigation).
 - **Private Sandbox Isolation**: The sandbox service runs with internal-only networking (`--no-allow-unauthenticated` in Cloud Run) and contains zero external write credentials.
 
 ---
@@ -304,11 +304,16 @@ CauseCall embeds a compliant Model Context Protocol (MCP) server mounted directl
 
 - **Supported Transports**: Streamable HTTP transport supporting standard JSON-RPC 2.0 frames.
 - **Protocol Lifecycle**: Supports `initialize`, `tools/list`, and `tools/call`.
-- **Exposed Tools**:
-  - `read_sandbox_logs`: Fetch and filter structured error logs from the sandbox.
-  - `inspect_code_repository`: Read file contents, commit history, and diffs from the target repository.
-  - `query_runbooks`: Search operational runbooks by symptom keywords.
-  - `propose_remediation_action`: Stage an action proposal for human operator approval.
+- **Exposed Tools (9 read/propose tools)**:
+  - `list_incidents`: List tenant-scoped incidents.
+  - `get_incident`: Retrieve full incident state and causal report.
+  - `query_runtime_logs`: Fetch and filter structured error logs from the sandbox or runtime telemetry.
+  - `get_transaction_record`: Inspect transaction records associated with an incident.
+  - `inspect_git_commit`: Inspect pinned Git repository diffs, files, and blame history.
+  - `search_runbooks`: Search operational runbooks by symptom keywords.
+  - `retrieve_resolution`: Retrieve scoped verified remediation summaries.
+  - `investigate_incident`: Execute a scoped investigation turn (reviewer role with `incidents:write`).
+  - `propose_action`: Create an unexecuted `ActionProposal` awaiting on-screen human approval.
 - **Governance Gate**: All mutating MCP tools generate proposals; none can bypass the human approval requirement.
 
 ---
@@ -325,34 +330,27 @@ CauseCall supports the Agent-to-Agent (A2A) communication standard for federated
 
 ## 14. Practical Usage Examples (Scenarios A/B/C)
 
-### Scenario A: Timezone Cutoff Boundary Failure (Primary)
-- **Problem**: Fund transfer requests submitted between 00:00 and 01:00 IST fail with HTTP 500 errors.
-- **Root Cause**: The service evaluates cutoff times by comparing UTC timestamps against IST hour boundaries without timezone conversion in `transfers/service.py`.
+### Scenario A: Timezone Cutoff Boundary Failure
+- **Problem**: Early-morning IST transfer requests (`00:00–01:00 IST`) fail in the isolated transfers sandbox (`transfers-demo-app`) due to a UTC vs IST cutoff check.
 - **CauseCall Workflow**:
-  1. Operator speaks: *"Investigate transfer failures in the sandbox."*
-  2. CauseCall queries sandbox logs, identifies `CutoffExceededException` occurring at `00:30 IST`.
-  3. Inspects `transfers/service.py` at the deployed commit and identifies naive `datetime.utcnow().hour` comparison.
-  4. Synthesizes explanation and generates `ActionProposal` for staging the timezone-aware fix.
-  5. Operator approves via confirmation phrase: `CONFIRM STAGE REVISION 4a8b2c`.
-  6. CauseCall stages the fix, re-executes the transaction with identical input, verifies HTTP 200, runs pytest suite, and resolves the incident.
+  1. Operator launches Scenario A neutrally from the workspace (no hardcoded culprit filenames shown ahead of investigation).
+  2. CauseCall collects runtime logs from the sandbox, inspects `app/transfers/cutoff.py` at the deployed commit, and searches operational runbooks.
+  3. Conditional independent verification cross-checks the hypothesis and emits a structured evidentiary card plus an `ActionProposal` for staging `fixed` / creating remediation artifacts.
+  4. Operator explicitly approves on-screen in the Approval Card with challenge/revision/hash binding, stages the fix, runs before/after regression tests, and resolves the incident.
 
-### Scenario B: Tiered Fee Precision & Rounding Error
-- **Problem**: Multi-currency international transfers intermittently trigger account balance reconciliation errors.
-- **Root Cause**: Floating-point calculation in fee calculation produces sub-cent rounding discrepancies.
+### Scenario B: Daily Limit / Tiered Fee Anomaly
+- **Problem**: High-value or fee-sensitive transfers fail or miscalculate under limit/rounding rules in `transfers-demo-app` (`app/transfers/daily_limit.py`, `app/transfers/calculator.py`).
 - **CauseCall Workflow**:
-  1. CauseCall identifies ledger balance mismatches in transaction audit logs.
-  2. Traces computation to `transfers/fees.py` using `float` instead of `Decimal`.
-  3. Formulates fix proposal with `Decimal` and Banker's rounding (`ROUND_HALF_EVEN`).
-  4. Stages fix, verifies balance conservation across 1,000 synthetic test runs, and generates PR.
+  1. CauseCall correlates sandbox failure logs with ledger calculations (`Decimal` `ROUND_HALF_UP`) and repository source diffs.
+  2. Produces dual-source verified findings or flags ambiguity if evidence conflicts.
+  3. Operator reviews proposed remediation on-screen, runs deterministic regression verification against the active staged module, and confirms resolution.
 
-### Scenario C: Idempotency Key Replay Collision
-- **Problem**: Upstream network retries from mobile clients result in HTTP 409 Conflict errors.
-- **Root Cause**: Idempotency key locking mechanism releases prematurely before database write commits.
+### Scenario C: Custom Operator Incident & Multi-Modal Attachments
+- **Problem**: Operator encounters a novel outage or non-sandbox issue described via freeform text or voice.
 - **CauseCall Workflow**:
-  1. Correlates client retry timestamps with lock expiration records.
-  2. Identifies race condition window in `transfers/idempotency.py`.
-  3. Proposes atomic check-and-set reservation pattern.
-  4. Validates concurrent synthetic requests in sandbox before closing ticket.
+  1. Operator opens the inline `"New Incident"` composer, enters incident details, and attaches up to `5` files (`.log`, `.json`, `.py`, `.ts`, `.js`, `.sql`, `.yaml`, `.xml`, `.md`, `.png`).
+  2. CauseCall quarantines untrusted content, routes adaptively (`direct` / `routine` / `complex`), and supports active operator steering (`Pause`, `Resume`, `Stop`, or redirect instructions).
+  3. Even without remediation targets configured, CauseCall delivers an evidence-cited root-cause report exportable via `/report`.
 
 ---
 
@@ -426,7 +424,7 @@ All configuration is managed through environment variables:
 | `CAUSECALL_MODE` | `local` | `local` (SQLite, dev routes) or `live` (Firestore, strict auth) |
 | `CAUSECALL_EXECUTION_MODE` | `local` | Execution mode for agent orchestration |
 | `STATE_BACKEND` | `sqlite` | `sqlite` for local development or `firestore` for Google Cloud |
-| `CAUSECALL_SQLITE_PATH` | `data/causecall/causecall.db` | Path to local SQLite database file |
+| `CAUSECALL_SQLITE_PATH` | `data/causecall.db` | Path to local SQLite database file |
 | `SANDBOX_URL` | `http://127.0.0.1:8081` | Base URL of the isolated transfers sandbox service |
 | `SANDBOX_SHARED_SECRET` | *(unset)* | Shared secret for sandbox authentication |
 | `SANDBOX_DEFAULT_ARTIFACT` | `bad` | Initial sandbox code version (`bad` or `fixed`) |
@@ -435,7 +433,7 @@ All configuration is managed through environment variables:
 | `GOOGLE_CLOUD_LOCATION` | `global` | Cloud location for Vertex AI API access |
 | `GEMINI_LIVE_LOCATION` | `asia-south1` | Region for Gemini Live bidirectional audio streaming |
 | `FIRESTORE_PROJECT` | `causecall` | Google Cloud project for Firestore Native database |
-| `CAUSECALL_EVIDENCE_BUCKET` | `causecall-evidence-artifacts` | Private Cloud Storage bucket for evidence storage |
+| `CAUSECALL_EVIDENCE_BUCKET` | `causecall-evidence-artifacts` | Private Cloud Storage bucket for evidence storage (also checks legacy `CAUSECALL_GCS_BUCKET`) |
 | `GEMINI_API_KEY` | *(unset)* | Google AI Studio API key (leave empty if using ADC) |
 | `GEMINI_TEXT_MODEL` | `gemini-4-hydrogen` | Model ID for text generation and structured reasoning |
 | `GEMINI_PRO_MODEL` | `gemini-4-argon` | Model ID for complex multi-step reasoning |
@@ -474,29 +472,33 @@ CauseCall is verified using an automated, multi-tiered testing strategy:
 All verification outcomes are reported directly from executed test runs:
 
 - **Local Automated Test Suite**:
-  - `pytest -q`: **316 passed** in core test suite (covering contracts, storage, workflow, voice gateway, action governance, and security boundaries).
-  - Sandbox test suite: **6 passed** in `transfers-demo-app/tests/` (verifying clock injection, ledger integrity, and bad/fixed artifact behavior).
-  - Total automated tests: **322 passed, 0 failures, 0 skipped**.
+  - `pytest -q --import-mode=importlib`: **326 passed, 0 failed, 0 skipped, 1 warning** (`ParallelAgent` deprecation in legacy baseline test) in `203.99s`.
+  - Sandbox test suite (`transfers-demo-app`): **6 passed, 0 failed** in `1.84s` (verifying clock injection, `Decimal ROUND_HALF_UP`, active-state regression, and tenant-scoped logs).
+  - Security & reliability benchmarks (`evals/run_benchmarks.py`): **25/25 passed** (`PII Egress 8/8`, `SSRF Block 9/9`, `Telemetry/ROI Determinism 4/4`, `Deterministic Baseline & Failover 4/4`).
+- **Bounded Live Vertex AI Evaluation (`evidence/live-vertex-eval.json`)**:
+  - Executed `S01` + `S11` matched 3-arm pipeline against `vertex_ai` (`project=causecall`, `location=global`, `gemini-4-hydrogen` & `gemini-4-argon`):
+    - **Arm A (Hydrogen Routine Pass, budget capped at 8, no Argon escalation)**: `root_cause_hit_rate=0.5`, `false_conclusion_rate=0.5`, `citation_validity=0.967`, `avg_latency_ms=24518.53`, `avg_tokens=3521.0`, `avg_cost_usd=$0.000517`, `goldfish_invoked=false` (`S01` missed root cause under Hydrogen-only budget constraint).
+    - **Arm B (Adaptive 3D Routing)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=65398.44`, `avg_tokens=2888.5`, `avg_cost_usd=$0.00353`, `goldfish_invoked=false`.
+    - **Arm C (Adaptive + Conditional Goldfish)**: `root_cause_hit_rate=1.0`, `false_conclusion_rate=0.0`, `citation_validity=0.967`, `avg_latency_ms=34266.63`, `avg_tokens=3428.5`, `avg_cost_usd=$0.003943`, `S01 goldfish=agreed`, `S11 goldfish=disputed` (`held_out_test_hit_rate=null`).
+- **Frontend Production Build (`cd ui; npm run build`)**: **PASS** (`tsc -b && vite build`, `1590` modules, `344.25 kB` JS, `48.25 kB` CSS, `8.22s`).
 - **Live Smoke Test Suite (`scripts/smoke_e2e.py`)**: **14/14 checks passed**:
   - Main service `/healthz` and `/readyz` probes
-  - Sandbox service `/healthz` and `/api/artifacts` staging
-  - A2A discovery manifest `/.well-known/agent.json`
+  - Sandbox service `/healthz` and `/api/sandbox/artifacts`
+  - A2A discovery manifest `/.well-known/agent.json` (`CauseCall Autonomous Incident Analyst`)
   - Authentication and CSRF token enforcement
-  - Sandbox `early_morning_ist` failure reproduction
-  - Server-Sent Events (SSE) streaming with `Last-Event-ID` replay
+  - Sandbox `early_morning_ist` failure reproduction (`CutoffExceededException`)
+  - Server-Sent Events (SSE) streaming with `Last-Event-ID` replay (`route_selected` emitted)
   - Action proposal generation and hash computation
-  - Edit-invalidates-proposal security enforcement
+  - Edit-invalidates-proposal security enforcement (`HTTP 409`)
   - Single-use challenge approval with replay rejection (`HTTP 409`)
-  - Model Context Protocol (MCP) `initialize` and `tools/list` negotiation
-- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **Passed**:
-  - Desktop (1440x900): Sub-second shell render, zero console errors, full interaction flow.
-  - Tablet (768x1024): Clean responsive drawer transitions, zero horizontal overflow.
-  - Mobile (360x800): Responsive mobile layout, touch targets compliant with accessibility standards.
-- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **0 findings** (Clean pass; license and attribution preserved).
-- **External Integration Requirements**:
-  - Cloud Run and Vertex AI deployment requires an active Google Cloud project with billing enabled.
-  - Live Gemini Live native audio streaming requires an active `GEMINI_API_KEY` or Vertex AI credentials.
-  - External GitHub PR and Jira ticket mutations require operator credentials; the system fails closed with explicit status indicators when credentials are unconfigured.
+  - Model Context Protocol (MCP) `initialize` and 9 `tools/list` tools plus unauth `401`
+- **Browser Automation QA (`scripts/run_browser_qa.py`)**: **PASS** across all viewports (`1440x900` `1680ms`, `768x1024` `461ms`, `360x800` `705ms`), zero console/page errors, zero horizontal overflow, keyboard Tab navigation verified.
+- **Secret & License Scan (`scripts/secret_license_scan.py`)**: **PASS** (`318` tracked files scanned, `9` allowlisted test canaries, `0` findings; MIT `LICENSE` and `NOTICE` preserved).
+- **External / Manual Verification Status**:
+  - **Manual Voice Audio UAT (`docs/MANUAL_VOICE_EVALUATION.md`)**: `PENDING_MANUAL` (15-case human protocol ready; automated WS/barge-in/non-mutation checks pass against mock Gemini Live client).
+  - **Container Build (`docker compose`)**: `BLOCKED` locally while Docker Desktop daemon is stopped (`docker compose config --quiet` passed syntax validation).
+  - **Google Cloud Deployment**: `NOT_DEPLOYED` in this release candidate preparation phase (`scripts/deploy_gcp.ps1` and `scripts/deploy_gcp.sh` validated syntactically without live execution).
+  - **External Write Tokens (`GITHUB_TOKEN`, `JIRA_*`)**: `NOT_CONFIGURED` in shell environment; providers fail closed until supplied.
 
 ---
 
@@ -512,7 +514,7 @@ flowchart LR
 
     subgraph GCP ["Google Cloud Project (causecall)"]
         subgraph CloudRun ["Cloud Run (us-central1)"]
-            Main["causecall (Public Shell)\n--allow-unauthenticated\nmin: 0, max: 2\nconcurrency: 5"]
+            Main["causecall (Public Shell)\n--allow-unauthenticated\nmin: 0, max: 1\nconcurrency: 5"]
             Sandbox["causecall-sandbox (Private)\n--no-allow-unauthenticated\nmin: 0, max: 1"]
         end
 
@@ -555,7 +557,7 @@ flowchart LR
 
 ### Production Guardrails & Cost Controls
 - **Zero-Instance Scale to Zero**: Both services configure `--min-instances=0` to ensure zero idle compute costs when inactive.
-- **Concurrency & Instance Caps**: Main service capped at `max-instances=2` (concurrency 5); sandbox service capped at `max-instances=1`.
+- **Concurrency & Instance Caps**: Both Cloud Run services pin `--max-instances=1` (main concurrency `5`) to protect in-process registries and bound request costs.
 - **Demo Quotas**: Hard session limits prevent runaway API consumption (`DEMO_QUOTA_TURNS=40`, `DEMO_QUOTA_VOICE_SECONDS=600`).
 - **Emergency Stop**:
   ```bash

@@ -53,7 +53,7 @@ flowchart TD
     end
 
     subgraph TARGET ["Isolated Sandbox & Providers"]
-        SANDBOX["Transfers Demo Sandbox\n(FastAPI :8001 / Local SQLite)"]
+        SANDBOX["Transfers Demo Sandbox\n(FastAPI :8081 / Local SQLite)"]
         GITHUB["GitHub API (PR Creation)"]
         JIRA["Jira Cloud (Issue Updates)"]
         GEMINI["Google Cloud Vertex AI / Gemini API"]
@@ -183,7 +183,7 @@ stateDiagram
 
 ## 5. Security Posture & Isolation
 
-- **Non-Root Container Execution**: All production Docker images run under an unprivileged `causecall` user (UID 10001) with read-only root filesystems where applicable.
+- **Non-Root Container Execution**: Production Docker images run under an unprivileged `causecall` user (`UID 10001`) with runtime filesystem writes restricted to `/app/data`.
 - **Credential Hygiene**: API tokens (Google Cloud, GitHub, Jira) are retrieved at runtime from environment variables or Google Secret Manager and are never baked into container layers or committed to source control.
 - **Workspace Isolation**: The demo application runs in an isolated network sandbox (`transfers-demo-app`) with its own localized SQLite database, preventing contamination of host system data during diagnostic testing.
 - **Redaction & PII Filtering**: Incoming telemetry and log payloads are scrubbed of sensitive authorization tokens, email addresses, and secret keys prior to LLM context ingestion.

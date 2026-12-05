@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T06:29:33.830478+00:00",
-  "base_url": "http://127.0.0.1:59207",
+  "timestamp_utc": "2026-12-05T11:12:24.373063+00:00",
+  "base_url": "http://127.0.0.1:51568",
   "out_dir": "evidence\\screenshots",
   "status": "PASS",
   "viewports": [
     {
       "viewport": "1440x900",
       "status": "PASS",
-      "shell_load_ms": 518,
+      "shell_load_ms": 1680,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -44,12 +44,12 @@
       "keyboard_tab_focus": {
         "ok": true,
         "focused_sequence": [
-          "BUTTON:Reviewer",
-          "BUTTON:Audit Ledger",
+          "BUTTON:Active \u2022 2m \u2022 0/30 tools",
           "BUTTON:Switch to light theme",
           "BUTTON:Reset Session Data",
-          "BUTTON:Preset: \u20b945,000 @ 00:30 IST (C",
-          "BUTTON:Preset: \u20b91,00,000 @ 12:00 IST "
+          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS",
+          "BUTTON:Scenario B: \u20b91,00,000 @ 12:00 ",
+          "INPUT:sb-amount-minor"
         ]
       },
       "sandbox_execution": {
@@ -61,7 +61,7 @@
     {
       "viewport": "768x1024",
       "status": "PASS",
-      "shell_load_ms": 406,
+      "shell_load_ms": 461,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -97,12 +97,12 @@
       "keyboard_tab_focus": {
         "ok": true,
         "focused_sequence": [
-          "BUTTON:Reviewer",
-          "BUTTON:Audit Ledger",
+          "BUTTON:Active \u2022 2m \u2022 0/30 tools",
           "BUTTON:Switch to light theme",
           "BUTTON:Reset Session Data",
-          "BUTTON:Preset: \u20b945,000 @ 00:30 IST (C",
-          "BUTTON:Preset: \u20b91,00,000 @ 12:00 IST "
+          "BUTTON:Scenario A: \u20b945,000 @ 00:30 IS",
+          "BUTTON:Scenario B: \u20b91,00,000 @ 12:00 ",
+          "INPUT:sb-amount-minor"
         ]
       },
       "sandbox_execution": null
@@ -110,7 +110,7 @@
     {
       "viewport": "360x800",
       "status": "PASS",
-      "shell_load_ms": 672,
+      "shell_load_ms": 705,
       "stuck_spinner": false,
       "console_errors": [],
       "page_errors": [],
@@ -149,9 +149,9 @@
           "BODY:Skip to main content\nCauseCall",
           "A:Skip to main content",
           "BUTTON:Open navigation menu",
-          "BUTTON:",
-          "BUTTON:Audit Ledger",
-          "BUTTON:Reset Session Data"
+          "BUTTON:CauseCall",
+          "BUTTON:Active",
+          "BUTTON:Switch to light theme"
         ]
       },
       "sandbox_execution": null

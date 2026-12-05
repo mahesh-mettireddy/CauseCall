@@ -100,6 +100,8 @@ class InvestigationCreateRequest(BaseModel):
     attachments: List[str] = Field(default_factory=list)
     mode: Literal["live", "replay"] = "live"
     human_context: Optional[HumanContext] = None
+    tool_budget_override: Optional[int] = Field(default=None, ge=1, le=30)
+    disable_pro_escalation: bool = False
 
 
 class TicketDTO(BaseModel):

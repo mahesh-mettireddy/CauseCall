@@ -1,8 +1,8 @@
 """
 api/main.py
 -----------
-FastAPI application for TriagePilot.
-Exposes the complete REST & SSE API for the React Cockpit and evaluation suite.
+FastAPI application for CauseCall.
+Exposes REST, SSE, WebSocket voice, MCP, and A2A interfaces for incident investigation and governed remediation.
 """
 
 from __future__ import annotations
@@ -67,11 +67,11 @@ from engine.schemas import (
 from eval.ablations import get_ablation_benchmarks
 from eval.runner import GOLDEN_SCENARIOS_TRUTH, run_all_evals
 
-logger = logging.getLogger("triagepilot.api")
+logger = logging.getLogger("causecall.api")
 configure_structured_logging()
 
 def _wire_causecall_app_state(target_app: FastAPI) -> None:
-    """Bind shared CauseCall store, sandbox client, voice deps, and voice approval callback."""
+    """Bind shared CauseCall store, sandbox client, and voice read/propose tool deps."""
     store = getattr(target_app.state, "causecall_store", None) or getattr(target_app.state, "state_store", None)
     if store is None:
         store = get_state_store()
@@ -81,49 +81,6 @@ def _wire_causecall_app_state(target_app: FastAPI) -> None:
     sandbox = getattr(target_app.state, "sandbox_client", None) or resolve_default_sandbox_client()
     target_app.state.sandbox_client = sandbox
     target_app.state.voice_tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox)
-
-    async def _voice_approval_executor(
-        *,
-        session: DemoSessionInfo,
-        proposal: Dict[str, Any],
-        confirmation_phrase: str,
-    ) -> Dict[str, Any]:
-        proposal_id = str(proposal.get("proposal_id") or "").strip()
-        if not proposal_id:
-            raise ValueError("Missing proposal_id for voice confirmation")
-        prop = store.get_proposal(session.tenant_id, proposal_id)
-        if prop is None:
-            raise ValueError(f"Proposal {proposal_id} not found for tenant")
-        cur_sandbox = getattr(target_app.state, "sandbox_client", None) or resolve_default_sandbox_client()
-        action_svc = ActionService(
-            store=store,
-            sandbox_client=cur_sandbox,
-            github_provider=getattr(target_app.state, "github_provider", None) or GitHubProvider(),
-            jira_provider=getattr(target_app.state, "jira_provider", None) or JiraProvider(),
-            event_publisher=_EVENT_BUS.publish,
-        )
-        decision_req = ProposalDecisionRequest(
-            decision="approve",
-            challenge_id=str(proposal.get("challenge_id") or prop.challenge_id),
-            expected_incident_revision=int(proposal.get("incident_revision") or prop.incident_revision),
-            expected_action_revision=int(proposal.get("action_revision") or prop.action_revision),
-            expected_hash=str(proposal.get("canonical_hash") or prop.canonical_hash),
-            client_request_id=f"voice-{uuid.uuid4().hex[:10]}",
-            confirmation_phrase=confirmation_phrase,
-        )
-        prop_out, op = action_svc.decide(
-            session=session,
-            proposal_id=proposal_id,
-            decision=decision_req,
-        )
-        if op is not None:
-            op = await action_svc.execute_operation(session.tenant_id, op.operation_id)
-        return {
-            "proposal": prop_out.model_dump(mode="json"),
-            "operation": op.model_dump(mode="json") if op is not None else None,
-        }
-
-    target_app.state.voice_approval_executor = _voice_approval_executor
 
 
 @asynccontextmanager

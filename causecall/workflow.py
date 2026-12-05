@@ -9,6 +9,7 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -1018,11 +1019,15 @@ class CauseCallWorkflow:
                 parent_investigation_id=incident.verified_report_ref,
             )
 
+        budget_cap = min(12, max(4, len(routing.specialists) * 4)) if (routing is not None and routing.specialists) else 12
+        disable_pro = bool(routing is not None and (routing.route != "complex" or routing.model == get_flash_model()))
         inv_req = InvestigationCreateRequest(
             scenario_id=scenario_id,
             text=combined_text,
             mode="live",
             human_context=human_ctx,
+            tool_budget_override=budget_cap,
+            disable_pro_escalation=disable_pro,
         )
 
         if self._investigation_runner is not None:
@@ -1030,7 +1035,7 @@ class CauseCallWorkflow:
         else:
             manager = get_manager()
             inv_id = await manager.start_investigation(inv_req, wait=True)
-            report = await manager.wait_for_report(inv_id, timeout=15.0)
+            report = await manager.wait_for_report(inv_id, timeout=120.0)
             if report is None:
                 err = manager.get_error(inv_id) or "Investigation produced no report"
                 return {"error": err}

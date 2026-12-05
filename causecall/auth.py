@@ -174,10 +174,11 @@ def create_demo_session(
     configured_code = os.getenv("CAUSECALL_REVIEWER_ACCESS_CODE", "").strip()
     supplied_code = (req.access_code or "").strip()
     valid_code = bool(configured_code) and hmac.compare_digest(supplied_code, configured_code)
+    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
 
-    # Treat visitor and reviewer uniformly when CAUSECALL_REVIEWER_ACCESS_CODE is unset;
-    # keep mode == "guest" as explicit guest_readonly.
-    if req.mode in ("reviewer", "visitor") and (not configured_code or valid_code):
+    # In local mode, visitor and reviewer share reviewer admission when no access code is set.
+    # Outside local mode (e.g., hosted Cloud Run), fail closed: require matching access code.
+    if req.mode in ("reviewer", "visitor") and ((is_local and not configured_code) or valid_code):
         role: str = "reviewer"
         scopes = [
             "incidents:read",
