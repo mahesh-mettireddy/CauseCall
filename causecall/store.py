@@ -2627,6 +2627,11 @@ def get_state_store() -> StateStore:
     with _store_lock:
         if _default_store is None:
             backend = os.getenv("STATE_BACKEND", "sqlite").strip().lower()
+            app_mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
+            if app_mode != "local" and backend != "firestore":
+                raise RuntimeError(
+                    "STATE_BACKEND=firestore is required outside local mode; silent SQLite fallback is prohibited"
+                )
             if backend == "firestore":
                 _default_store = FirestoreStateStore()
             else:

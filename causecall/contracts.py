@@ -128,7 +128,7 @@ class DemoSessionInfo(BaseModel):
     session_id: str
     tenant_id: str
     actor_id: str
-    role: Literal["reviewer", "guest_readonly"]
+    role: Literal["visitor", "reviewer", "guest_readonly"]
     scopes: list[str]
     csrf_token: str
     expires_at: str

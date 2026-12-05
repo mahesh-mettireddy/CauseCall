@@ -1473,7 +1473,11 @@ class CauseCallWorkflow:
         ).strip()
         jira_proj = (_os.getenv("JIRA_PROJECT") or "CC").strip().upper()
         req = ProposalCreateRequest(
-            action_kind=ActionKind.COMPOSITE_REMEDIATION,
+            action_kind=(
+                ActionKind.COMPOSITE_REMEDIATION
+                if getattr(session, "role", "guest_readonly") == "reviewer"
+                else ActionKind.STAGE_FIXED_ARTIFACT
+            ),
             severity=Severity(report.severity.value),
             assignee=incident.owner_assignee or "oncall-payments",
             owner_team=incident.owner_team,

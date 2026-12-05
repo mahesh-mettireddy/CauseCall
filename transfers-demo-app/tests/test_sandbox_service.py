@@ -379,3 +379,19 @@ def test_artifact_modules_fee_idempotency_sms_and_legacy_endpoint(sandbox_client
     logs_r = sandbox_client.get("/api/logs", params={"tenant_id": "tenant-logs-check", "trace_id": scoped_tx.json()["trace_id"]})
     assert logs_r.status_code == 200
     assert any("COMPLETED" in entry.get("message", "") for entry in logs_r.json().get("logs", []))
+
+
+def test_sandbox_fail_closed_without_firestore_in_live_mode_and_tenant_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.sandbox_store import check_sandbox_backend_ready, get_sandbox_state_backend
+
+    monkeypatch.setenv("SANDBOX_MODE", "live")
+    monkeypatch.setenv("SANDBOX_STATE_BACKEND", "sqlite")
+    with pytest.raises(RuntimeError, match="silent SQLite fallback is prohibited"):
+        get_sandbox_state_backend()
+    backend, ok, err = check_sandbox_backend_ready()
+    assert ok is False
+    assert err and "firestore" in err.lower()
+    monkeypatch.setenv("SANDBOX_MODE", "local")
+    assert backend == "sqlite"

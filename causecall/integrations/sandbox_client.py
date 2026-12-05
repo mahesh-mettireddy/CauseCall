@@ -253,8 +253,14 @@ class HttpSandboxClient(SandboxClient):
             return [item for item in data if isinstance(item, dict)]
         raise SandboxClientError("Sandbox logs response had unexpected structure", status_code=resp.status_code)
 
-    async def get_transaction(self, transfer_id: str) -> Optional[dict[str, Any]]:
-        resp = await self._request("GET", f"/api/sandbox/transactions/{transfer_id}")
+    async def get_transaction(
+        self,
+        transfer_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        params = {"tenant_id": tenant_id} if tenant_id else None
+        resp = await self._request("GET", f"/api/sandbox/transactions/{transfer_id}", params=params)
         if resp.status_code == 404:
             return None
         if resp.status_code != 200:

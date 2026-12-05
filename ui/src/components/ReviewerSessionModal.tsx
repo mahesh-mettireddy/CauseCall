@@ -108,7 +108,11 @@ export const ReviewerSessionModal: React.FC<ReviewerSessionModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-slate-300 font-medium">Current Role:</span>
                 <span className="font-mono text-[#818CF8] font-semibold">
-                  {session.role === 'reviewer' ? 'Active (Full Scoped)' : 'Guest (Read-Only)'}
+                  {session.role === 'reviewer'
+                    ? 'Active (Full Reviewer)'
+                    : session.role === 'visitor'
+                      ? 'Public Sandbox (Visitor)'
+                      : 'Guest (Read-Only)'}
                 </span>
               </div>
               <div className="flex items-center justify-between text-slate-300">

@@ -55,7 +55,7 @@ export interface DemoSessionInfo {
   session_id: string;
   tenant_id: string;
   actor_id: string;
-  role: 'reviewer' | 'guest_readonly';
+  role: 'visitor' | 'reviewer' | 'guest_readonly';
   scopes: string[];
   csrf_token: string;
   expires_at: string;

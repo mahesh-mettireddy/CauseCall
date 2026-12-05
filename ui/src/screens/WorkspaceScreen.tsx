@@ -332,7 +332,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const canMutate = session?.role === 'reviewer';
+  const isReviewer = session?.role === 'reviewer';
+  const canMutate = session?.role === 'reviewer' || session?.role === 'visitor';
 
   const loadRecentIncidents = useCallback(async () => {
     setLoadingList(true);
@@ -820,12 +821,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     setTurnError(null);
     try {
       await createProposal(incident.incident_id, {
-        action_kind: 'composite_remediation',
+        action_kind: isReviewer ? 'composite_remediation' : 'stage_fixed_artifact',
         severity: incident.severity,
         assignee: incident.owner_assignee || 'oncall-sre',
         owner_team: incident.owner_team || 'team-payments',
         title: `Remediate ${incident.title}`.slice(0, 180),
-        description: `Create GitHub issue, Jira ticket, remediation PR, and stage fixed artifact for ${incident.incident_id}.`,
+        description: isReviewer
+          ? `Create GitHub issue, Jira ticket, remediation PR, and stage fixed artifact for ${incident.incident_id}.`
+          : `Stage reviewed fixed sandbox artifact and run verification for ${incident.incident_id}.`,
         target_repo: defaultTargetRepo,
         target_jira_project: defaultJiraProject,
         fixed_artifact_id: 'fixed',

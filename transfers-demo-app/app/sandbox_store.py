@@ -207,8 +207,32 @@ def _state_scope(tenant_id: Optional[str]) -> str:
 
 
 def get_sandbox_state_backend() -> str:
-    """Return configured sandbox state backend ('sqlite' default, extensible to 'firestore')."""
-    return os.environ.get("SANDBOX_STATE_BACKEND", "sqlite").strip().lower() or "sqlite"
+    """Return configured sandbox state backend ('sqlite' local default, 'firestore' hosted)."""
+    backend = os.environ.get("SANDBOX_STATE_BACKEND", "sqlite").strip().lower() or "sqlite"
+    sandbox_mode = os.environ.get("SANDBOX_MODE", os.environ.get("CAUSECALL_MODE", "local")).strip().lower()
+    if sandbox_mode != "local" and backend != "firestore":
+        raise RuntimeError(
+            "SANDBOX_STATE_BACKEND=firestore is required outside local mode; silent SQLite fallback is prohibited"
+        )
+    return backend
+
+
+def check_sandbox_backend_ready() -> tuple[str, bool, Optional[str]]:
+    """Verify configured sandbox state backend without silent fallback."""
+    try:
+        backend = get_sandbox_state_backend()
+        if backend == "firestore":
+            db = _get_firestore_db()
+            list(db.collection("sandbox_state").limit(1).stream())
+            return backend, True, None
+        conn = _connect_sqlite(get_sqlite_path())
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        return backend, True, None
+    except Exception as exc:
+        return os.environ.get("SANDBOX_STATE_BACKEND", "sqlite").strip().lower() or "sqlite", False, str(exc)[:200]
 
 
 _FIRESTORE_DB: Any = None
@@ -571,9 +595,11 @@ def append_sandbox_log(
     """Append a structured, PII-redacted JSONL log record."""
     target_logs = logs_path or get_logs_path()
     redacted_msg = redact_sensitive_text(message, extra_secrets=extra_secrets)
+    now_dt = datetime.now(timezone.utc)
     entry: dict[str, Any] = {
         "log_id": f"LOG-SBX-{uuid.uuid4().hex[:8].upper()}",
-        "ts": _utc_now_iso(),
+        "ts": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_epoch_ms": int(now_dt.timestamp() * 1000),
         "service": service,
         "level": level.upper(),
         "trace_id": trace_id,
@@ -594,11 +620,42 @@ def append_sandbox_log(
             else:
                 entry[k] = v
 
+    if logs_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        db.collection("sandbox_logs").document(entry["log_id"]).set(entry)
+        return entry
+
     with _STORE_LOCK:
         target_logs.parent.mkdir(parents=True, exist_ok=True)
         with target_logs.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=True) + "\n")
     return entry
+
+
+def _matches_log_filters(
+    item: dict[str, Any],
+    *,
+    tenant_id: Optional[str],
+    trace_id: Optional[str],
+    level: Optional[str],
+) -> bool:
+    if tenant_id and item.get("tenant_id") != tenant_id:
+        return False
+    if trace_id:
+        clean_trace = trace_id.replace("trace-", "")
+        item_trace = str(item.get("trace_id", ""))
+        item_txn = str(item.get("transfer_id", ""))
+        item_msg = str(item.get("message", ""))
+        if (
+            item_trace != trace_id
+            and clean_trace not in item_trace
+            and clean_trace not in item_txn
+            and clean_trace not in item_msg
+        ):
+            return False
+    if level and str(item.get("level", "")).upper() != level.strip().upper():
+        return False
+    return True
 
 
 def query_sandbox_logs(
@@ -609,7 +666,25 @@ def query_sandbox_logs(
     limit: int = 50,
     logs_path: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Read structured JSONL logs newest-first with optional tenant, trace_id, and level filters."""
+    """Read structured logs newest-first from Firestore or JSONL with tenant/trace/level filters."""
+    capped = max(1, min(limit, 500))
+    if logs_path is None and get_sandbox_state_backend() == "firestore":
+        from google.cloud import firestore  # type: ignore[import]
+
+        db = _get_firestore_db()
+        col = db.collection("sandbox_logs")
+        if tenant_id:
+            docs = col.where("tenant_id", "==", tenant_id).limit(300).stream()
+        else:
+            docs = col.order_by("created_epoch_ms", direction=firestore.Query.DESCENDING).limit(300).stream()
+        items = [d.to_dict() for d in docs if isinstance(d.to_dict(), dict)]
+        items.sort(key=lambda e: (int(e.get("created_epoch_ms") or 0), str(e.get("ts") or "")), reverse=True)
+        filtered = [
+            it for it in items
+            if _matches_log_filters(it, tenant_id=tenant_id, trace_id=trace_id, level=level)
+        ]
+        return filtered[:capped]
+
     target_logs = logs_path or get_logs_path()
     if not target_logs.exists():
         return []
@@ -626,24 +701,10 @@ def query_sandbox_logs(
             item = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if tenant_id and item.get("tenant_id") != tenant_id:
-            continue
-        if trace_id:
-            clean_trace = trace_id.replace("trace-", "")
-            item_trace = str(item.get("trace_id", ""))
-            item_txn = str(item.get("transfer_id", ""))
-            item_msg = str(item.get("message", ""))
-            if (
-                item_trace != trace_id
-                and clean_trace not in item_trace
-                and clean_trace not in item_txn
-                and clean_trace not in item_msg
-            ):
-                continue
-        if level and str(item.get("level", "")).upper() != level.strip().upper():
+        if not _matches_log_filters(item, tenant_id=tenant_id, trace_id=trace_id, level=level):
             continue
         parsed.append(item)
-        if len(parsed) >= max(1, min(limit, 500)):
+        if len(parsed) >= capped:
             break
     return parsed
 
@@ -685,17 +746,35 @@ def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:
 def get_sandbox_transaction(
     transfer_id: str,
     *,
+    tenant_id: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> Optional[dict[str, Any]]:
-    """Fetch a masked persisted transfer record by transfer_id from SQLite."""
+    """Fetch a masked persisted transfer record by transfer_id from Firestore or SQLite."""
+    if db_path is None and get_sandbox_state_backend() == "firestore":
+        db = _get_firestore_db()
+        snap = db.collection("sandbox_transfers").document(transfer_id.strip().upper()).get()
+        if not snap.exists:
+            return None
+        rec = dict(snap.to_dict() or {})
+        if tenant_id and str(rec.get("tenant_id") or "") != tenant_id:
+            return None
+        rec.setdefault("type", str(rec.get("transfer_type", "same_day")).upper())
+        return rec
+
     target_db = db_path or get_sqlite_path()
     with _STORE_LOCK:
         conn = _connect_sqlite(target_db)
         try:
-            row = conn.execute(
-                "SELECT * FROM transfers WHERE UPPER(transfer_id) = UPPER(?)",
-                (transfer_id,),
-            ).fetchone()
+            if tenant_id:
+                row = conn.execute(
+                    "SELECT * FROM transfers WHERE UPPER(transfer_id) = UPPER(?) AND tenant_id = ?",
+                    (transfer_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM transfers WHERE UPPER(transfer_id) = UPPER(?)",
+                    (transfer_id,),
+                ).fetchone()
             return _row_to_record(row) if row else None
         finally:
             conn.close()
@@ -799,30 +878,60 @@ def execute_sandbox_transaction(
         if extracted_key and scoped_idem_key:
             existing_keys: set[str] = set()
             if persist:
-                with _STORE_LOCK:
-                    conn = _connect_sqlite(target_db)
-                    try:
-                        conn.execute("BEGIN IMMEDIATE;")
-                        row = conn.execute(
-                            "SELECT transfer_id FROM idempotency_keys WHERE idempotency_key = ?",
-                            (scoped_idem_key,),
-                        ).fetchone()
-                        if row is not None:
-                            existing_keys.add(extracted_key)
+                if db_path is None and get_sandbox_state_backend() == "firestore":
+                    from google.cloud import firestore  # type: ignore[import]
+
+                    db = _get_firestore_db()
+                    idem_doc_id = hashlib.sha256(scoped_idem_key.encode("utf-8")).hexdigest()
+                    idem_ref = db.collection("sandbox_idempotency").document(idem_doc_id)
+
+                    @firestore.transactional
+                    def _reserve_idem(txn: Any) -> bool:
+                        snap = idem_ref.get(transaction=txn)
+                        if snap.exists:
+                            return False
+                        txn.set(
+                            idem_ref,
+                            {
+                                "idempotency_key": scoped_idem_key,
+                                "tenant_id": _state_scope(req.tenant_id),
+                                "transfer_id": transfer_id,
+                                "trace_id": trace_id,
+                                "status": "RESERVED",
+                                "created_at": now_iso,
+                            },
+                        )
+                        return True
+
+                    if _reserve_idem(db.transaction()):
+                        reserved_key = True
+                    else:
+                        existing_keys.add(extracted_key)
+                else:
+                    with _STORE_LOCK:
+                        conn = _connect_sqlite(target_db)
+                        try:
+                            conn.execute("BEGIN IMMEDIATE;")
+                            row = conn.execute(
+                                "SELECT transfer_id FROM idempotency_keys WHERE idempotency_key = ?",
+                                (scoped_idem_key,),
+                            ).fetchone()
+                            if row is not None:
+                                existing_keys.add(extracted_key)
+                                conn.execute("ROLLBACK;")
+                            else:
+                                conn.execute(
+                                    "INSERT INTO idempotency_keys(idempotency_key, transfer_id, trace_id, status, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (scoped_idem_key, transfer_id, trace_id, "RESERVED", now_iso),
+                                )
+                                conn.execute("COMMIT;")
+                                reserved_key = True
+                        except Exception:
                             conn.execute("ROLLBACK;")
-                        else:
-                            conn.execute(
-                                "INSERT INTO idempotency_keys(idempotency_key, transfer_id, trace_id, status, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (scoped_idem_key, transfer_id, trace_id, "RESERVED", now_iso),
-                            )
-                            conn.execute("COMMIT;")
-                            reserved_key = True
-                    except Exception:
-                        conn.execute("ROLLBACK;")
-                        raise
-                    finally:
-                        conn.close()
+                            raise
+                        finally:
+                            conn.close()
             idem_mod.check_idempotency_key(
                 headers,
                 key=req.idempotency_key,
@@ -955,61 +1064,102 @@ def execute_sandbox_transaction(
 
     if persist:
         fee_inr = round(result.fee_minor / 100.0, 2)
-        with _STORE_LOCK:
-            conn = _connect_sqlite(target_db)
-            try:
-                conn.execute("BEGIN IMMEDIATE;")
-                conn.execute(
-                    """
-                    INSERT INTO transfers(
-                        transfer_id, trace_id, tenant_id, idempotency_key,
-                        amount_minor, fee_minor, amount, fee, currency,
-                        transfer_type, tier, status, http_status, ok,
-                        artifact_id, runtime_sha, evaluated_clock_utc, evaluated_clock_ist,
-                        masked_account, error_code, error_message, culprit_file, culprit_line,
-                        log_ids_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        result.transfer_id,
-                        result.trace_id,
-                        req.tenant_id,
-                        extracted_key if not is_duplicate_error else None,
-                        result.amount_minor,
-                        result.fee_minor,
-                        amount_inr,
-                        fee_inr,
-                        result.currency,
-                        result.transfer_type,
-                        result.tier,
-                        result.status,
-                        result.http_status,
-                        1 if result.ok else 0,
-                        result.artifact_id,
-                        result.runtime_sha,
-                        result.evaluated_clock_utc,
-                        result.evaluated_clock_ist,
-                        "[ACCT_REDACTED]",
-                        result.error_code,
-                        result.error_message,
-                        result.culprit_file,
-                        result.culprit_line,
-                        json.dumps(result.log_ids),
-                        now_iso,
-                        now_iso,
-                    ),
+        if db_path is None and get_sandbox_state_backend() == "firestore":
+            db = _get_firestore_db()
+            rec_doc = {
+                "transfer_id": result.transfer_id,
+                "trace_id": result.trace_id,
+                "tenant_id": req.tenant_id,
+                "idempotency_key": extracted_key if not is_duplicate_error else None,
+                "amount_minor": int(result.amount_minor),
+                "fee_minor": int(result.fee_minor),
+                "amount": float(amount_inr),
+                "fee": float(fee_inr),
+                "currency": result.currency,
+                "transfer_type": result.transfer_type,
+                "type": result.transfer_type.upper(),
+                "tier": result.tier,
+                "status": result.status,
+                "http_status": int(result.http_status),
+                "ok": bool(result.ok),
+                "artifact_id": result.artifact_id,
+                "runtime_sha": result.runtime_sha,
+                "evaluated_clock_utc": result.evaluated_clock_utc,
+                "evaluated_clock_ist": result.evaluated_clock_ist,
+                "masked_account": "[ACCT_REDACTED]",
+                "sender_account": "[ACCT_REDACTED]",
+                "beneficiary_account": "[ACCT_REDACTED]",
+                "error_code": result.error_code,
+                "error_message": result.error_message,
+                "culprit_file": result.culprit_file,
+                "culprit_line": result.culprit_line,
+                "log_ids": list(result.log_ids),
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            db.collection("sandbox_transfers").document(result.transfer_id).set(rec_doc)
+            if reserved_key and scoped_idem_key:
+                idem_doc_id = hashlib.sha256(scoped_idem_key.encode("utf-8")).hexdigest()
+                db.collection("sandbox_idempotency").document(idem_doc_id).set(
+                    {"status": result.status, "updated_at": now_iso},
+                    merge=True,
                 )
-                if reserved_key and scoped_idem_key:
+        else:
+            with _STORE_LOCK:
+                conn = _connect_sqlite(target_db)
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
                     conn.execute(
-                        "UPDATE idempotency_keys SET status = ? WHERE idempotency_key = ?",
-                        (result.status, scoped_idem_key),
+                        """
+                        INSERT INTO transfers(
+                            transfer_id, trace_id, tenant_id, idempotency_key,
+                            amount_minor, fee_minor, amount, fee, currency,
+                            transfer_type, tier, status, http_status, ok,
+                            artifact_id, runtime_sha, evaluated_clock_utc, evaluated_clock_ist,
+                            masked_account, error_code, error_message, culprit_file, culprit_line,
+                            log_ids_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            result.transfer_id,
+                            result.trace_id,
+                            req.tenant_id,
+                            extracted_key if not is_duplicate_error else None,
+                            result.amount_minor,
+                            result.fee_minor,
+                            amount_inr,
+                            fee_inr,
+                            result.currency,
+                            result.transfer_type,
+                            result.tier,
+                            result.status,
+                            result.http_status,
+                            1 if result.ok else 0,
+                            result.artifact_id,
+                            result.runtime_sha,
+                            result.evaluated_clock_utc,
+                            result.evaluated_clock_ist,
+                            "[ACCT_REDACTED]",
+                            result.error_code,
+                            result.error_message,
+                            result.culprit_file,
+                            result.culprit_line,
+                            json.dumps(result.log_ids),
+                            now_iso,
+                            now_iso,
+                        ),
                     )
-                conn.execute("COMMIT;")
-            except Exception:
-                conn.execute("ROLLBACK;")
-                raise
-            finally:
-                conn.close()
+                    if reserved_key and scoped_idem_key:
+                        conn.execute(
+                            "UPDATE idempotency_keys SET status = ? WHERE idempotency_key = ?",
+                            (result.status, scoped_idem_key),
+                        )
+                    conn.execute("COMMIT;")
+                except Exception:
+                    conn.execute("ROLLBACK;")
+                    raise
+                finally:
+                    conn.close()
 
     return result
 
@@ -1038,6 +1188,8 @@ def run_sandbox_regression(
         ):
             env.pop(noisy_var, None)
         env["SANDBOX_REGRESSION_SUBPROCESS"] = "1"
+        env["SANDBOX_MODE"] = "local"
+        env["SANDBOX_STATE_BACKEND"] = "sqlite"
         env["PYTHONPATH"] = str(_SERVICE_ROOT)
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", str(test_file)],
@@ -1079,7 +1231,10 @@ def run_sandbox_regression(
         db_path=target_db,
         logs_path=logs_path,
     )
-    ledger_record = get_sandbox_transaction(after_res.transfer_id, db_path=target_db) or after_res.model_dump()
+    ledger_record = (
+        get_sandbox_transaction(after_res.transfer_id, tenant_id=req.baseline_input.tenant_id, db_path=target_db)
+        or after_res.model_dump()
+    )
 
     same_input_verified = False
     before_fee_anomaly = (

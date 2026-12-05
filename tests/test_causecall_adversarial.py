@@ -730,3 +730,108 @@ async def test_eval_budget_no_fallback_multiplication_and_specialist_short_circu
     # 5. ADK & Pi modules are retired
     assert importlib.util.find_spec("engine.adk_orchestration") is None
     assert importlib.util.find_spec("engine.pi_harness") is None
+
+
+@pytest.mark.asyncio
+async def test_public_visitor_isolation_and_fail_closed_hosted_firestore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from causecall.action_service import ActionGateError, ActionService
+    from causecall.auth import create_demo_session
+    from causecall.contracts import (
+        ActionKind,
+        DemoSessionCreateRequest,
+        IncidentRecord,
+        IncidentStatus,
+        ProposalCreateRequest,
+        ProposalDecisionRequest,
+    )
+    from causecall.integrations.providers import GitHubProvider, JiraProvider
+    from causecall.store import SQLiteStateStore, get_state_store, set_state_store
+
+    store = SQLiteStateStore(tmp_path / "visitor_iso.db")
+    try:
+        # 1. Hosted live mode with reviewer access code set MUST still issue isolated 'visitor' session cleanly
+        monkeypatch.setenv("CAUSECALL_MODE", "live")
+        monkeypatch.setenv("CAUSECALL_REVIEWER_ACCESS_CODE", "prod-secret-code")
+        monkeypatch.setenv("CAUSECALL_SESSION_SECRET", "unit-test-hmac-secret-32-bytes-ok")
+        v1, _ = create_demo_session(DemoSessionCreateRequest(mode="visitor", reviewer_label="pub1"), store)
+        v2, _ = create_demo_session(DemoSessionCreateRequest(mode="visitor", reviewer_label="pub2"), store)
+        assert v1.role == "visitor"
+        assert v2.role == "visitor"
+        assert v1.tenant_id != v2.tenant_id
+        assert v1.quota_turns_remaining > 0
+
+        inc = IncidentRecord(
+            incident_id="INC-VIS-1",
+            tenant_id=v1.tenant_id,
+            actor_id=v1.actor_id,
+            trace_id="trace-vis-1",
+            bad_sha="0" * 40,
+            status=IncidentStatus.ROOT_CAUSE_VERIFIED,
+            revision=1,
+            severity=Severity.P1,
+            title="Cutoff bug",
+            description="Cutoff window closed early",
+            signature="cutoff:vis",
+            culprit_files=["app/transfers/cutoff.py"],
+            verified_report_ref="REP-VIS-1",
+            detected_at="2026-12-05T00:00:00Z",
+            updated_at="2026-12-05T00:00:00Z",
+        )
+        store.create_incident(inc)
+
+        svc = ActionService(
+            store=store,
+            github_provider=GitHubProvider(),
+            jira_provider=JiraProvider(),
+        )
+        # Visitor CAN propose isolated sandbox staging
+        prop = svc.propose(
+            session=v1,
+            incident_id=inc.incident_id,
+            req=ProposalCreateRequest(
+                action_kind=ActionKind.STAGE_FIXED_ARTIFACT,
+                severity=Severity.P1,
+                assignee="oncall",
+                title="Stage cutoff fix",
+                description="Stage isolated sandbox fix",
+                target_repo="mahesh-mettireddy/causecall",
+                target_jira_project="CC",
+                expected_incident_revision=inc.revision,
+            ),
+        )
+        assert prop.status == "pending"
+
+        # Visitor CANNOT propose external GitHub/Jira mutations (403)
+        inc_latest = store.get_incident(v1.tenant_id, inc.incident_id)
+        assert inc_latest is not None
+        with pytest.raises(ActionGateError) as ext_exc:
+            svc.propose(
+                session=v1,
+                incident_id=inc.incident_id,
+                req=ProposalCreateRequest(
+                    action_kind=ActionKind.CREATE_GITHUB_ISSUE,
+                    severity=Severity.P1,
+                    assignee="oncall",
+                    title="External write",
+                    description="Should fail for visitor",
+                    target_repo="mahesh-mettireddy/causecall",
+                    target_jira_project="CC",
+                    expected_incident_revision=inc_latest.revision,
+                ),
+            )
+        assert ext_exc.value.status_code == 403
+
+        # 2. Hosted mode MUST NOT silently fall back to SQLite
+        prev_store = store
+        set_state_store(None)
+        monkeypatch.setenv("STATE_BACKEND", "sqlite")
+        monkeypatch.setenv("CAUSECALL_MODE", "live")
+        try:
+            with pytest.raises(RuntimeError, match="silent SQLite fallback is prohibited"):
+                get_state_store()
+        finally:
+            set_state_store(prev_store)
+    finally:
+        store.close()

@@ -176,10 +176,26 @@ def create_demo_session(
     valid_code = bool(configured_code) and hmac.compare_digest(supplied_code, configured_code)
     is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
 
-    # In local mode, visitor and reviewer share reviewer admission when no access code is set.
-    # Outside local mode (e.g., hosted Cloud Run), fail closed: require matching access code.
-    if req.mode in ("reviewer", "visitor") and ((is_local and not configured_code) or valid_code):
+    # Public sandbox mode ("visitor") always receives an isolated synthetic tenant with bounded
+    # quotas and sandbox-only mutation rights, without requiring a reviewer access code.
+    # Privileged "reviewer" mode requires valid CAUSECALL_REVIEWER_ACCESS_CODE outside local mode.
+    if req.mode == "reviewer" and ((is_local and not configured_code) or valid_code):
         role: str = "reviewer"
+        scopes = [
+            "incidents:read",
+            "incidents:write",
+            "sandbox:read",
+            "sandbox:write",
+            "proposals:create",
+            "proposals:decide",
+            "operations:read",
+            "verify:run",
+            "mcp:call",
+            "voice:live",
+            "external:write",
+        ]
+    elif req.mode == "visitor":
+        role = "visitor"
         scopes = [
             "incidents:read",
             "incidents:write",
@@ -199,8 +215,9 @@ def create_demo_session(
     ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "600")))
     idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
     effective_idle = min(ttl_seconds, idle_seconds)
-    turns_quota = max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40"))) if role == "reviewer" else 0
-    voice_quota = max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "600"))) if role == "reviewer" else 0
+    is_interactive = role in ("reviewer", "visitor")
+    turns_quota = max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40"))) if is_interactive else 0
+    voice_quota = max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "600"))) if is_interactive else 0
     tool_calls_limit = max(1, int(os.getenv("CAUSECALL_MAX_TOOL_CALLS", "30")))
     verification_reserved = max(0, min(tool_calls_limit, int(os.getenv("CAUSECALL_VERIFICATION_CALLS_RESERVED", "5"))))
     argon_limit = max(0, int(os.getenv("CAUSECALL_MAX_ARGON_CALLS", "2")))
@@ -327,13 +344,22 @@ def authenticate_request(
         if not csrf_header or not hmac.compare_digest(csrf_header.strip(), session.csrf_token):
             raise HTTPException(status_code=403, detail="Missing or invalid CSRF token")
 
-    if require_reviewer and session.role != "reviewer":
+    if require_reviewer and session.role not in ("reviewer", "visitor"):
         raise HTTPException(
             status_code=403,
-            detail="Reviewer privileges required; guest_readonly sessions cannot mutate state",
+            detail="Interactive Visitor or Reviewer session required; guest_readonly sessions cannot mutate state",
         )
 
     return session
+
+
+def require_external_reviewer(session: DemoSessionInfo) -> None:
+    """Enforce privileged reviewer role for external GitHub/Jira write operations."""
+    if session.role != "reviewer":
+        raise HTTPException(
+            status_code=403,
+            detail="Reviewer privileges required for external GitHub/Jira mutations",
+        )
 
 
 def authenticate_optional(request: Request, store: StateStore) -> Optional[DemoSessionInfo]:

@@ -1,11 +1,18 @@
 FROM python:3.11-slim
 
+ARG SANDBOX_GIT_SHA=unknown
+
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8081 \
+    CAUSECALL_GIT_SHA=${SANDBOX_GIT_SHA} \
     SANDBOX_DEFAULT_ARTIFACT=bad \
     SANDBOX_SQLITE_PATH=/app/data/sandbox_ledger.db \
     SANDBOX_LOGS_PATH=/app/data/sandbox_logs.jsonl
+
+LABEL org.opencontainers.image.title="CauseCall Sandbox" \
+      org.opencontainers.image.description="Isolated Transfers Sandbox Microservice for CauseCall" \
+      org.opencontainers.image.revision="${SANDBOX_GIT_SHA}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \

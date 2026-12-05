@@ -1,0 +1,39 @@
+# Cloud Build configuration for CauseCall's two-container Artifact Registry release.
+# Builds both the main CauseCall application image and the private transfers sandbox image
+# remotely, tagging with immutable source Git SHA.
+substitutions:
+  _REGION: asia-south1
+  _ARTIFACT_REPO: causecall
+  _GIT_SHA: dev
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-main
+    args:
+      - build
+      - --build-arg
+      - CAUSECALL_GIT_SHA=${_GIT_SHA}
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:${_GIT_SHA}
+      - -f
+      - Dockerfile
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-sandbox
+    args:
+      - build
+      - --build-arg
+      - SANDBOX_GIT_SHA=${_GIT_SHA}
+      - -t
+      - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:${_GIT_SHA}
+      - -f
+      - transfers-demo-app/Dockerfile
+      - transfers-demo-app
+
+images:
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall:${_GIT_SHA}
+  - ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_ARTIFACT_REPO}/causecall-sandbox:${_GIT_SHA}

@@ -267,6 +267,13 @@ class ActionService:
         turn_id: Optional[str] = None,
     ) -> ProposalRecord:
         """Create a canonical, challenge-bound, TTL-bounded action proposal (never executes)."""
+        if session.role not in ("reviewer", "visitor"):
+            raise ActionGateError(403, "Guest read-only sessions cannot propose mutating actions")
+        if session.role != "reviewer" and req.action_kind != ActionKind.STAGE_FIXED_ARTIFACT:
+            raise ActionGateError(
+                403,
+                "External GitHub/Jira mutations require reviewer privileges; visitor sessions may stage isolated sandbox fixes only.",
+            )
         incident = self._store.get_incident(session.tenant_id, incident_id)
         if incident is None:
             raise StoreNotFoundError(f"Incident {incident_id} not found")

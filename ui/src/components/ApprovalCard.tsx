@@ -84,7 +84,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     setError(null);
   }, [proposal?.proposal_id, proposal?.action_revision]);
 
-  const isGuest = session?.role !== 'reviewer';
+  const isGuest = session?.role !== 'reviewer' && session?.role !== 'visitor';
   const isExpired = proposal ? Date.parse(proposal.expires_at) <= Date.now() : false;
   const isPending = proposal?.status === 'pending' && !isExpired;
   const latestVerification = verifications.length > 0 ? verifications[verifications.length - 1] : null;

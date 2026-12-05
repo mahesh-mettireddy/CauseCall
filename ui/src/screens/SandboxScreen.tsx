@@ -88,12 +88,12 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [resetModalOpen]);
 
-  const isGuest = session?.role !== 'reviewer';
+  const isGuest = session?.role !== 'reviewer' && session?.role !== 'visitor';
 
   const handleExecute = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isGuest) {
-      setError('Guest read-only sessions cannot execute sandbox transfers. Start a Reviewer session.');
+      setError('Guest read-only sessions cannot execute sandbox transfers. Start a Visitor or Reviewer session.');
       return;
     }
     setExecuting(true);
