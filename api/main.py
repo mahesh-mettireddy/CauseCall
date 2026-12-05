@@ -64,8 +64,6 @@ from engine.schemas import (
     InvestigationCreateRequest,
     ReportOutput,
 )
-from eval.ablations import get_ablation_benchmarks
-from eval.runner import GOLDEN_SCENARIOS_TRUTH, run_all_evals
 
 logger = logging.getLogger("causecall.api")
 configure_structured_logging()
@@ -601,6 +599,13 @@ async def get_system_profile() -> Dict[str, Any]:
 @app.get("/api/eval/results")
 async def get_eval_results() -> Dict[str, Any]:
     """Return comparative A/B/C ablation benchmarks."""
+    try:
+        from eval.ablations import get_ablation_benchmarks
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation modules are excluded from production runtime images.",
+        ) from exc
     return get_ablation_benchmarks()
 
 
@@ -612,6 +617,13 @@ async def run_evaluation_suite(
 ) -> Dict[str, Any]:
     """Execute a freshly identified live or replay evaluation run."""
     _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
+    try:
+        from eval.runner import run_all_evals
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation modules are excluded from production runtime images.",
+        ) from exc
     results = await run_all_evals(execution_mode=execution_mode)
     return results
 

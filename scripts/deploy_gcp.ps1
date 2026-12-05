@@ -302,7 +302,17 @@ foreach ($entry in $SecretMap) {
 
 # 9. Deploy private causecall-sandbox
 Write-Host "[*] Deploying private sandbox service '$SandboxServiceName'..." -ForegroundColor Yellow
-$SandboxEnv = "^@^SANDBOX_MODE=live@SANDBOX_STATE_BACKEND=firestore@FIRESTORE_PROJECT=$ProjectId@GOOGLE_CLOUD_PROJECT=$ProjectId@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=$GitSha"
+$SandboxEnvFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+$SandboxEnvMap = [ordered]@{
+    SANDBOX_MODE             = "live"
+    SANDBOX_STATE_BACKEND    = "firestore"
+    FIRESTORE_PROJECT        = $ProjectId
+    GOOGLE_CLOUD_PROJECT     = $ProjectId
+    SANDBOX_DEFAULT_ARTIFACT = "bad"
+    CAUSECALL_GIT_SHA        = $GitSha
+}
+($SandboxEnvMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $SandboxEnvFile -Encoding UTF8
+
 $SandboxDeployArgs = @(
     "run", "deploy", $SandboxServiceName,
     "--image=$SandboxImage",
@@ -319,12 +329,16 @@ $SandboxDeployArgs = @(
     "--max-instances=1",
     "--service-account=$SandboxServiceAccount",
     "--labels=app=causecall,component=sandbox,git-sha=$ShortSha",
-    "--set-env-vars=$SandboxEnv"
+    "--env-vars-file=$SandboxEnvFile"
 )
 if ($SandboxSecrets.Count -gt 0) {
     $SandboxDeployArgs += "--set-secrets=$($SandboxSecrets -join ',')"
 }
-Invoke-Gcloud $SandboxDeployArgs | Out-Null
+try {
+    Invoke-Gcloud $SandboxDeployArgs | Out-Null
+} finally {
+    Remove-Item -Path $SandboxEnvFile -Force -ErrorAction SilentlyContinue
+}
 
 $SandboxUrl = if ($DryRun) {
     "https://${SandboxServiceName}-dryrun.a.run.app"
@@ -346,36 +360,37 @@ Invoke-Gcloud @(
 # 11. Deploy main CauseCall service (restricted IAM by default unless -AllowUnauthenticated is explicitly passed)
 $IngressFlag = if ($AllowUnauthenticated) { "--allow-unauthenticated" } else { "--no-allow-unauthenticated" }
 Write-Host "[*] Deploying '$MainServiceName' ($IngressFlag)..." -ForegroundColor Yellow
-$MainEnvList = @(
-    "CAUSECALL_MODE=live",
-    "CAUSECALL_EXECUTION_MODE=live",
-    "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
-    "CAUSECALL_ALLOW_PAID_EVAL=false",
-    "CAUSECALL_MAX_EVAL_MODEL_CALLS=0",
-    "STATE_BACKEND=firestore",
-    "GOOGLE_GENAI_USE_VERTEXAI=true",
-    "GOOGLE_CLOUD_PROJECT=$ProjectId",
-    "FIRESTORE_PROJECT=$ProjectId",
-    "GOOGLE_CLOUD_LOCATION=$CloudLocation",
-    "GEMINI_LIVE_LOCATION=$LiveLocation",
-    "GEMINI_TEXT_MODEL=$TextModel",
-    "GEMINI_PRO_MODEL=$ProModel",
-    "GEMINI_LIVE_MODEL=$LiveModel",
-    "CAUSECALL_EVIDENCE_BUCKET=$EvidenceBucket",
-    "SANDBOX_URL=$SandboxUrl",
-    "SANDBOX_AUDIENCE=$SandboxUrl",
-    "SANDBOX_DEFAULT_ARTIFACT=bad",
-    "CAUSECALL_GIT_SHA=$GitSha",
-    "GITHUB_REPO=$GitHubRepo",
-    "DEMO_QUOTA_TURNS=40",
-    "DEMO_QUOTA_VOICE_SECONDS=600"
-)
-if ($GitHubSandboxRepo) { $MainEnvList += "GITHUB_SANDBOX_REPO=$GitHubSandboxRepo" }
-if ($JiraBaseUrl) { $MainEnvList += "JIRA_BASE_URL=$JiraBaseUrl" }
-if ($JiraProject) { $MainEnvList += "JIRA_PROJECT=$JiraProject" }
-if ($JiraEmail) { $MainEnvList += "JIRA_EMAIL=$JiraEmail" }
+$MainEnvFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+$MainEnvMap = [ordered]@{
+    CAUSECALL_MODE                      = "live"
+    CAUSECALL_EXECUTION_MODE            = "live"
+    CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES  = "false"
+    CAUSECALL_ALLOW_PAID_EVAL           = "false"
+    CAUSECALL_MAX_EVAL_MODEL_CALLS      = "0"
+    STATE_BACKEND                       = "firestore"
+    GOOGLE_GENAI_USE_VERTEXAI           = "true"
+    GOOGLE_CLOUD_PROJECT                = $ProjectId
+    FIRESTORE_PROJECT                   = $ProjectId
+    GOOGLE_CLOUD_LOCATION               = $CloudLocation
+    GEMINI_LIVE_LOCATION                = $LiveLocation
+    GEMINI_TEXT_MODEL                   = $TextModel
+    GEMINI_PRO_MODEL                    = $ProModel
+    GEMINI_LIVE_MODEL                   = $LiveModel
+    CAUSECALL_EVIDENCE_BUCKET           = $EvidenceBucket
+    SANDBOX_URL                         = $SandboxUrl
+    SANDBOX_AUDIENCE                    = $SandboxUrl
+    SANDBOX_DEFAULT_ARTIFACT            = "bad"
+    CAUSECALL_GIT_SHA                   = $GitSha
+    GITHUB_REPO                         = $GitHubRepo
+    DEMO_QUOTA_TURNS                    = "40"
+    DEMO_QUOTA_VOICE_SECONDS            = "600"
+}
+if ($GitHubSandboxRepo) { $MainEnvMap["GITHUB_SANDBOX_REPO"] = $GitHubSandboxRepo }
+if ($JiraBaseUrl) { $MainEnvMap["JIRA_BASE_URL"] = $JiraBaseUrl }
+if ($JiraProject) { $MainEnvMap["JIRA_PROJECT"] = $JiraProject }
+if ($JiraEmail) { $MainEnvMap["JIRA_EMAIL"] = $JiraEmail }
+($MainEnvMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $MainEnvFile -Encoding UTF8
 
-$MainEnvArg = "^@^" + ($MainEnvList -join "@")
 $MainDeployArgs = @(
     "run", "deploy", $MainServiceName,
     "--image=$MainImage",
@@ -393,12 +408,16 @@ $MainDeployArgs = @(
     "--session-affinity",
     "--service-account=$MainServiceAccount",
     "--labels=app=causecall,component=main,git-sha=$ShortSha",
-    "--set-env-vars=$MainEnvArg"
+    "--env-vars-file=$MainEnvFile"
 )
 if ($MainSecrets.Count -gt 0) {
     $MainDeployArgs += "--set-secrets=$($MainSecrets -join ',')"
 }
-Invoke-Gcloud $MainDeployArgs | Out-Null
+try {
+    Invoke-Gcloud $MainDeployArgs | Out-Null
+} finally {
+    Remove-Item -Path $MainEnvFile -Force -ErrorAction SilentlyContinue
+}
 
 if (-not $AllowUnauthenticated -and -not [string]::IsNullOrWhiteSpace($AuthorizedInvokerMember)) {
     Invoke-Gcloud @(
@@ -432,7 +451,12 @@ if (-not $DryRun) {
     ) | Out-Null
     $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
     Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
-    Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
+    if ($AllowUnauthenticated) {
+        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
+    } else {
+        $IdToken = Invoke-Gcloud @("auth", "print-identity-token")
+        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -Headers @{ Authorization = "Bearer $IdToken" } -TimeoutSec 15 | Out-Null
+    }
 }
 
 $RollbackMainRev = if ($PrevMainRev) { $PrevMainRev } else { $NewMainRev }
