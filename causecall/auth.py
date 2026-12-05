@@ -225,11 +225,13 @@ def create_demo_session(
     idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "120")))
     effective_idle = min(ttl_seconds, idle_seconds)
     is_interactive = role in ("reviewer", "visitor")
-    turns_quota = max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40"))) if is_interactive else 0
-    voice_quota = max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "600"))) if is_interactive else 0
+    runtime_cfg = store.get_runtime_quota_config() if hasattr(store, "get_runtime_quota_config") else None
+    turns_quota = (runtime_cfg.turns_per_session_limit if runtime_cfg is not None else max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40")))) if is_interactive else 0
+    voice_quota = (runtime_cfg.voice_seconds_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "300")))) if is_interactive else 0
     tool_calls_limit = max(1, int(os.getenv("CAUSECALL_MAX_TOOL_CALLS", "30")))
     verification_reserved = max(0, min(tool_calls_limit, int(os.getenv("CAUSECALL_VERIFICATION_CALLS_RESERVED", "5"))))
-    argon_limit = max(0, int(os.getenv("CAUSECALL_MAX_ARGON_CALLS", "2")))
+    reasoning_limit = runtime_cfg.reasoning_attempts_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("CAUSECALL_MAX_REASONING_ATTEMPTS", "5")))
+    argon_limit = runtime_cfg.complex_escalations_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("CAUSECALL_MAX_ARGON_CALLS", "1")))
 
     now = _utc_now()
     clean_label = re.sub(r"[^a-zA-Z0-9_-]", "", req.reviewer_label or "visitor")[:24] or "visitor"
@@ -244,9 +246,13 @@ def create_demo_session(
         idle_expires_at=(now + timedelta(seconds=effective_idle)).isoformat().replace("+00:00", "Z"),
         quota_turns_remaining=turns_quota,
         quota_voice_seconds_remaining=voice_quota,
+        turns_used=0,
+        voice_seconds_used=0,
         tool_calls_used=0,
         tool_calls_limit=tool_calls_limit,
         verification_calls_reserved=verification_reserved,
+        reasoning_calls_used=0,
+        reasoning_calls_limit=reasoning_limit,
         argon_calls_used=0,
         argon_calls_limit=argon_limit,
         attachments_count=0,
@@ -303,6 +309,18 @@ def _extract_token(request: Request) -> tuple[Optional[str], bool]:
 def authenticate_token(token: str, store: StateStore) -> DemoSessionInfo:
     """Verify a raw signed session token against signature, expiry, idle expiry, and durable store."""
     claims = verify_session_token(token)
+    if hasattr(store, "get_runtime_quota_config"):
+        try:
+            cfg = store.get_runtime_quota_config()
+            if getattr(cfg, "emergency_shutdown", False):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Service temporarily paused by administrator kill switch.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     session = store.get_session(str(claims["sid"]))
     if session is None:
         raise HTTPException(status_code=401, detail="Session not found or invalidated")
@@ -369,6 +387,20 @@ def require_external_reviewer(session: DemoSessionInfo) -> None:
             status_code=403,
             detail="Reviewer privileges required for external GitHub/Jira mutations",
         )
+
+
+def require_admin_token(request: Request) -> str:
+    """Enforce dedicated administrator Bearer / header token (never accessible to public visitors)."""
+    expected = (os.getenv("CAUSECALL_ADMIN_TOKEN") or os.getenv("CAUSECALL_A2A_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=403, detail="Administrator token is not configured")
+    header_tok = (request.headers.get("x-causecall-admin-token") or "").strip()
+    auth_header = (request.headers.get("authorization") or "").strip()
+    bearer_tok = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    supplied = header_tok or bearer_tok
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Valid administrator token required")
+    return "admin_token"
 
 
 def authenticate_optional(request: Request, store: StateStore) -> Optional[DemoSessionInfo]:

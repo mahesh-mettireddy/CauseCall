@@ -89,11 +89,22 @@ async def _lifespan(target_app: FastAPI) -> AsyncIterator[None]:
         yield
 
 
+def _api_docs_enabled() -> bool:
+    mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
+    raw_flag = os.getenv("CAUSECALL_ENABLE_API_DOCS", "").strip().lower()
+    if mode == "local":
+        return raw_flag not in {"0", "false", "no", "off"}
+    return raw_flag in {"1", "true", "yes", "on"}
+
+
 app = FastAPI(
     title="CauseCall API",
     description="Voice-First Root-Cause Triage & Governed Remediation Platform",
     version="2.0.0",
     lifespan=_lifespan,
+    docs_url="/docs" if _api_docs_enabled() else None,
+    redoc_url="/redoc" if _api_docs_enabled() else None,
+    openapi_url="/openapi.json" if _api_docs_enabled() else None,
 )
 
 app.include_router(causecall_router)
@@ -128,6 +139,10 @@ class RequestSizeLimitMiddleware:
             return
 
         path = str(scope.get("path") or "")
+        if not _api_docs_enabled() and path in {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}:
+            resp = JSONResponse(status_code=404, content={"detail": "Not Found"})
+            await resp(scope, receive, send)
+            return
         default_max = int(
             os.getenv("CAUSECALL_MAX_REQUEST_BYTES")
             or os.getenv("TRIAGEPILOT_MAX_REQUEST_BYTES")
@@ -377,7 +392,7 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
     ai_ready = not live_required or runtime.status.mode in {"vertex_ai", "api_key"}
 
     voice_injected = getattr(request.app.state, "voice_live_client", None) is not None
-    voice_cfg = resolve_live_provider_config(has_injected_client=voice_injected)
+    voice_cfg = resolve_live_provider_config(has_injected_client=voice_injected, store=cc_store)
     sandbox = getattr(request.app.state, "sandbox_client", None) or resolve_default_sandbox_client()
     sandbox_ready = False
     sandbox_error: Optional[str] = None
@@ -395,23 +410,32 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
 
     cc_store_ready = bool(getattr(cc_store, "ready", True))
     state_backend_name = getattr(cc_store, "backend_name", None) or store.mode
-    ready = ai_ready and store.ready and cc_store_ready
+    runtime_cfg = cc_store.get_runtime_quota_config() if hasattr(cc_store, "get_runtime_quota_config") else None
+    daily_usage = cc_store.get_daily_usage() if hasattr(cc_store, "get_daily_usage") else {}
+    emergency_paused = bool(getattr(runtime_cfg, "emergency_shutdown", False))
+    ready = ai_ready and store.ready and cc_store_ready and not emergency_paused
     default_repo = (os.getenv("GITHUB_SANDBOX_REPO") or os.getenv("GITHUB_REPO") or "mahesh-mettireddy/causecall").strip()
     default_jira = (os.getenv("JIRA_PROJECT") or "CAUSE").strip().upper()
     payload = {
-        "status": "ok" if ready else "not_ready",
+        "status": "paused" if emergency_paused else ("ok" if ready else "not_ready"),
         "git_sha": os.getenv("CAUSECALL_GIT_SHA", "dev"),
         "ai_mode": runtime.status.mode,
         "ai_configured": runtime.status.configured,
         "execution_mode": requested_execution,
         "ai_ready": ai_ready,
-        "live_ready": bool(voice_cfg.configured or runtime.status.configured),
+        "live_ready": bool(voice_cfg.configured or (runtime.status.configured and not emergency_paused)),
         "voice_live": {
             "configured": voice_cfg.configured,
             "mode": voice_cfg.mode,
             "model": voice_cfg.model,
             "location": voice_cfg.location,
             "reason": voice_cfg.reason,
+        },
+        "runtime_quotas": {
+            **(runtime_cfg.model_dump(mode="json") if runtime_cfg is not None else {}),
+            "daily_session_count": daily_usage.get("session_count", 0),
+            "daily_voice_seconds_used": daily_usage.get("voice_seconds_used", 0),
+            "active_voice_leases": cc_store.count_active_voice_leases() if hasattr(cc_store, "count_active_voice_leases") else 0,
         },
         "sandbox_ready": sandbox_ready,
         "sandbox_error": sandbox_error,
@@ -541,8 +565,9 @@ async def record_decision(
 
 
 @app.get("/api/scenarios")
-async def list_scenarios() -> List[Dict[str, Any]]:
+async def list_scenarios(request: Request) -> List[Dict[str, Any]]:
     """List the 8 Golden Scenarios with tags, metadata, and authentic customer ticket text."""
+    _require_legacy_route_access(request, mutate=False)
     import json
     enriched: List[Dict[str, Any]] = []
     for item in SCENARIOS_METADATA:
@@ -568,8 +593,9 @@ async def list_scenarios() -> List[Dict[str, Any]]:
 
 
 @app.get("/api/bundles/{scenario_id}/attachments/{filename}")
-async def get_bundle_attachment(scenario_id: str, filename: str) -> Response:
+async def get_bundle_attachment(request: Request, scenario_id: str, filename: str) -> Response:
     """Serve visual evidence attachments (e.g. S06 screenshot.png) with strict path validation."""
+    _require_legacy_route_access(request, mutate=False)
     import re as _re
     from fastapi.responses import FileResponse
 
@@ -586,8 +612,9 @@ async def get_bundle_attachment(scenario_id: str, filename: str) -> Response:
 
 
 @app.get("/api/profile")
-async def get_system_profile() -> Dict[str, Any]:
+async def get_system_profile(request: Request) -> Dict[str, Any]:
     """Return the active system profile configuration."""
+    _require_legacy_route_access(request, mutate=False)
     if _PROFILE_PATH.exists():
         try:
             return yaml.safe_load(_PROFILE_PATH.read_text(encoding="utf-8"))
@@ -597,8 +624,10 @@ async def get_system_profile() -> Dict[str, Any]:
 
 
 @app.get("/api/eval/results")
-async def get_eval_results() -> Dict[str, Any]:
-    """Return comparative A/B/C ablation benchmarks."""
+async def get_eval_results(request: Request) -> Dict[str, Any]:
+    """Return comparative A/B/C ablation benchmarks (disabled outside local/unsafe-dev mode)."""
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        _assert_unsafe_dev_routes_enabled()
     try:
         from eval.ablations import get_ablation_benchmarks
     except ModuleNotFoundError as exc:
@@ -646,8 +675,9 @@ async def get_audit_chain(
 
 
 @app.get("/api/connectors/status")
-async def connectors_status() -> Dict[str, Any]:
+async def connectors_status(request: Request) -> Dict[str, Any]:
     """Return live health of all 6 Hexagonal Ports, Git workspace SHA, LangGraph swarm, and A2A protocol."""
+    _require_legacy_route_access(request, mutate=False)
     health = get_connectors_health()
     swarm_meta = describe_langgraph_swarm()
     health["langgraph"] = swarm_meta

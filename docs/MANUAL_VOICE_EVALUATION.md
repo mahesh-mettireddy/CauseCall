@@ -5,6 +5,13 @@
 **Target Environment:** Local / Staging Live Voice Gateway (`/ws/live`, `/api/live/stream`)  
 **Evaluation Scope:** Multilingual Real-Time Voice, Barge-in Handling, Acoustic Robustness, Maker-Checker Governance, and Disconnection Fallbacks.
 
+## Observed staging retest on 5 December 2026
+
+- The operator confirmed successful English, Hindi, and Telugu live interactions and a follow-up in the same conversation with the incident attached.
+- The staging workspace visibly streamed a Telugu reply for a synthetic transfer-cutoff incident. The operator confirmed the flow worked.
+- These observations establish functional behavior. Formal sign-off still requires the prescribed utterances, identity checks, timestamps, and case-level metrics. All formal items without complete evidence retain `PENDING_MANUAL`.
+- The next operator session should cover Hinglish and Tenglish, background noise, mid-reply interruption and playback-stop timing, and spoken remediation read-back followed by on-screen approval. Record each case separately using the matrix below.
+
 ---
 
 ## 1. Executive Summary & Status

@@ -106,6 +106,9 @@ export default function App() {
         return;
       } catch (err) {
         if (err instanceof CauseCallApiError && ![401, 403, 422].includes(err.status)) {
+          if (!cancelled) {
+            setSessionModalErr(err.message);
+          }
           return;
         }
       }
@@ -171,7 +174,8 @@ export default function App() {
 
   const sessionPillText = useMemo(() => {
     if (!session) return 'Session';
-    const roleLabel = session.role === 'reviewer' ? 'Active' : 'Guest';
+    const roleLabel =
+      session.role === 'reviewer' ? 'Reviewer' : session.role === 'visitor' ? 'Active' : 'Guest';
     const rem = formatRemainingMinutes(session.idle_expires_at || session.expires_at);
     const budget =
       typeof session.tool_calls_limit === 'number'
@@ -288,7 +292,7 @@ export default function App() {
               )}
               <span className="hidden sm:inline font-mono text-[11px]">{sessionPillText}</span>
               <span className="sm:hidden font-mono text-[11px]">
-                {session ? (session.role === 'reviewer' ? 'Active' : 'Guest') : 'Session'}
+                {session ? (session.role === 'guest_readonly' ? 'Guest' : 'Active') : 'Session'}
               </span>
             </button>
 

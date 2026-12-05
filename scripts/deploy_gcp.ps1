@@ -367,29 +367,34 @@ $IngressFlag = if ($AllowUnauthenticated) { "--allow-unauthenticated" } else { "
 Write-Host "[*] Deploying '$MainServiceName' ($IngressFlag)..." -ForegroundColor Yellow
 $MainEnvFile = [System.IO.Path]::GetTempFileName() + ".yaml"
 $MainEnvMap = [ordered]@{
-    CAUSECALL_MODE                      = "live"
-    CAUSECALL_EXECUTION_MODE            = "live"
-    CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES  = "false"
-    CAUSECALL_ALLOW_PAID_EVAL           = "false"
-    CAUSECALL_MAX_EVAL_MODEL_CALLS      = "0"
-    STATE_BACKEND                       = "firestore"
-    GOOGLE_GENAI_USE_VERTEXAI           = "true"
-    GOOGLE_CLOUD_PROJECT                = $ProjectId
-    FIRESTORE_PROJECT                   = $ProjectId
-    GOOGLE_CLOUD_LOCATION               = $CloudLocation
-    GEMINI_LIVE_LOCATION                = $LiveLocation
-    GEMINI_TEXT_MODEL                   = $TextModel
-    GEMINI_PRO_MODEL                    = $ProModel
-    GEMINI_LIVE_MODEL                   = $LiveModel
-    CAUSECALL_EVIDENCE_BUCKET           = $EvidenceBucket
-    SANDBOX_URL                         = $SandboxUrl
-    SANDBOX_AUDIENCE                    = $SandboxUrl
-    SANDBOX_DEFAULT_ARTIFACT            = "bad"
-    CAUSECALL_GIT_SHA                   = $GitSha
-    GITHUB_REPO                         = $GitHubRepo
-    DEMO_QUOTA_TURNS                    = "40"
-    DEMO_QUOTA_VOICE_SECONDS            = "600"
-    CAUSECALL_ALLOW_LOOPBACK_PROXY      = $(if ($AllowUnauthenticated) { "false" } else { "true" })
+    CAUSECALL_MODE                        = "live"
+    CAUSECALL_EXECUTION_MODE              = "live"
+    CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES    = "false"
+    CAUSECALL_ALLOW_PAID_EVAL             = "false"
+    STATE_BACKEND                         = "firestore"
+    GOOGLE_GENAI_USE_VERTEXAI             = "true"
+    GOOGLE_CLOUD_PROJECT                  = $ProjectId
+    FIRESTORE_PROJECT                     = $ProjectId
+    GOOGLE_CLOUD_LOCATION                 = $CloudLocation
+    GEMINI_LIVE_LOCATION                  = $LiveLocation
+    GEMINI_TEXT_MODEL                     = $TextModel
+    GEMINI_PRO_MODEL                      = $ProModel
+    GEMINI_LIVE_MODEL                     = $LiveModel
+    CAUSECALL_EVIDENCE_BUCKET             = $EvidenceBucket
+    SANDBOX_URL                           = $SandboxUrl
+    SANDBOX_AUDIENCE                      = $SandboxUrl
+    SANDBOX_DEFAULT_ARTIFACT              = "bad"
+    CAUSECALL_GIT_SHA                     = $GitSha
+    GITHUB_REPO                           = $GitHubRepo
+    DEMO_QUOTA_TURNS                      = "40"
+    DEMO_QUOTA_VOICE_SECONDS              = "300"
+    CAUSECALL_DAILY_VOICE_SECONDS         = "3600"
+    CAUSECALL_MAX_DAILY_SESSIONS          = "30"
+    CAUSECALL_MAX_CONCURRENT_SESSIONS     = "6"
+    CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS = "2"
+    CAUSECALL_MAX_REASONING_ATTEMPTS      = "5"
+    CAUSECALL_MAX_ARGON_CALLS             = "1"
+    CAUSECALL_ALLOW_LOOPBACK_PROXY        = $(if ($AllowUnauthenticated) { "false" } else { "true" })
 }
 if ($GitHubSandboxRepo) { $MainEnvMap["GITHUB_SANDBOX_REPO"] = $GitHubSandboxRepo }
 if ($JiraBaseUrl) { $MainEnvMap["JIRA_BASE_URL"] = $JiraBaseUrl }
@@ -449,16 +454,32 @@ $NewSandboxRev = if ($DryRun) { "${SandboxServiceName}-rev-dryrun" } else {
 }
 
 if (-not $DryRun) {
-    Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $MainUrl..." -ForegroundColor Yellow
-    Invoke-Gcloud @(
-        "run", "services", "update", $MainServiceName,
-        "--region=$Region", "--project=$ProjectId",
-        "--update-env-vars=CAUSECALL_CORS_ORIGINS=$MainUrl"
-    ) | Out-Null
+    $UrlsJson = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(metadata.annotations.'run.googleapis.com/urls')")
+    $CorsOriginsList = @($MainUrl)
+    if (-not [string]::IsNullOrWhiteSpace($UrlsJson)) {
+        try {
+            $ParsedUrls = $UrlsJson | ConvertFrom-Json
+            foreach ($u in $ParsedUrls) {
+                if ($u -and ($CorsOriginsList -notcontains $u)) { $CorsOriginsList += $u }
+            }
+        } catch {}
+    }
+    $CorsFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+    try {
+        "CAUSECALL_CORS_ORIGINS: `"$($CorsOriginsList -join ',')`"" | Set-Content -Path $CorsFile -Encoding UTF8
+        Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $($CorsOriginsList -join ', ')..." -ForegroundColor Yellow
+        Invoke-Gcloud @(
+            "run", "services", "update", $MainServiceName,
+            "--region=$Region", "--project=$ProjectId",
+            "--env-vars-file=$CorsFile"
+        ) | Out-Null
+    } finally {
+        Remove-Item -Path $CorsFile -Force -ErrorAction SilentlyContinue
+    }
     $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
     if ($AllowUnauthenticated) {
-        Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
-        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
+        Write-Host "[*] Probing $MainUrl/readyz..." -ForegroundColor Yellow
+        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/readyz" -TimeoutSec 20 | Out-Null
     } else {
         Write-Host "[*] Service '$MainServiceName' is restricted (--no-allow-unauthenticated)." -ForegroundColor Yellow
         Write-Host "    Verify locally via: gcloud run services proxy $MainServiceName --region=$Region --project=$ProjectId --port=18080" -ForegroundColor Cyan

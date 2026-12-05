@@ -1021,6 +1021,19 @@ class CauseCallWorkflow:
 
         budget_cap = min(12, max(4, len(routing.specialists) * 4)) if (routing is not None and routing.specialists) else 12
         disable_pro = bool(routing is not None and (routing.route != "complex" or routing.model == get_flash_model()))
+        if not disable_pro and session is not None:
+            try:
+                latest_s = self._store.get_session(session.session_id) or session
+                cfg = self._store.get_runtime_quota_config() if hasattr(self._store, "get_runtime_quota_config") else None
+                eff_argon = (
+                    min(latest_s.argon_calls_limit, cfg.complex_escalations_per_session_limit)
+                    if cfg is not None
+                    else latest_s.argon_calls_limit
+                )
+                if latest_s.argon_calls_used >= eff_argon:
+                    disable_pro = True
+            except Exception:
+                pass
         inv_req = InvestigationCreateRequest(
             scenario_id=scenario_id,
             text=combined_text,
@@ -1279,45 +1292,120 @@ class CauseCallWorkflow:
 
         t0 = _time.perf_counter()
         argon_calls_for_turn = 0
-        if session is not None:
-            try:
-                updated_sess = self._store.consume_session_quota(
-                    session.session_id,
-                    tool_calls=1,
-                    argon_calls=1,
-                    for_verification=True,
-                )
-                session = updated_sess
-                argon_calls_for_turn += 1
-            except StoreNotFoundError:
-                pass
-            except StoreQuotaError as exc:
-                summary = IndependentVerificationSummary(
-                    invoked=True,
-                    status="blocked_budget",
-                    model=get_pro_model(),
-                    agreed=False,
-                    findings=[f"Independent verification blocked by session budget: {exc}"],
-                    disagreements=[str(exc)],
-                    argon_calls_used=0,
-                    latency_ms=int((_time.perf_counter() - t0) * 1000),
-                )
-                self._emit(
-                    tenant_id,
-                    incident.incident_id,
-                    EventType.INDEPENDENT_VERIFICATION,
-                    incident.revision,
-                    summary.model_dump(mode="json"),
-                    turn_id=turn_id,
-                )
-                return {
-                    "independent_verification": summary,
-                    "actions_blocked": True,
-                    "abstention_reason": summary.disagreements[0],
-                    "session": session,
-                }
+        runtime = get_ai_runtime()
+        runtime_cfg = self._store.get_runtime_quota_config() if hasattr(self._store, "get_runtime_quota_config") else None
+        if runtime_cfg is not None and getattr(runtime_cfg, "emergency_shutdown", False):
+            summary = IndependentVerificationSummary(
+                invoked=True,
+                status="blocked_budget",
+                model=get_pro_model(),
+                agreed=False,
+                findings=["Independent verification blocked by administrator emergency kill switch."],
+                disagreements=["Service temporarily paused by administrator kill switch."],
+                argon_calls_used=0,
+                latency_ms=int((_time.perf_counter() - t0) * 1000),
+            )
+            self._emit(
+                tenant_id,
+                incident.incident_id,
+                EventType.INDEPENDENT_VERIFICATION,
+                incident.revision,
+                summary.model_dump(mode="json"),
+                turn_id=turn_id,
+            )
+            return {
+                "independent_verification": summary,
+                "actions_blocked": True,
+                "abstention_reason": summary.disagreements[0],
+                "session": session,
+            }
 
-        # Step A: Fresh Goldfish assessment (model if configured, else deterministic verified-card audit)
+        can_call_argon_model = True
+        if session is not None:
+            latest_sess = self._store.get_session(session.session_id) or session
+            eff_argon_limit = (
+                min(latest_sess.argon_calls_limit, runtime_cfg.complex_escalations_per_session_limit)
+                if runtime_cfg is not None
+                else latest_sess.argon_calls_limit
+            )
+            if runtime.status.configured:
+                # Real SDK call will consume argon_calls=1 + reasoning_calls=1 inside AIRuntime;
+                # only reserve tool_calls=1 here to avoid double-billing the escalation slot.
+                try:
+                    updated_sess = self._store.consume_session_quota(
+                        session.session_id,
+                        tool_calls=1,
+                        for_verification=True,
+                    )
+                    session = updated_sess
+                except StoreNotFoundError:
+                    pass
+                except StoreQuotaError as exc:
+                    summary = IndependentVerificationSummary(
+                        invoked=True,
+                        status="blocked_budget",
+                        model=get_pro_model(),
+                        agreed=False,
+                        findings=[f"Independent verification blocked by session budget: {exc}"],
+                        disagreements=[str(exc)],
+                        argon_calls_used=0,
+                        latency_ms=int((_time.perf_counter() - t0) * 1000),
+                    )
+                    self._emit(
+                        tenant_id,
+                        incident.incident_id,
+                        EventType.INDEPENDENT_VERIFICATION,
+                        incident.revision,
+                        summary.model_dump(mode="json"),
+                        turn_id=turn_id,
+                    )
+                    return {
+                        "independent_verification": summary,
+                        "actions_blocked": True,
+                        "abstention_reason": summary.disagreements[0],
+                        "session": session,
+                    }
+                if latest_sess.argon_calls_used >= eff_argon_limit:
+                    can_call_argon_model = False
+            else:
+                try:
+                    updated_sess = self._store.consume_session_quota(
+                        session.session_id,
+                        tool_calls=1,
+                        argon_calls=1,
+                        for_verification=True,
+                    )
+                    session = updated_sess
+                    argon_calls_for_turn += 1
+                except StoreNotFoundError:
+                    pass
+                except StoreQuotaError as exc:
+                    summary = IndependentVerificationSummary(
+                        invoked=True,
+                        status="blocked_budget",
+                        model=get_pro_model(),
+                        agreed=False,
+                        findings=[f"Independent verification blocked by session budget: {exc}"],
+                        disagreements=[str(exc)],
+                        argon_calls_used=0,
+                        latency_ms=int((_time.perf_counter() - t0) * 1000),
+                    )
+                    self._emit(
+                        tenant_id,
+                        incident.incident_id,
+                        EventType.INDEPENDENT_VERIFICATION,
+                        incident.revision,
+                        summary.model_dump(mode="json"),
+                        turn_id=turn_id,
+                    )
+                    return {
+                        "independent_verification": summary,
+                        "actions_blocked": True,
+                        "abstention_reason": summary.disagreements[0],
+                        "session": session,
+                    }
+
+        # Step A: Fresh Goldfish assessment (model if configured and within Argon cap, else deterministic card audit)
         elephant_culprits = set(incident.culprit_files or (report.probable_root_cause.culprit_files if report.probable_root_cause else []))
         verified_code_paths = {
             str(c.pointer.get("path"))
@@ -1328,8 +1416,7 @@ class CauseCallWorkflow:
         disagreements: list[str] = []
         goldfish_culprits: set[str] = set()
 
-        runtime = get_ai_runtime()
-        if runtime.status.configured:
+        if runtime.status.configured and can_call_argon_model:
             try:
                 from google.genai import types  # type: ignore[import]
 
@@ -1345,6 +1432,7 @@ class CauseCallWorkflow:
                     operation="goldfish_independent_verification",
                 )
                 if raw_gf:
+                    argon_calls_for_turn += 1
                     gf_data = _json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_gf.strip()))
                     goldfish_culprits = {str(p) for p in (gf_data.get("culprit_files") or []) if p}
                     findings.extend(str(f) for f in (gf_data.get("findings") or [])[:4])
@@ -1593,7 +1681,13 @@ class CauseCallWorkflow:
             "stopped": False,
             "actions_blocked": False,
         }
-        final_state: WorkflowState = await self._graph.ainvoke(initial)
+        from engine.ai_runtime import bind_session_provider_budget, reset_session_provider_budget
+
+        tok = bind_session_provider_budget(self._store, session.session_id)
+        try:
+            final_state: WorkflowState = await self._graph.ainvoke(initial)
+        finally:
+            reset_session_provider_budget(tok)
 
         incident = final_state.get("incident") or self._store.get_incident(session.tenant_id, incident_id)
         if incident is None:

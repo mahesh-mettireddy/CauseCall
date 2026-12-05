@@ -195,8 +195,9 @@ def resolve_live_provider_config(
     model_override: Optional[str] = None,
     location_override: Optional[str] = None,
     has_injected_client: bool = False,
+    store: Optional[Any] = None,
 ) -> LiveProviderConfig:
-    """Inspect environment and credentials to determine real Gemini Live availability."""
+    """Inspect environment, durable kill switch/voice flag, and credentials for Gemini Live."""
     model = (
         model_override
         or os.getenv("GEMINI_LIVE_MODEL")
@@ -209,14 +210,33 @@ def resolve_live_provider_config(
         or DEFAULT_LIVE_LOCATION
     ).strip() or DEFAULT_LIVE_LOCATION
 
-    voice_enabled = os.getenv("VOICE_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+    runtime_cfg = None
+    if store is not None and hasattr(store, "get_runtime_quota_config"):
+        try:
+            runtime_cfg = store.get_runtime_quota_config()
+        except Exception:
+            runtime_cfg = None
+    if runtime_cfg is not None and getattr(runtime_cfg, "emergency_shutdown", False):
+        return LiveProviderConfig(
+            configured=False,
+            mode="unavailable",
+            model=model,
+            location=location,
+            reason="Service temporarily paused by administrator kill switch.",
+        )
+
+    voice_enabled = (
+        bool(runtime_cfg.voice_enabled)
+        if runtime_cfg is not None
+        else os.getenv("VOICE_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+    )
     if not voice_enabled:
         return LiveProviderConfig(
             configured=False,
             mode="unavailable",
             model=model,
             location=location,
-            reason="Native live voice is disabled (VOICE_ENABLED=false).",
+            reason="Native live voice is disabled (voice_enabled=false).",
         )
 
     if has_injected_client:

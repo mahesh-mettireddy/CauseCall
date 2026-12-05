@@ -24,6 +24,7 @@ from causecall.auth import (
     authenticate_request,
     create_demo_session,
     enforce_tenant_param,
+    require_admin_token,
     set_session_cookie,
     validate_origin,
 )
@@ -39,6 +40,7 @@ from causecall.contracts import (
     ProposalCreateRequest,
     ProposalDecisionRequest,
     ProposalRecord,
+    RuntimeQuotaUpdateRequest,
     SandboxTransactionResult,
     SandboxTransferRequest,
     TurnRequest,
@@ -1068,6 +1070,39 @@ async def export_incident_report_route(
         }
     report_payload["gcs_export"] = gcs_export
     return report_payload
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Administrator Runtime Quota Control
+# ---------------------------------------------------------------------------
+
+@router.get("/api/admin/quotas")
+async def get_admin_quotas_route(request: Request) -> dict[str, Any]:
+    """Read durable runtime quotas and live daily consumption (admin Bearer token required)."""
+    require_admin_token(request)
+    store = _get_store(request)
+    cfg = store.get_runtime_quota_config()
+    return {
+        "config": cfg.model_dump(mode="json"),
+        "daily_usage": store.get_daily_usage(),
+        "active_voice_leases": store.count_active_voice_leases(),
+    }
+
+
+@router.post("/api/admin/quotas")
+async def update_admin_quotas_route(
+    request: Request,
+    body: RuntimeQuotaUpdateRequest,
+) -> dict[str, Any]:
+    """Update runtime quotas durably without redeploying or erasing historical usage."""
+    actor = require_admin_token(request)
+    store = _get_store(request)
+    cfg = store.update_runtime_quota_config(body, updated_by=actor)
+    return {
+        "config": cfg.model_dump(mode="json"),
+        "daily_usage": store.get_daily_usage(),
+        "active_voice_leases": store.count_active_voice_leases(),
+    }
 
 
 # ---------------------------------------------------------------------------

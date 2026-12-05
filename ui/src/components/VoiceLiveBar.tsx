@@ -454,8 +454,11 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         } else if (t === 'tool_started' || t === 'tool_completed' || t === 'tool_failed') {
           onToolEvent?.(msg);
         } else if (t === 'error') {
+          if (msg.retryable === false) {
+            manualStopRef.current = true;
+          }
           setStatusReason(String(msg.message || 'Voice gateway error'));
-          setVoiceState('error');
+          setVoiceState(msg.code === 'quota_exceeded' ? 'unavailable' : 'error');
         }
       } catch {
         // ignore malformed json

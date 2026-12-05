@@ -39,6 +39,9 @@ async def get_github_issues(
     repo: str,
 ) -> list[dict[str, Any]]:
     """Return up to 5 open issues/PRs from a public GitHub repository."""
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=False, require_reviewer=False)
     try:
         return pull_github_issues(f"{owner}/{repo}")
     except ConnectorError as exc:
@@ -56,6 +59,9 @@ async def get_osv_cves(
     package: str,
 ) -> list[dict[str, Any]]:
     """Return known CVEs for a package from OSV.dev."""
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, store, require_csrf=False, require_reviewer=False)
     try:
         return pull_osv_cves(package, ecosystem)
     except ConnectorError as exc:

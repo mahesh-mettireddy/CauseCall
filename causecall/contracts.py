@@ -11,7 +11,7 @@ from typing import Any, Literal, Optional
 import hashlib
 import json
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from engine.schemas import PolicyAction, Severity, TicketClass
 
@@ -118,6 +118,78 @@ class VoiceState(str, Enum):
 # Identity / Demo Session
 # ---------------------------------------------------------------------------
 
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    import os as _os
+
+    raw = (_os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    import os as _os
+
+    raw = (_os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
+
+
+class RuntimeQuotaConfig(BaseModel):
+    """Durable, runtime-editable admission & usage limits (stored in Firestore config/runtime_quotas)."""
+
+    daily_visitor_sessions_limit: int = Field(default=30, ge=0, le=10000)
+    concurrent_sessions_limit: int = Field(default=6, ge=0, le=500)
+    concurrent_voice_sessions_limit: int = Field(default=2, ge=0, le=100)
+    voice_seconds_per_session_limit: int = Field(default=300, ge=0, le=3600)
+    daily_voice_seconds_limit: int = Field(default=3600, ge=0, le=86400)
+    turns_per_session_limit: int = Field(default=40, ge=0, le=1000)
+    reasoning_attempts_per_session_limit: int = Field(default=5, ge=0, le=200)
+    complex_escalations_per_session_limit: int = Field(default=1, ge=0, le=50)
+    voice_enabled: bool = True
+    emergency_shutdown: bool = False
+    updated_at: Optional[str] = None
+    updated_by: Optional[str] = None
+    note: Optional[str] = Field(default=None, max_length=240)
+
+    @classmethod
+    def from_env(cls) -> "RuntimeQuotaConfig":
+        return cls(
+            daily_visitor_sessions_limit=_env_int("CAUSECALL_MAX_DAILY_SESSIONS", 30),
+            concurrent_sessions_limit=_env_int("CAUSECALL_MAX_CONCURRENT_SESSIONS", 6),
+            concurrent_voice_sessions_limit=_env_int("CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS", 2),
+            voice_seconds_per_session_limit=_env_int("DEMO_QUOTA_VOICE_SECONDS", 300),
+            daily_voice_seconds_limit=_env_int("CAUSECALL_DAILY_VOICE_SECONDS", 3600),
+            turns_per_session_limit=_env_int("DEMO_QUOTA_TURNS", 40),
+            reasoning_attempts_per_session_limit=_env_int("CAUSECALL_MAX_REASONING_ATTEMPTS", 5),
+            complex_escalations_per_session_limit=_env_int("CAUSECALL_MAX_ARGON_CALLS", 1),
+            voice_enabled=_env_bool("VOICE_ENABLED", True),
+            emergency_shutdown=_env_bool("CAUSECALL_EMERGENCY_SHUTDOWN", False),
+        )
+
+
+class RuntimeQuotaUpdateRequest(BaseModel):
+    """Validated partial administrator update to runtime quota limits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daily_visitor_sessions_limit: Optional[int] = Field(default=None, ge=0, le=10000)
+    concurrent_sessions_limit: Optional[int] = Field(default=None, ge=0, le=500)
+    concurrent_voice_sessions_limit: Optional[int] = Field(default=None, ge=0, le=100)
+    voice_seconds_per_session_limit: Optional[int] = Field(default=None, ge=0, le=3600)
+    daily_voice_seconds_limit: Optional[int] = Field(default=None, ge=0, le=86400)
+    turns_per_session_limit: Optional[int] = Field(default=None, ge=0, le=1000)
+    reasoning_attempts_per_session_limit: Optional[int] = Field(default=None, ge=0, le=200)
+    complex_escalations_per_session_limit: Optional[int] = Field(default=None, ge=0, le=50)
+    voice_enabled: Optional[bool] = None
+    emergency_shutdown: Optional[bool] = None
+    note: Optional[str] = Field(default=None, max_length=240)
+
+
 class DemoSessionCreateRequest(BaseModel):
     access_code: Optional[str] = Field(default=None, max_length=128)
     reviewer_label: str = Field(default="visitor", max_length=64)
@@ -135,11 +207,15 @@ class DemoSessionInfo(BaseModel):
     idle_expires_at: Optional[str] = None
     quota_turns_remaining: int
     quota_voice_seconds_remaining: int
+    turns_used: int = 0
+    voice_seconds_used: int = 0
     tool_calls_used: int = 0
     tool_calls_limit: int = 30
     verification_calls_reserved: int = 5
+    reasoning_calls_used: int = 0
+    reasoning_calls_limit: int = 5
     argon_calls_used: int = 0
-    argon_calls_limit: int = 2
+    argon_calls_limit: int = 1
     attachments_count: int = 0
     attachments_total_bytes: int = 0
 

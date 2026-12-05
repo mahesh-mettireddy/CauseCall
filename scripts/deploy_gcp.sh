@@ -293,10 +293,15 @@ MAIN_ENV_ITEMS=(
   "CAUSECALL_GIT_SHA=${GIT_SHA}"
   "GITHUB_REPO=${GITHUB_REPO}"
   "DEMO_QUOTA_TURNS=40"
-  "DEMO_QUOTA_VOICE_SECONDS=600"
+  "DEMO_QUOTA_VOICE_SECONDS=300"
+  "CAUSECALL_DAILY_VOICE_SECONDS=3600"
+  "CAUSECALL_MAX_DAILY_SESSIONS=30"
+  "CAUSECALL_MAX_CONCURRENT_SESSIONS=6"
+  "CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS=2"
+  "CAUSECALL_MAX_REASONING_ATTEMPTS=5"
+  "CAUSECALL_MAX_ARGON_CALLS=1"
   "CAUSECALL_ALLOW_LOOPBACK_PROXY=$(if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then echo false; else echo true; fi)"
   "CAUSECALL_ALLOW_PAID_EVAL=false"
-  "CAUSECALL_MAX_EVAL_MODEL_CALLS=0"
 )
 [[ -n "${GITHUB_SANDBOX_REPO}" ]] && MAIN_ENV_ITEMS+=("GITHUB_SANDBOX_REPO=${GITHUB_SANDBOX_REPO}")
 [[ -n "${JIRA_BASE_URL}" ]] && MAIN_ENV_ITEMS+=("JIRA_BASE_URL=${JIRA_BASE_URL}")
@@ -355,8 +360,8 @@ else
   NEW_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   NEW_SANDBOX_REV="$(gcloud run services describe "${SANDBOX_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
-    echo "[*] Probing ${MAIN_URL}/healthz..."
-    curl --fail --silent --show-error "${MAIN_URL}/healthz" >/dev/null
+    echo "[*] Probing ${MAIN_URL}/readyz..."
+    curl --fail --silent --show-error "${MAIN_URL}/readyz" >/dev/null
   fi
 fi
 

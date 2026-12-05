@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -96,6 +97,36 @@ def _candidate_models(requested_model: str) -> list[str]:
 
 _EVAL_BUDGET_LOCK = threading.Lock()
 _EVAL_MODEL_CALLS_USED = 0
+_PROVIDER_SESSION_CTX: contextvars.ContextVar[Optional[tuple[Any, str]]] = contextvars.ContextVar(
+    "causecall_provider_session_ctx",
+    default=None,
+)
+
+
+def bind_session_provider_budget(store: Any, session_id: str) -> contextvars.Token[Optional[tuple[Any, str]]]:
+    """Bind caller StateStore and session_id to enforce provider limits & kill switch at SDK boundary."""
+    return _PROVIDER_SESSION_CTX.set((store, session_id))
+
+
+def reset_session_provider_budget(token: contextvars.Token[Optional[tuple[Any, str]]]) -> None:
+    _PROVIDER_SESSION_CTX.reset(token)
+
+
+def _is_complex_model(model: str) -> bool:
+    low = (model or "").lower()
+    return "argon" in low or "-pro" in low or low.endswith("pro")
+
+
+def _active_runtime_store() -> Any:
+    ctx = _PROVIDER_SESSION_CTX.get()
+    if ctx is not None and ctx[0] is not None:
+        return ctx[0]
+    try:
+        from causecall.store import _DEFAULT_STORE  # type: ignore[attr-defined]
+
+        return _DEFAULT_STORE
+    except Exception:
+        return None
 
 
 def reset_eval_model_calls() -> None:
@@ -145,9 +176,47 @@ def get_eval_model_budget() -> Optional[int]:
 
 
 def _try_reserve_model_call(operation: str, model: str) -> tuple[bool, Optional[str]]:
-    """Atomically reserve one call against the evaluation-wide budget before SDK execution."""
+    """
+    Atomically reserve one provider attempt right before SDK execution.
+
+    Enforces (in order):
+      1. Evaluation-wide zero/capped model budget (`get_eval_model_budget()`).
+      2. Administrator emergency kill switch (`emergency_shutdown`) on durable store.
+      3. Per-session durable `reasoning_calls` attempt cap + `argon_calls` complex escalation cap
+         for every attempt, retry, and fallback.
+    """
     global _EVAL_MODEL_CALLS_USED
     budget = get_eval_model_budget()
+    with _EVAL_BUDGET_LOCK:
+        if budget is not None and _EVAL_MODEL_CALLS_USED >= budget:
+            return False, (
+                f"Evaluation model invocation budget ({budget}) exhausted or disabled "
+                f"before {operation} on {model}"
+            )
+
+    active_store = _active_runtime_store()
+    if active_store is not None and hasattr(active_store, "get_runtime_quota_config"):
+        try:
+            cfg = active_store.get_runtime_quota_config()
+            if getattr(cfg, "emergency_shutdown", False):
+                return False, f"Provider invocation blocked by emergency kill switch before {operation}"
+        except Exception:
+            pass
+
+    ctx = _PROVIDER_SESSION_CTX.get()
+    if ctx is not None and ctx[0] is not None and ctx[1]:
+        store, session_id = ctx
+        try:
+            store.consume_session_quota(
+                session_id,
+                reasoning_calls=1,
+                argon_calls=1 if _is_complex_model(model) else 0,
+            )
+        except TypeError:
+            pass
+        except Exception as exc:
+            return False, str(exc)
+
     with _EVAL_BUDGET_LOCK:
         if budget is not None and _EVAL_MODEL_CALLS_USED >= budget:
             return False, (
@@ -441,8 +510,7 @@ class AIRuntime:
     ) -> str | None:
         max_chars = int(os.getenv("CAUSECALL_MAX_MODEL_INPUT_CHARS") or os.getenv("TRIAGEPILOT_MAX_MODEL_INPUT_CHARS", "12000"))
         bounded_prompt = prompt[:max_chars]
-        allowed, budget_reason = _try_reserve_model_call(operation, model)
-        if not allowed:
+        if get_eval_model_budget() == 0:
             self.calls.append({
                 "operation": operation,
                 "model": model,
@@ -452,7 +520,7 @@ class AIRuntime:
                 "tokens": 0,
                 "cost_usd": 0.0,
                 "outcome": "budget_blocked",
-                "fallback_reason": budget_reason,
+                "fallback_reason": f"Evaluation model invocation budget (0) blocked {operation}",
             })
             increment_metric("model_fallbacks")
             return None
@@ -466,6 +534,21 @@ class AIRuntime:
                 "latency_ms": 0,
                 "outcome": "fallback",
                 "fallback_reason": self._status.fallback_reason or "No image bytes or unconfigured client",
+            })
+            increment_metric("model_fallbacks")
+            return None
+        allowed, budget_reason = _try_reserve_model_call(operation, model)
+        if not allowed:
+            self.calls.append({
+                "operation": operation,
+                "model": model,
+                "provider": self._status.provider,
+                "mode": "fallback",
+                "latency_ms": 0,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "outcome": "budget_blocked",
+                "fallback_reason": budget_reason,
             })
             increment_metric("model_fallbacks")
             return None

@@ -253,7 +253,14 @@ class VoiceLiveStatusResponse(BaseModel):
 async def voice_live_status(request: Request) -> VoiceLiveStatusResponse:
     """Report non-secret Gemini Live configuration and availability status."""
     injected = getattr(request.app.state, "voice_live_client", None) is not None
-    cfg = resolve_live_provider_config(has_injected_client=injected)
+    store = _resolve_state_store(request.app)
+    cfg = resolve_live_provider_config(has_injected_client=injected, store=store)
+    voice_quota_sec = _default_voice_quota_seconds()
+    if store is not None and hasattr(store, "get_runtime_quota_config"):
+        try:
+            voice_quota_sec = int(store.get_runtime_quota_config().voice_seconds_per_session_limit)
+        except Exception:
+            pass
     return VoiceLiveStatusResponse(
         native_live_configured=cfg.configured,
         mode=cfg.mode,
@@ -262,7 +269,7 @@ async def voice_live_status(request: Request) -> VoiceLiveStatusResponse:
         state=VoiceState.READY.value if cfg.configured else VoiceState.UNAVAILABLE.value,
         reason=cfg.reason,
         max_frame_bytes=_max_frame_bytes(),
-        default_voice_quota_seconds=_default_voice_quota_seconds(),
+        default_voice_quota_seconds=voice_quota_sec,
     )
 
 
@@ -294,7 +301,20 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    max_quota = min(session.quota_voice_seconds_remaining, _default_voice_quota_seconds())
+    runtime_cfg = None
+    if store is not None and hasattr(store, "get_runtime_quota_config"):
+        with contextlib.suppress(Exception):
+            runtime_cfg = store.get_runtime_quota_config()
+    if runtime_cfg is not None and (runtime_cfg.emergency_shutdown or not runtime_cfg.voice_enabled):
+        await websocket.close(code=1008)
+        return
+
+    per_sess_cap = (
+        int(runtime_cfg.voice_seconds_per_session_limit)
+        if runtime_cfg is not None
+        else _default_voice_quota_seconds()
+    )
+    max_quota = min(session.quota_voice_seconds_remaining, max(0, per_sess_cap - getattr(session, "voice_seconds_used", 0)))
     if session.quota_voice_seconds_remaining <= 0 or max_quota <= 0:
         await websocket.close(code=1008)
         return
@@ -313,6 +333,15 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     if existing_ws is not None and existing_ws.client_state == WebSocketState.CONNECTED:
         await websocket.close(code=1008)
         return
+
+    lease_acquired = False
+    if store is not None and hasattr(store, "acquire_voice_lease"):
+        try:
+            store.acquire_voice_lease(session.session_id, tenant_id=session.tenant_id, ttl_seconds=30)
+            lease_acquired = True
+        except Exception:
+            await websocket.close(code=1008)
+            return
 
     _ACTIVE_VOICE_SOCKETS[session.session_id] = websocket
     await websocket.accept()
@@ -351,6 +380,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         except Exception:
             await bridge.close()
             _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+            if lease_acquired and hasattr(store, "release_voice_lease"):
+                with contextlib.suppress(Exception):
+                    store.release_voice_lease(session.session_id)
             await websocket.close(code=1008)
             return
     inbound_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
@@ -442,25 +474,35 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                     },
                 )
 
-    async def _consume_voice_quota() -> bool:
+    async def _consume_voice_quota() -> tuple[bool, str]:
         nonlocal last_billed_seconds
         if _is_session_expired(session):
-            return False
+            return False, "Session expired."
+        if store is not None and hasattr(store, "get_runtime_quota_config"):
+            with contextlib.suppress(Exception):
+                live_cfg = store.get_runtime_quota_config()
+                if live_cfg.emergency_shutdown:
+                    return False, "Service temporarily paused by administrator kill switch."
+                if not live_cfg.voice_enabled:
+                    return False, "Voice mode disabled by administrator."
         elapsed = max(1, int(time.monotonic() - session_started_mono))
         delta = elapsed - last_billed_seconds
         if delta <= 0:
-            return True
+            return True, ""
         last_billed_seconds = elapsed
         if store is not None:
             try:
                 updated = store.consume_session_quota(session.session_id, voice_seconds=delta)
+                if hasattr(store, "renew_voice_lease") and elapsed % 5 == 0:
+                    with contextlib.suppress(Exception):
+                        store.renew_voice_lease(session.session_id, ttl_seconds=30)
                 if updated.quota_voice_seconds_remaining <= 0:
-                    return False
-            except Exception:
-                return False
+                    return False, "Voice session quota exhausted."
+            except Exception as exc:
+                return False, str(exc) or "Voice session quota exhausted."
         elif elapsed >= max_quota:
-            return False
-        return True
+            return False, "Voice session quota exhausted."
+        return True, ""
 
     async def _sender_loop() -> None:
         while True:
@@ -488,16 +530,20 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     async def _quota_loop() -> None:
         while True:
             await asyncio.sleep(1.0)
-            ok = await _consume_voice_quota()
+            ok, reason = await _consume_voice_quota()
             if not ok:
-                await websocket.send_json({
-                    "type": "error",
-                    "code": "quota_exceeded",
-                    "status": 429,
-                    "message": "Voice session quota exhausted.",
-                    "retryable": False,
-                })
-                await websocket.close(code=1008)
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "quota_exceeded",
+                        "status": 429,
+                        "message": reason or "Voice session quota exhausted.",
+                        "retryable": False,
+                    })
+                with contextlib.suppress(Exception):
+                    await bridge.close()
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1008)
                 break
 
     sender_task = asyncio.create_task(_sender_loop())
@@ -680,6 +726,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     finally:
         if _ACTIVE_VOICE_SOCKETS.get(session.session_id) is websocket:
             _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+        if lease_acquired and store is not None and hasattr(store, "release_voice_lease"):
+            with contextlib.suppress(Exception):
+                store.release_voice_lease(session.session_id)
         with contextlib.suppress(Exception):
             await _consume_voice_quota()
         for t in (audio_task, quota_task):

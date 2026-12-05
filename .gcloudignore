@@ -30,6 +30,7 @@ htmlcov/
 /data/live/
 /evidence/
 /docs/
+/output/
 /scratch/
 .env
 .env.*
