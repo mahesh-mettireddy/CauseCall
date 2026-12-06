@@ -192,6 +192,10 @@ def _load_incident_recovery_context(
 
     events = store.list_events(tenant_id, incident_id)
     proposals = store.list_proposals(tenant_id, incident_id)
+    operations = store.list_operations(tenant_id, incident_id)
+    verifications = store.list_verifications(tenant_id, incident_id)
+    latest_op = operations[-1] if operations else None
+    latest_verif = verifications[-1] if verifications else None
 
     now = datetime.now(timezone.utc)
     pending_prop: Optional[ProposalRecord] = None
@@ -216,8 +220,22 @@ def _load_incident_recovery_context(
     ctx_parts = [
         f"Incident ID: {inc.incident_id} | Title: {scrub_text(inc.title)[0]}",
         f"Status: {inc.status.value} | Revision: {inc.revision} | Severity: {inc.severity.value}",
-        f"Trace: {inc.trace_id} | Bad SHA: {inc.bad_sha} | Active Artifact: {inc.active_artifact_id}",
+        f"Trace: {inc.trace_id} | Bad SHA: {inc.bad_sha} | Fixed SHA: {inc.fixed_sha or 'none'} | Active Artifact: {inc.active_artifact_id}",
     ]
+    if pending_prop is not None:
+        ctx_parts.append(
+            f"Pending Proposal: {pending_prop.proposal_id} ({pending_prop.action_kind}, challenge={pending_prop.challenge_id}, rev={pending_prop.action_revision})"
+        )
+    if latest_op is not None:
+        ctx_parts.append(
+            f"Latest Operation: {latest_op.operation_id} status={latest_op.status} effects={json.dumps(latest_op.effects, default=str)}"
+        )
+    if latest_verif is not None:
+        ctx_parts.append(
+            f"Latest Regression Verification: passed={latest_verif.passed} same_input_verified={latest_verif.same_input_verified} pytest_passed={latest_verif.pytest_passed} verified_at={latest_verif.verified_at}"
+        )
+    if inc.resolved_at:
+        ctx_parts.append(f"Incident Resolved At: {inc.resolved_at}")
     if recent_lines:
         ctx_parts.append("Recent redacted events:\n" + "\n".join(recent_lines))
 

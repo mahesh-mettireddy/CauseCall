@@ -26,6 +26,7 @@ export interface VoiceTranscriptEvent {
 export interface VoiceLiveBarProps {
   session: DemoSessionInfo | null;
   incidentId?: string | null;
+  stateSyncKey?: string;
   pendingProposal?: ProposalRecord | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
   languageHint?: string;
@@ -91,6 +92,7 @@ const MAX_RECONNECT_ATTEMPTS = 2;
 export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   session,
   incidentId,
+  stateSyncKey,
   pendingProposal,
   voiceStatusInfo,
   languageHint: controlledLang,
@@ -175,7 +177,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const highRmsFramesRef = useRef(0);
   const wsConnectStartRef = useRef<number | null>(null);
   const firstAudioRecordedRef = useRef(false);
-  const lastSyncedIncidentRef = useRef<string | null | undefined>(incidentId);
+  const syncSignature = stateSyncKey || (incidentId || '');
+  const lastSyncedSignatureRef = useRef<string>(syncSignature);
   const onVoiceStateChangeRef = useRef(onVoiceStateChange);
   const connectVoiceRef = useRef<() => Promise<void>>(async () => {});
 
@@ -184,8 +187,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   }, [onVoiceStateChange]);
 
   useEffect(() => {
-    if (lastSyncedIncidentRef.current === incidentId) return;
-    lastSyncedIncidentRef.current = incidentId;
+    if (lastSyncedSignatureRef.current === syncSignature) return;
+    lastSyncedSignatureRef.current = syncSignature;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && sessionReadyRef.current) {
       wsRef.current.send(
         JSON.stringify({
@@ -195,7 +198,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         })
       );
     }
-  }, [effectiveLang, incidentId]);
+  }, [effectiveLang, incidentId, syncSignature]);
 
   const markInterrupted = useCallback(() => {
     setInterrupted(true);

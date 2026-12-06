@@ -450,7 +450,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       const seenKeys = new Set<string>();
 
       for (const evt of detail.events || []) {
-        if (evt.type === 'turn_started' && evt.payload?.message) {
+        if (evt.type === 'turn_started' && evt.payload?.message && evt.payload?.modality !== 'voice') {
           const text = String(evt.payload.message).trim();
           const turnKey = `user:${String(evt.payload.turn_id || evt.event_id)}`;
           if (text && !seenKeys.has(turnKey)) {
@@ -2558,6 +2558,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
               <VoiceLiveBar
                 session={session}
                 incidentId={incident.incident_id}
+                stateSyncKey={`${incident.incident_id}:${incident.revision}:${incident.status}:${activeProposal?.proposal_id || ''}:${activeProposal?.status || ''}:${activeOperation?.status || ''}`}
                 pendingProposal={activeProposal}
                 voiceStatusInfo={voiceStatusInfo}
                 languageHint={languageHint}
