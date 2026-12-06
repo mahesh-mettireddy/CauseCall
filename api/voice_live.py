@@ -570,7 +570,14 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         task.add_done_callback(lambda t: persist_tasks.discard(t))
 
     async def _consume_voice_quota() -> tuple[bool, str]:
-        nonlocal last_billed_seconds
+        nonlocal last_billed_seconds, session
+        if not bridge.native_live:
+            return True, ""
+        if store is not None:
+            with contextlib.suppress(Exception):
+                latest_sess = store.get_session(session.session_id)
+                if latest_sess is not None:
+                    session = latest_sess
         if _is_session_expired(session):
             return False, "Session expired."
         if store is not None and hasattr(store, "get_runtime_quota_config"):
@@ -588,6 +595,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         if store is not None:
             try:
                 updated = store.consume_session_quota(session.session_id, voice_seconds=delta)
+                session = updated
                 if hasattr(store, "renew_voice_lease") and elapsed % 5 == 0:
                     with contextlib.suppress(Exception):
                         store.renew_voice_lease(session.session_id, ttl_seconds=30)
@@ -752,9 +760,16 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                         language_hint=new_lang or None,
                         pending_proposal=prop.model_dump(mode="json") if prop is not None else None,
                     )
+                    if store is not None:
+                        with contextlib.suppress(Exception):
+                            refreshed = store.get_session(session.session_id)
+                            if refreshed is not None:
+                                session = refreshed
                     await websocket.send_json({
                         "type": "session_recovered",
                         "stream_id": bridge.stream_id,
+                        "native_live": bridge.native_live,
+                        "state": bridge.state.value,
                         "incident_id": new_inc,
                         "incident_revision": meta["revision"] if meta else None,
                         "incident_status": meta["status"] if meta else None,
@@ -789,6 +804,20 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                     transcript = str(data.get("transcript") or "")
                     sp_end = _parse_optional_ms(data.get("speech_end_ms"))
                     had_pending = bridge.pending_proposal is not None
+                    pending_action_kind = str((bridge.pending_proposal or {}).get("action_kind") or "")
+                    visitor_allowed_prop = (
+                        session.role == "visitor"
+                        and (not pending_action_kind or pending_action_kind == "stage_fixed_artifact")
+                    )
+                    if session.role not in ("reviewer", "visitor") or (session.role == "visitor" and had_pending and not visitor_allowed_prop):
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "forbidden_role",
+                            "status": 403,
+                            "message": "Your session role cannot confirm this external action proposal.",
+                            "retryable": False,
+                        })
+                        continue
                     res = bridge.evaluate_confirmation_speech(transcript, speech_end_ms=sp_end)
                     if not had_pending:
                         no_prop_payload: dict[str, Any] = {
@@ -806,14 +835,6 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                         if sp_end is not None:
                             no_prop_payload["speech_end_ms"] = sp_end
                         await websocket.send_json(no_prop_payload)
-                    elif res.accepted and session.role != "reviewer":
-                        await websocket.send_json({
-                            "type": "error",
-                            "code": "forbidden_role",
-                            "status": 403,
-                            "message": "Guest read-only sessions cannot authorize action execution.",
-                            "retryable": False,
-                        })
                     elif res.accepted and store is not None and hasattr(store, "append_audit_entry"):
                         with contextlib.suppress(Exception):
                             store.append_audit_entry(  # type: ignore[attr-defined]

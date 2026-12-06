@@ -521,14 +521,20 @@ async def generate_report(
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.1,
+                    max_output_tokens=2048,
                     thinking_config=build_thinking_config(get_flash_model(), level="LOW", legacy_budget=0),
                 ),
                 operation="report_synthesis",
             )
             if raw:
-                data = json.loads(raw)
-                exec_sum = (data.get("executive_summary") or "").strip()
-                cust_draft = (data.get("customer_reply_draft") or "").strip()
+                clean_raw = raw.strip()
+                if clean_raw.startswith("```"):
+                    clean_raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean_raw, flags=re.IGNORECASE | re.DOTALL).strip()
+                data = json.loads(clean_raw)
+                if not isinstance(data, dict):
+                    data = {}
+                exec_sum = str(data.get("executive_summary") or "").strip()
+                cust_draft = str(data.get("customer_reply_draft") or "").strip()
                 if exec_sum:
                     report.summary = mask_for_model(f"{banner_line}{exec_sum}", max_chars=4000)
                 if cust_draft:
@@ -558,6 +564,8 @@ async def generate_report(
                     if leak_result.passed:
                         report.customer_reply_draft = safe_draft
                         report.leak_check = leak_result
+                        report.write_back_allowed = True
+                        report.needs_human_edit = False
         except Exception as exc:
             logger.warning("LLM report synthesis fell back to deterministic draft: %s", exc)
 

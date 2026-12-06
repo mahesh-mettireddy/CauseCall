@@ -7,6 +7,7 @@ import {
   SandboxRegressionResult,
 } from '../contracts';
 import {
+  CauseCallApiError,
   exportIncidentReport,
   getProposalDiff,
   ProposalDiffResponse,
@@ -179,7 +180,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     };
   }, [proposal?.proposal_id, proposal?.action_revision, diffRetryTick]);
 
-  const isGuest = session !== null && session.role === 'guest_readonly';
+  const isGuest = !session || session.role === 'guest_readonly';
   const isExpired = proposal ? Date.parse(proposal.expires_at) <= nowMs : false;
   const isPending = proposal?.status === 'pending' && !isExpired;
   const latestVerification = verifications.length > 0 ? verifications[verifications.length - 1] : null;
@@ -234,6 +235,13 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       await onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Decision request failed');
+      if (err instanceof CauseCallApiError && (err.status === 409 || err.status === 408)) {
+        try {
+          await onUpdated();
+        } catch {
+          // ignore secondary refresh failure
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -267,6 +275,11 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       await onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Regression verification failed');
+      try {
+        await onUpdated();
+      } catch {
+        // ignore secondary refresh failure
+      }
     } finally {
       setBusy(false);
     }

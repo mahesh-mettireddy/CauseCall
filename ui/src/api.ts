@@ -502,7 +502,10 @@ export async function attachFilesToIncident(
       res,
       `Failed to attach ${att.filename} to incident`
     );
-    serverIds.push(String(raw.attachment_id || att.attachment_id));
+    const assignedId = String(raw.attachment_id || att.attachment_id);
+    att.attachment_id = assignedId;
+    att.file = undefined;
+    serverIds.push(assignedId);
   }
   return {
     attached: serverIds.length,
@@ -529,7 +532,7 @@ export async function resumeIncident(
   const res = await fetchWithTimeout(
     `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/resume`,
     { method: 'POST', signal },
-    10000
+    90000
   );
   return parseJsonOrThrow(res, 'Failed to resume investigation');
 }
@@ -649,10 +652,11 @@ export function subscribeIncidentEvents(
 
   const source = new EventSource(url, { withCredentials: true });
   let highestSeq = lastSeq;
-  let errorStreak = 0;
+  let rapidErrorStreak = 0;
+  let lastErrorAt = 0;
 
   const handleRaw = (e: MessageEvent) => {
-    errorStreak = 0;
+    rapidErrorStreak = 0;
     try {
       const parsed = JSON.parse(e.data) as CanonicalEventEnvelope;
       if (typeof parsed.seq === 'number') {
@@ -700,18 +704,27 @@ export function subscribeIncidentEvents(
   eventNames.forEach((name) => source.addEventListener(name, handleRaw));
   source.onmessage = handleRaw;
   source.onerror = async (err) => {
-    errorStreak += 1;
-    if (errorStreak >= 3 || source.readyState === EventSource.CLOSED) {
-      source.close();
-      try {
-        const probe = await fetchWithTimeout(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {}, 6000);
-        if (probe.status === 401) {
-          setStoredSession(null);
-          notifyAuthExpired('Session expired');
-        }
-      } catch {
-        // ignore probe failure after close
+    const now = Date.now();
+    // Server cleanly closes SSE stream after ~25s idle heartbeats; only count rapid consecutive failures
+    if (lastErrorAt > 0 && now - lastErrorAt < 8000) {
+      rapidErrorStreak += 1;
+    } else {
+      rapidErrorStreak = 1;
+    }
+    lastErrorAt = now;
+    try {
+      const probe = await fetchWithTimeout(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {}, 6000);
+      if (probe.status === 401) {
+        source.close();
+        setStoredSession(null);
+        notifyAuthExpired('Session expired');
+        return;
       }
+    } catch {
+      // keep error streak logic below
+    }
+    if (rapidErrorStreak >= 3 || source.readyState === EventSource.CLOSED) {
+      source.close();
     }
     if (onError) onError(err);
   };

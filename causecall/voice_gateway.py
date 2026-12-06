@@ -780,22 +780,10 @@ def _merge_transcript_chunk(existing: str, chunk: str) -> str:
     return f"{ex_stripped} {ch_stripped}"
 
 
-def _is_clarifying_followup_question(incident: Any, question: str) -> bool:
-    """Return True when incident already has a verified report and user is asking read-only Q&A."""
-    if incident is None or not getattr(incident, "verified_report_ref", None):
-        return False
-    status_val = getattr(incident.status, "value", str(incident.status))
-    if status_val not in {
-        IncidentStatus.ROOT_CAUSE_VERIFIED.value,
-        IncidentStatus.ACTION_PROPOSED.value,
-        IncidentStatus.AWAITING_APPROVAL.value,
-        IncidentStatus.REMEDIATION_STAGED.value,
-        IncidentStatus.RESOLVED.value,
-    }:
-        return False
+def _has_reinvestigate_intent(question: str) -> bool:
     q = (question or "").strip().lower()
     if not q:
-        return True
+        return False
     reinvestigate_markers = (
         "re-investigate",
         "reinvestigate",
@@ -810,7 +798,23 @@ def _is_clarifying_followup_question(incident: Any, question: str) -> bool:
         "check again",
         "different module",
     )
-    return not any(marker in q for marker in reinvestigate_markers)
+    return any(marker in q for marker in reinvestigate_markers)
+
+
+def _is_clarifying_followup_question(incident: Any, question: str) -> bool:
+    """Return True when incident already has a verified report and user is asking read-only Q&A."""
+    if incident is None or not getattr(incident, "verified_report_ref", None):
+        return False
+    status_val = getattr(incident.status, "value", str(incident.status))
+    if status_val not in {
+        IncidentStatus.ROOT_CAUSE_VERIFIED.value,
+        IncidentStatus.ACTION_PROPOSED.value,
+        IncidentStatus.AWAITING_APPROVAL.value,
+        IncidentStatus.REMEDIATION_STAGED.value,
+        IncidentStatus.RESOLVED.value,
+    }:
+        return False
+    return not _has_reinvestigate_intent(question)
 
 
 def _safe_sse_event_publisher():
@@ -1033,9 +1037,20 @@ async def _default_get_incident_status(
     latest_verif = verifs[-1] if verifs else None
     report_summary = None
     if inc.verified_report_ref:
-        rep = deps.state_store.get_report(tenant_id, incident_id, inc.verified_report_ref)
-        if isinstance(rep, dict):
-            report_summary = rep.get("summary") or rep.get("root_cause")
+        events = deps.state_store.list_events(tenant_id, incident_id) or []
+        for evt in reversed(events):
+            if getattr(evt, "type", None) == "report_ready" or str(getattr(evt, "type", "")) == "EventType.REPORT_READY":
+                payload = getattr(evt, "payload", None) or {}
+                if isinstance(payload, dict) and payload.get("summary"):
+                    report_summary = str(payload["summary"])
+                    break
+        if report_summary is None:
+            with contextlib.suppress(Exception):
+                from engine.orchestrator import get_investigation_store
+
+                rep = get_investigation_store().get_report(inc.verified_report_ref)
+                if rep is not None:
+                    report_summary = getattr(rep, "summary", None)
     return scrub_payload({
         "incident_id": inc.incident_id,
         "status": inc.status.value,
@@ -1120,12 +1135,30 @@ async def _default_investigate_incident(
             "verified_claims_count": report.verified_claims_count,
         })
 
+    if not (incident_id or "").strip():
+        return {"error": "No incident is open yet. Trigger Scenario A/B or create an incident first."}
+
     incident = deps.state_store.get_incident(tenant_id, incident_id)
     if incident is None:
         return {"error": f"Incident {incident_id} not found in tenant scope."}
 
     from causecall.action_service import ActionService
     from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+
+    coordinator = get_turn_coordinator()
+    status_val = getattr(incident.status, "value", str(incident.status))
+    if (
+        status_val in {IncidentStatus.INVESTIGATING.value, IncidentStatus.VERIFYING.value}
+        and coordinator.has_active_turn(tenant_id, incident.incident_id)
+        and not _has_reinvestigate_intent(question)
+    ):
+        return scrub_payload({
+            "incident_id": incident.incident_id,
+            "incident_status": status_val,
+            "incident_revision": incident.revision,
+            "already_in_progress": True,
+            "message": "Investigation is already running on the backend; do not restart it. Summary will arrive momentarily.",
+        })
 
     workflow = deps.workflow
     if workflow is None:
@@ -1139,7 +1172,7 @@ async def _default_investigate_incident(
             store=deps.state_store,
             action_service=action_svc,
             sandbox_client=deps.sandbox_client,
-            coordinator=get_turn_coordinator(),
+            coordinator=coordinator,
             event_publisher=publisher,
         )
 
@@ -1402,6 +1435,7 @@ class GeminiLiveSessionBridge:
         self._recv_task: Optional[asyncio.Task[None]] = None
         self._closed: bool = False
         self._readback_invalidated: bool = False
+        self._suppress_model_turn: bool = False
         self._state_lock = asyncio.Lock()
 
     def _enqueue_nowait(self, item: dict[str, Any] | OutboundAudioFrame | None) -> None:
@@ -1617,9 +1651,7 @@ class GeminiLiveSessionBridge:
             if not task.done():
                 task.cancel()
         self._active_tool_tasks.clear()
-        for task in list(self._background_tool_tasks):
-            if not task.done():
-                task.cancel()
+        # Allow durable background workflow runs to complete in StateStore without WS coupling
         self._background_tool_tasks.clear()
 
         if self._recv_task is not None and not self._recv_task.done():
@@ -1679,14 +1711,23 @@ class GeminiLiveSessionBridge:
         self.incident_context = incident_context
         if language_hint:
             self.language_hint = scrub_text(language_hint, max_chars=32)[0] or self.language_hint
-        if pending_proposal is not None or self.pending_proposal is not None:
+        prev_prop = self.pending_proposal
+        prev_prop_key = (
+            (prev_prop.get("proposal_id"), prev_prop.get("action_revision"), prev_prop.get("status"))
+            if isinstance(prev_prop, dict)
+            else None
+        )
+        next_prop_key = (
+            (pending_proposal.get("proposal_id"), pending_proposal.get("action_revision"), pending_proposal.get("status"))
+            if isinstance(pending_proposal, dict)
+            else None
+        )
+        if next_prop_key != prev_prop_key:
             self.set_pending_proposal(pending_proposal)
 
         if self._closed or not self.native_live or self._live_session is None:
             return False
         if not incident_context and not self.language_hint:
-            return True
-        if not hasattr(self._live_session, "send_client_content"):
             return True
         try:
             from google.genai import types  # type: ignore[import]
@@ -1699,10 +1740,13 @@ class GeminiLiveSessionBridge:
                 ),
                 max_chars=1500,
             )
-            await self._live_session.send_client_content(
-                turns=[types.Content(role="user", parts=[types.Part(text=sync_msg)])],
-                turn_complete=False,
-            )
+            if hasattr(self._live_session, "send_realtime_input"):
+                await self._live_session.send_realtime_input(text=sync_msg)
+            elif hasattr(self._live_session, "send_client_content"):
+                await self._live_session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=sync_msg)])],
+                    turn_complete=False,
+                )
             return True
         except Exception as exc:
             logger.debug("Gemini Live update_context skipped: %s", _scrub_error(exc))
@@ -1747,6 +1791,8 @@ class GeminiLiveSessionBridge:
         async with self._state_lock:
             self._finalize_utterance("assistant", interrupted=True, msg_gen=self.turn_generation)
             self._assistant_turn_has_out_tx = False
+            if reason == "client_barge_in":
+                self._suppress_model_turn = True
             self.turn_generation += 1
             new_gen = self.turn_generation
 
@@ -1912,31 +1958,45 @@ class GeminiLiveSessionBridge:
 
     async def _handle_server_message(self, message: Any) -> None:
         msg_gen = self.turn_generation
+        top_interaction_status = getattr(message, "interaction_status", None)
 
-        # 1. Tool call cancellation from Gemini
+        # 1. Tool call cancellation from Gemini (cancel active tool calls without firing duplicate barge-in)
         tool_cancel = getattr(message, "tool_call_cancellation", None)
         if tool_cancel is not None:
-            await self.handle_barge_in(reason="gemini_tool_call_cancellation")
+            for task in list(self._active_tool_tasks):
+                if not task.done():
+                    task.cancel()
             return
 
         # 2. Server content (interruption, transcriptions, audio parts, turn completion)
         content = getattr(message, "server_content", None)
         if content is not None:
             if getattr(content, "interrupted", False) is True:
+                self._suppress_model_turn = False
                 await self.handle_barge_in(reason="gemini_interrupted")
                 return
 
             interim_in = getattr(content, "interim_input_transcription", None)
             if interim_in and getattr(interim_in, "text", None):
+                self._suppress_model_turn = False
                 self._open_or_update_utterance("user", str(interim_in.text), msg_gen=self.turn_generation)
 
             in_tx = getattr(content, "input_transcription", None)
             if in_tx is not None:
+                self._suppress_model_turn = False
                 in_text = str(getattr(in_tx, "text", None) or "")
                 if in_text.strip():
                     self._open_or_update_utterance("user", in_text, msg_gen=self.turn_generation)
                 if getattr(in_tx, "finished", False) is True:
                     self._finalize_utterance("user", interrupted=False, msg_gen=self.turn_generation)
+
+            turn_complete = getattr(content, "turn_complete", False) is True
+            gen_complete = getattr(content, "generation_complete", False) is True
+
+            if self._suppress_model_turn:
+                if turn_complete or gen_complete:
+                    self._suppress_model_turn = False
+                return
 
             # Drop late model output chunks if turn_generation advanced since dispatch
             if msg_gen != self.turn_generation:
@@ -1987,9 +2047,7 @@ class GeminiLiveSessionBridge:
                         if raw_pt and not self._assistant_turn_has_out_tx and not raw_pt.startswith("**"):
                             self._open_or_update_utterance("assistant", raw_pt, msg_gen=msg_gen)
 
-            turn_complete = getattr(content, "turn_complete", False) is True
-            gen_complete = getattr(content, "generation_complete", False) is True
-            interaction_status = getattr(message, "interaction_status", None)
+            interaction_status = top_interaction_status or getattr(content, "interaction_status", None)
             if (turn_complete or gen_complete) and msg_gen == self.turn_generation:
                 self._finalize_utterance("user", interrupted=False, msg_gen=msg_gen)
                 self._finalize_utterance("assistant", interrupted=False, msg_gen=msg_gen)
@@ -2001,6 +2059,16 @@ class GeminiLiveSessionBridge:
                     else VoiceState.LISTENING
                 )
                 self._emit_state(next_st)
+        elif top_interaction_status == "IDLE" and not self._active_tool_tasks and self.state in {
+            VoiceState.SPEAKING,
+            VoiceState.INVESTIGATING,
+        }:
+            next_st = (
+                VoiceState.AWAITING_APPROVAL
+                if self.pending_proposal
+                else VoiceState.LISTENING
+            )
+            self._emit_state(next_st)
 
         # 3. Function calls (strictly read + draft proposal)
         tool_call = getattr(message, "tool_call", None)
@@ -2088,6 +2156,8 @@ class GeminiLiveSessionBridge:
                 "error": _scrub_error(exc),
                 "turn_generation": self.turn_generation,
             })
+            return
+        if isinstance(res, dict) and res.get("abstention_reason") == "turn_cancelled":
             return
         scrubbed_result = scrub_payload(res)
         self._emit_investigation_update(scrubbed_result)
@@ -2178,7 +2248,42 @@ class GeminiLiveSessionBridge:
                     timeout=self.tool_deps.tool_timeout_seconds,
                 )
             except asyncio.CancelledError:
+                if name == "investigate_incident" and self.tool_deps.state_store is not None and not self._closed:
+                    eff_inc = str(args.get("incident_id") or self.incident_id or "")
+                    self._background_tool_tasks.add(exec_task)
+                    exec_task.add_done_callback(
+                        lambda t, cid=call_id, iid=eff_inc: asyncio.create_task(
+                            self._on_background_investigation_done(t, cid, iid)
+                        )
+                    )
+                    self._enqueue_nowait({
+                        "type": "tool_completed",
+                        "tool_name": name,
+                        "call_id": call_id,
+                        "turn_generation": started_gen,
+                        "summary": "Investigation moved to background.",
+                        "result": {"incident_id": eff_inc, "status": "investigating"},
+                    })
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call_id,
+                            name=name,
+                            response={"incident_id": eff_inc, "status": "investigating"},
+                        )
+                    )
+                    if responses and not self._closed and self._live_session is not None:
+                        with contextlib.suppress(Exception):
+                            await self._live_session.send_tool_response(function_responses=responses)
+                    return
                 exec_task.cancel()
+                if not self._closed:
+                    self._enqueue_nowait({
+                        "type": "tool_failed",
+                        "tool_name": name,
+                        "call_id": call_id,
+                        "error": "Tool call interrupted.",
+                        "turn_generation": started_gen,
+                    })
                 return
             except asyncio.TimeoutError:
                 if name == "investigate_incident" and self.tool_deps.state_store is not None and not self._closed:

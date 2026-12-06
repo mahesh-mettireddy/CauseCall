@@ -84,10 +84,10 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
   }, [onRefreshIncidents, statusFilter, severityFilter]);
 
   useEffect(() => {
-    if (session?.session_id && !sharedIncidents) {
-      fetchIncidents();
+    if (session?.session_id) {
+      void fetchIncidents();
     }
-  }, [fetchIncidents, session?.session_id, sharedIncidents]);
+  }, [fetchIncidents, session?.session_id]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

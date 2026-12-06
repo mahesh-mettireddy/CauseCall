@@ -1911,8 +1911,9 @@ class CauseCallWorkflow:
         tok = bind_session_provider_budget(self._store, session.session_id)
         try:
             final_state: WorkflowState = await self._graph.ainvoke(initial)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._coordinator.finish_turn(session.tenant_id, incident_id, turn_rev)
+            is_cancel = isinstance(exc, asyncio.CancelledError)
             if not isinstance(exc, (StoreNotFoundError, StoreConflictError)):
                 try:
                     latest_err = self._store.get_incident(session.tenant_id, incident_id)
@@ -1921,27 +1922,32 @@ class CauseCallWorkflow:
                         and latest_err.status == IncidentStatus.INVESTIGATING
                         and not self._coordinator.has_active_turn(session.tenant_id, incident_id)
                     ):
+                        target_status = (
+                            IncidentStatus.REOPENED.value
+                            if is_cancel and latest_err.verified_report_ref
+                            else (IncidentStatus.DETECTED.value if is_cancel else IncidentStatus.FAILED.value)
+                        )
                         updated_err = self._store.update_incident_cas(
                             session.tenant_id,
                             incident_id,
                             latest_err.revision,
-                            {"status": IncidentStatus.FAILED.value},
+                            {"status": target_status},
                         )
                         self._save_checkpoint_safe(
                             session.tenant_id,
                             incident_id,
                             turn_id=turn_id,
-                            step_name="error",
+                            step_name="cancelled" if is_cancel else "error",
                             revision=updated_err.revision,
-                            status="failed",
-                            payload={"error": str(exc)[:300]},
+                            status="cancelled" if is_cancel else "failed",
+                            payload={"error": str(exc)[:300] or "cancelled"},
                         )
                         self._emit(
                             session.tenant_id,
                             incident_id,
-                            EventType.ERROR,
+                            EventType.TURN_CANCELLED if is_cancel else EventType.ERROR,
                             updated_err.revision,
-                            {"turn_id": turn_id, "message": str(exc)[:300]},
+                            {"turn_id": turn_id, "message": str(exc)[:300] or "cancelled"},
                             turn_id=turn_id,
                         )
                 except Exception as cleanup_exc:

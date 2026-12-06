@@ -90,7 +90,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [resetModalOpen]);
 
-  const isGuest = session !== null && session.role === 'guest_readonly';
+  const isGuest = !session || session.role === 'guest_readonly';
 
   useEffect(() => {
     return () => {
@@ -132,7 +132,11 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       const tx = await executeSandboxTransaction(req, ctrl.signal);
       setResult(tx);
       await loadRevision();
-      await onIncidentsChanged?.();
+      try {
+        await onIncidentsChanged?.();
+      } catch {
+        // Non-blocking refresh
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setError('Sandbox transfer cancelled by operator.');

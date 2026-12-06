@@ -102,6 +102,7 @@ interface WorkspaceScreenProps {
   sharedIncidentsLoading?: boolean;
   onRefreshIncidents?: () => Promise<void> | void;
   selectedIncidentId: string | null;
+  workspaceFocusTick?: number;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
   defaultTargetRepo?: string;
   defaultJiraProject?: string;
@@ -146,27 +147,32 @@ function mapEvidenceToCards(
     }
   }
   for (const art of artifacts) {
-    if (art.kind === 'evidence_card') {
+    if (['evidence_card', 'log_excerpt', 'code_diff', 'runbook'].includes(art.kind)) {
       const d = art.data || {};
       if (d.card && typeof d.card === 'object') {
         cards.push(d.card as EvidenceCard);
       } else {
+        const inferredSource =
+          d.source_type ||
+          (art.kind === 'code_diff' ? 'code' : art.kind === 'runbook' ? 'doc' : 'log');
         cards.push({
           card_id: String(d.card_id || art.artifact_id),
           specialist: String(d.specialist || 'Verifier'),
-          source_type: (d.source_type as EvidenceCard['source_type']) || 'log',
+          source_type: inferredSource as EvidenceCard['source_type'],
           pointer:
             (d.pointer as Record<string, any>) || {
               source_id: art.provenance_key || art.artifact_id,
+              ...(d.path ? { path: d.path } : {}),
+              ...(d.file_path ? { path: d.file_path } : {}),
             },
-          snippet: String(d.snippet || art.summary || ''),
+          snippet: String(d.snippet || d.excerpt || d.diff || d.content || art.summary || ''),
           claim: String(d.claim || art.title),
           stance: (d.stance as EvidenceCard['stance']) || 'supports',
           observed_at: String(d.observed_at || art.created_at),
           verification: {
             status: d.status === 'dropped' ? 'dropped' : 'verified',
             reason: String(d.reason || art.summary),
-            evidence_level: (d.evidence_level as any) || 'SOURCE_VALIDATED',
+            evidence_level: (d.evidence_level || art.verification_level || 'SOURCE_VALIDATED') as any,
             provenance_key: art.provenance_key,
           },
         });
@@ -290,6 +296,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   sharedIncidentsLoading = false,
   onRefreshIncidents,
   selectedIncidentId,
+  workspaceFocusTick = 0,
   voiceStatusInfo,
   defaultTargetRepo = 'mahesh-mettireddy/causecall',
   defaultJiraProject = 'CAUSE',
@@ -379,6 +386,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const turnAbortRef = useRef<AbortController | null>(null);
   const supersededAbortRef = useRef(false);
   const userStoppedRef = useRef(false);
+  const activeIncidentIdRef = useRef<string | null>(selectedIncidentId);
   const latestIncidentRevRef = useRef<{ id: string; rev: number }>({ id: '', rev: 0 });
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const approvalSectionRef = useRef<HTMLDivElement>(null);
@@ -400,12 +408,19 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     (session?.role === 'reviewer' || session?.role === 'visitor');
 
   const loadRecentIncidents = useCallback(async () => {
-    await onRefreshIncidents?.();
+    try {
+      await onRefreshIncidents?.();
+    } catch {
+      // Non-blocking refresh; IncidentsScreen handles explicit fetch errors
+    }
   }, [onRefreshIncidents]);
 
   const loadIncidentBundle = useCallback(async (id: string, opts?: { force?: boolean }): Promise<IncidentRecord | null> => {
     try {
       const detail = await getIncidentDetail(id);
+      if (activeIncidentIdRef.current !== id) {
+        return null;
+      }
       if (
         !opts?.force &&
         latestIncidentRevRef.current.id === id &&
@@ -418,9 +433,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setArtifacts(detail.artifacts || []);
       setEvents((prev) => {
         const incoming = detail.events || [];
-        if (incoming.length === 0) return prev;
+        if (incoming.length === 0) {
+          return prev.length > 0 && prev[0]?.incident_id === id ? prev : [];
+        }
         const maxIncomingSeq = incoming.reduce((mx, e) => Math.max(mx, e.seq || 0), 0);
-        const tailLive = prev.filter((e) => (e.seq || 0) > maxIncomingSeq);
+        const tailLive = prev.filter((e) => e.incident_id === id && (e.seq || 0) > maxIncomingSeq);
         return tailLive.length > 0 ? [...incoming, ...tailLive] : incoming;
       });
       setProposals(detail.proposals || []);
@@ -430,6 +447,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setReportTrust(detail.report?.trust);
       if (detail.incident.status !== 'INVESTIGATING' && detail.incident.status !== 'VERIFYING') {
         setReconcilingTurn(false);
+        setActiveVoiceTool((prev) => (prev?.name === 'investigate_incident' ? null : prev));
         if (detail.incident.status === 'FAILED' && !turnAbortRef.current) {
           const errEvts = (detail.events || []).filter((e) => e.type === 'error');
           const lastErr = errEvts[errEvts.length - 1];
@@ -534,6 +552,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   }, [onSelectIncident]);
 
   useEffect(() => {
+    activeIncidentIdRef.current = selectedIncidentId;
     if (!selectedIncidentId) {
       latestIncidentRevRef.current = { id: '', rev: 0 };
       setIncident(null);
@@ -578,7 +597,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setSelectedContextArtifactId('');
       setActiveVoiceTool(null);
     }
-    loadIncidentBundle(selectedIncidentId);
+    loadIncidentBundle(selectedIncidentId, { force: true });
 
     const unsubscribe = subscribeIncidentEvents(
       selectedIncidentId,
@@ -625,6 +644,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           ].includes(evt.type)
         ) {
           loadIncidentBundle(selectedIncidentId);
+          void loadRecentIncidents();
         }
       },
       undefined,
@@ -632,7 +652,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     );
 
     return () => unsubscribe();
-  }, [selectedIncidentId, loadIncidentBundle]);
+  }, [selectedIncidentId, workspaceFocusTick, loadIncidentBundle, loadRecentIncidents]);
 
   // Continuous bounded status reconciliation while server reports a non-terminal active turn
   useEffect(() => {
@@ -814,11 +834,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         const res = await uploadIngestFile(file);
         uploaded.push({ ...res, file });
       }
-      const next = [...attachments, ...uploaded];
-      setAttachments(next);
       if (incident) {
         await attachFilesToIncident(incident.incident_id, uploaded);
       }
+      setAttachments((prev) => [...prev, ...uploaded]);
       await onRefreshSession?.();
     } catch (err) {
       setAttachmentError(err instanceof Error ? err.message : 'File upload failed');
@@ -865,13 +884,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     const isAsk = steeringAction === 'ask';
 
     try {
-      if (attachedList.some((a) => Boolean(a.file))) {
-        await attachFilesToIncident(
-          targetIncident.incident_id,
-          attachedList,
-          abortCtrl.signal
-        );
-      }
+      const resolvedAttachmentIds = attachedList.some((a) => Boolean(a.file))
+        ? (
+            await attachFilesToIncident(
+              targetIncident.incident_id,
+              attachedList,
+              abortCtrl.signal
+            )
+          ).attachment_ids
+        : attachedList.map((a) => a.attachment_id);
       const resp = await submitIncidentTurn(
         targetIncident.incident_id,
         {
@@ -886,7 +907,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           language_hint: languageHint || undefined,
           steering_action: steeringAction,
           read_only: isAsk,
-          attachment_ids: attachedList.map((a) => a.attachment_id),
+          attachment_ids: resolvedAttachmentIds,
         },
         abortCtrl.signal
       );
@@ -968,7 +989,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
 
   const handleUnifiedSubmit = async (overrideText?: string) => {
     const rawText = (overrideText ?? composerText).trim();
-    if (!rawText || sendingTurn) return;
+    if (!rawText || sendingTurn || launchingScenario !== null) return;
     if (!canMutate) {
       setTurnError(
         'Guest read-only sessions cannot run new investigation turns. Switch to an Active session.'
@@ -1000,6 +1021,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         description: rawDesc.slice(0, 2000),
         severity: 'P2',
       });
+      activeIncidentIdRef.current = created.incident_id;
       latestIncidentRevRef.current = { id: created.incident_id, rev: created.revision };
       setIncident(created);
       onSelectIncident(created.incident_id);
@@ -1039,6 +1061,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         return;
       }
       const detail = await getIncidentDetail(tx.incident_id);
+      activeIncidentIdRef.current = detail.incident.incident_id;
       latestIncidentRevRef.current = { id: detail.incident.incident_id, rev: detail.incident.revision };
       setIncident(detail.incident);
       onSelectIncident(tx.incident_id);
@@ -1079,6 +1102,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setCustomTitle('');
       setCustomDescription('');
       setCustomTraceId('');
+      activeIncidentIdRef.current = created.incident_id;
       latestIncidentRevRef.current = { id: created.incident_id, rev: created.revision };
       setIncident(created);
       onSelectIncident(created.incident_id);
@@ -1113,14 +1137,38 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const handleResume = async () => {
     if (!incident || steeringBusy) return;
     setSteeringBusy(true);
+    setSendingTurn(true);
+    setReconcilingTurn(false);
     setTurnError(null);
+    const abortCtrl = new AbortController();
+    turnAbortRef.current = abortCtrl;
     try {
-      await resumeIncident(incident.incident_id);
+      await resumeIncident(incident.incident_id, abortCtrl.signal);
       setPaused(false);
-      await loadIncidentBundle(incident.incident_id);
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
+      await onRefreshSession?.();
     } catch (err) {
-      setTurnError(err instanceof Error ? err.message : 'Resume failed');
+      const isTimeout =
+        (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+        (err instanceof CauseCallApiError && err.status === 408);
+      if (isTimeout) {
+        setPaused(false);
+        setReconcilingTurn(true);
+        setTurnError('Resumed investigation is still running on server; syncing live server status…');
+        const synced = await loadIncidentBundle(incident.incident_id, { force: true });
+        if (synced && synced.status !== 'INVESTIGATING' && synced.status !== 'VERIFYING') {
+          setReconcilingTurn(false);
+          if (synced.status !== 'FAILED') setTurnError(null);
+        }
+        await loadRecentIncidents();
+        await onRefreshSession?.();
+      } else {
+        setTurnError(err instanceof Error ? err.message : 'Resume failed');
+      }
     } finally {
+      if (turnAbortRef.current === abortCtrl) turnAbortRef.current = null;
+      setSendingTurn(false);
       setSteeringBusy(false);
     }
   };
@@ -1135,6 +1183,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       await stopIncident(incident.incident_id);
       setPaused(false);
       await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
     } catch (err) {
       if (!(err instanceof CauseCallApiError && err.status === 404)) {
         setTurnError(err instanceof Error ? err.message : 'Stop request failed');
@@ -1194,9 +1243,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   );
   const hasOpenProposalOrOp = Boolean(
     isPendingProposal ||
-      activeProposal?.status === 'approved' ||
-      (activeOperation &&
-        ['PENDING', 'EXECUTING', 'COMPLETED', 'PARTIAL', 'UNKNOWN'].includes(activeOperation.status))
+      ['RESERVED', 'EXECUTING', 'UNKNOWN', 'PARTIAL'].includes(activeOperation?.status || '') ||
+      (activeOperation?.status === 'COMPLETED' && incident?.status === 'REMEDIATION_STAGED')
   );
   const canDraftProposal = Boolean(
     incident &&
@@ -1239,6 +1287,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       await onRefreshSession?.();
     } catch (err) {
       setDockActionError(err instanceof Error ? err.message : 'Approval request failed');
+      if (err instanceof CauseCallApiError && (err.status === 409 || err.status === 408)) {
+        await loadIncidentBundle(incident.incident_id, { force: true });
+        await loadRecentIncidents();
+      }
     } finally {
       setDockActionBusy(false);
     }
@@ -1278,6 +1330,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       await onRefreshSession?.();
     } catch (err) {
       setDockActionError(err instanceof Error ? err.message : 'Verification failed');
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
     } finally {
       setDockActionBusy(false);
     }
@@ -1296,7 +1350,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       a.href = url;
       a.download = `${incident.incident_id}-redacted-report.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setReportNotice(
         rep.gcs_export?.exported && rep.gcs_export.uri
           ? `Report downloaded and archived to private storage (${rep.gcs_export.uri}).`
@@ -1323,7 +1377,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       a.href = url;
       a.download = `${incident.incident_id}-handover.md`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
   };
 
@@ -1507,13 +1561,13 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     if (sendingTurn || launchingScenario !== null || incident?.status === 'INVESTIGATING' || incident?.status === 'VERIFYING') {
       return 'in_progress';
     }
-    if (isPendingProposal || (activeProposal && incident?.status !== 'RESOLVED' && verifications.length === 0)) {
+    if (isPendingProposal || (activeProposal?.status === 'approved' && incident?.status === 'REMEDIATION_STAGED')) {
       return 'proposed';
     }
     if (incident?.status === 'RESOLVED' || incident?.status === 'ROOT_CAUSE_VERIFIED' || reportTrust?.policy_action === 'CONCLUDE') {
       return 'verified_finding';
     }
-    if (incident?.status === 'NEEDS_EVIDENCE' || reportTrust?.policy_action === 'ABSTAIN') {
+    if (incident?.status === 'FAILED' || incident?.status === 'NEEDS_EVIDENCE' || reportTrust?.policy_action === 'ABSTAIN') {
       return 'insufficient';
     }
     if (reportTrust?.gate_outcome === 'SUPPORTED_HYPOTHESIS' || independentVerification?.status === 'disputed') {
@@ -1522,11 +1576,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     if (evidenceCards.length > 0 || artifacts.length > 0) {
       return 'evidence_discovered';
     }
-    if (incident?.status === 'DETECTED') {
-      return 'detected';
-    }
-    return 'in_progress';
-  }, [sendingTurn, launchingScenario, incident?.status, reportTrust, isPendingProposal, activeProposal, verifications, independentVerification?.status, evidenceCards.length, artifacts.length]);
+    return 'detected';
+  }, [sendingTurn, launchingScenario, incident?.status, reportTrust, isPendingProposal, activeProposal?.status, independentVerification?.status, evidenceCards.length, artifacts.length]);
 
   const composerBlock = (
     <div className="w-full space-y-2.5">
@@ -1846,7 +1897,12 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   variant="hero"
                   investigatingExternal={sendingTurn || launchingScenario !== null}
                   onLanguageHintChange={handleLanguageHintChange}
-                  onVoiceStateChange={onVoiceStateChange}
+                  onVoiceStateChange={(st, native) => {
+                  onVoiceStateChange?.(st, native);
+                  if (['ready', 'error', 'disconnected', 'unavailable'].includes(st)) {
+                    setActiveVoiceTool(null);
+                  }
+                }}
                   onTranscriptEvent={handleVoiceTranscriptEvent}
                   onProposalReadback={() => {
                     loadRecentIncidents();
@@ -2566,7 +2622,12 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 investigatingExternal={sendingTurn}
                 onLanguageHintChange={handleLanguageHintChange}
                 onAuthRequired={onOpenSessionModal}
-                onVoiceStateChange={onVoiceStateChange}
+                onVoiceStateChange={(st, native) => {
+                  onVoiceStateChange?.(st, native);
+                  if (['ready', 'error', 'disconnected', 'unavailable'].includes(st)) {
+                    setActiveVoiceTool(null);
+                  }
+                }}
                 onTranscriptEvent={handleVoiceTranscriptEvent}
                 onProposalReadback={() => {
                   loadIncidentBundle(incident.incident_id);

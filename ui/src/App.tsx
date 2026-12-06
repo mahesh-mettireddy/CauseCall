@@ -87,6 +87,8 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [lightTheme, setLightTheme] = useState(false);
   const lastActivityAtRef = useRef<number>(Date.now());
+  const lastRenewAttemptRef = useRef<number>(0);
+  const [workspaceFocusTick, setWorkspaceFocusTick] = useState(0);
   const bootstrappedRef = useRef(false);
 
   const refreshSystemStatus = useCallback(async () => {
@@ -129,7 +131,7 @@ export default function App() {
     try {
       const next = await getDemoSession();
       setSession(next);
-      setSessionState(next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSessionState(next.role !== 'guest_readonly' && next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
       setSessionNotice(null);
     } catch (err) {
       if (err instanceof CauseCallApiError && err.status === 401) {
@@ -152,7 +154,7 @@ export default function App() {
         reviewer_label: 'visitor',
       });
       setSession(visitorSession);
-      setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSessionState(visitorSession.role !== 'guest_readonly' && visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
       setSelectedIncidentId(null);
       setIncidents([]);
       await refreshIncidents().catch(() => {});
@@ -206,7 +208,7 @@ export default function App() {
           completed = true;
           if (!cancelled) {
             setSession(existing);
-            setSessionState(existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+            setSessionState(existing.role !== 'guest_readonly' && existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
             setSessionNotice(null);
           }
           return;
@@ -223,7 +225,7 @@ export default function App() {
         completed = true;
         if (!cancelled) {
           setSession(visitorSession);
-          setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionState(visitorSession.role !== 'guest_readonly' && visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
           setSessionNotice(null);
         }
         return;
@@ -282,7 +284,6 @@ export default function App() {
 
   // Live 5s countdown ticker + bounded authenticated idle renewal while active
   useEffect(() => {
-    let lastRenewAttempt = 0;
     const timer = window.setInterval(() => {
       const now = Date.now();
       setNowMs(now);
@@ -307,14 +308,14 @@ export default function App() {
           absRemaining > 15_000 &&
           sessionState !== 'renewing' &&
           sessionState !== 'quota_exhausted' &&
-          now - lastRenewAttempt >= 30_000
+          now - lastRenewAttemptRef.current >= 30_000
         ) {
-          lastRenewAttempt = now;
+          lastRenewAttemptRef.current = now;
           setSessionState('renewing');
           renewDemoSession()
             .then((renewed) => {
               setSession(renewed);
-              setSessionState(renewed.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+              setSessionState(renewed.role !== 'guest_readonly' && renewed.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
             })
             .catch(() => {
               setSessionState((prev) => (prev === 'quota_exhausted' ? 'quota_exhausted' : 'expiring'));
@@ -387,6 +388,7 @@ export default function App() {
 
   const openIncidentInWorkspace = (incidentId: string) => {
     setSelectedIncidentId(incidentId);
+    setWorkspaceFocusTick((t) => t + 1);
     setActiveView('workspace');
   };
 
@@ -551,6 +553,7 @@ export default function App() {
             sharedIncidentsLoading={incidentsLoading}
             onRefreshIncidents={refreshIncidents}
             selectedIncidentId={selectedIncidentId}
+            workspaceFocusTick={workspaceFocusTick}
             voiceStatusInfo={voiceStatusInfo}
             defaultTargetRepo={readiness?.defaults?.target_repo}
             defaultJiraProject={readiness?.defaults?.target_jira_project}
@@ -675,7 +678,7 @@ export default function App() {
           const tenantChanged =
             next.tenant_id !== session?.tenant_id || next.session_id !== session?.session_id;
           setSession(next);
-          setSessionState(next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionState(next.role !== 'guest_readonly' && next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
           setSessionNotice(null);
           setSessionModalErr(null);
           if (tenantChanged) {

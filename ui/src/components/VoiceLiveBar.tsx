@@ -73,6 +73,7 @@ const PERMANENT_WS_CLOSE_REASONS = new Set([
   'voice_disabled',
   'quota_exceeded',
   'incident_not_found',
+  'active_lease_exists',
 ]);
 
 const CLOSE_REASON_MESSAGES: Record<string, string> = {
@@ -179,6 +180,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const firstAudioRecordedRef = useRef(false);
   const syncSignature = stateSyncKey || (incidentId || '');
   const lastSyncedSignatureRef = useRef<string>(syncSignature);
+  const prevSessionIdRef = useRef<string | undefined>(session?.session_id);
   const onVoiceStateChangeRef = useRef(onVoiceStateChange);
   const connectVoiceRef = useRef<() => Promise<void>>(async () => {});
 
@@ -188,8 +190,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   useEffect(() => {
     if (lastSyncedSignatureRef.current === syncSignature) return;
-    lastSyncedSignatureRef.current = syncSignature;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && sessionReadyRef.current) {
+      lastSyncedSignatureRef.current = syncSignature;
       wsRef.current.send(
         JSON.stringify({
           type: 'session_init',
@@ -274,7 +276,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       ctx.resume().catch(() => {});
     }
 
-    const int16 = new Int16Array(rawBuffer);
+    const usableSamples = Math.floor(rawBuffer.byteLength / 2);
+    if (usableSamples <= 0) return;
+    const int16 = new Int16Array(rawBuffer, 0, usableSamples);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
@@ -286,10 +290,12 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     src.buffer = audioBuf;
     src.connect(ctx.destination);
 
-    const startAt =
-      nextPlayTimeRef.current <= ctx.currentTime + 0.002
-        ? ctx.currentTime + 0.045
-        : nextPlayTimeRef.current;
+    const isFreshBurst =
+      activeSourcesRef.current.size === 0 &&
+      (nextPlayTimeRef.current === 0 || ctx.currentTime - nextPlayTimeRef.current > 0.25);
+    const startAt = isFreshBurst
+      ? ctx.currentTime + 0.06
+      : Math.max(ctx.currentTime + 0.025, nextPlayTimeRef.current);
     nextPlayTimeRef.current = startAt + audioBuf.duration;
     activeSourcesRef.current.add(src);
     src.onended = () => {
@@ -349,6 +355,16 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   );
 
   useEffect(() => {
+    const nextSid = session?.session_id;
+    if (prevSessionIdRef.current === nextSid) return;
+    prevSessionIdRef.current = nextSid;
+    reconnectCountRef.current = 0;
+    const defaultUnavailable = Boolean(voiceStatusInfo && !voiceStatusInfo.native_live_configured);
+    stopSession(defaultUnavailable ? 'unavailable' : 'ready');
+    setStatusReason(defaultUnavailable ? voiceStatusInfo?.reason || null : null);
+  }, [session?.session_id, stopSession, voiceStatusInfo]);
+
+  useEffect(() => {
     return () => {
       if (interruptTimerRef.current !== null) {
         window.clearTimeout(interruptTimerRef.current);
@@ -386,6 +402,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         return;
       }
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
       captureCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
 
@@ -431,18 +450,28 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       }
 
       const proc = ctx.createScriptProcessor(2048, 1, 1);
+      let spPos = 0;
       proc.onaudioprocess = (e) => {
         const input = e.inputBuffer.getChannelData(0);
         const ratio = ctx.sampleRate / 16000;
-        const outLen = Math.max(1, Math.floor(input.length / ratio));
-        const pcm = new Int16Array(outLen);
+        const samples: number[] = [];
         let sumSq = 0;
-        for (let i = 0; i < outLen; i++) {
-          const s = Math.max(-1, Math.min(1, input[Math.min(input.length - 1, Math.floor(i * ratio))] || 0));
+        let pos = spPos;
+        while (pos < input.length) {
+          const i0 = Math.floor(pos);
+          const i1 = Math.min(i0 + 1, input.length - 1);
+          const frac = pos - i0;
+          const rawSample = input[i0] * (1 - frac) + input[i1] * frac;
+          const s = Math.max(-1, Math.min(1, rawSample));
           sumSq += s * s;
-          pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+          samples.push(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767));
+          pos += ratio;
         }
-        forwardPcm(pcm.buffer, Math.sqrt(sumSq / outLen));
+        spPos = pos - input.length;
+        if (samples.length > 0) {
+          const pcm = new Int16Array(samples);
+          forwardPcm(pcm.buffer, Math.sqrt(sumSq / samples.length));
+        }
       };
       source.connect(proc);
       proc.connect(ctx.destination);
@@ -478,12 +507,31 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close(1000, 'reconnect_replaced');
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
     manualStopRef.current = false;
     sessionReadyRef.current = false;
     const gen = ++connGenRef.current;
     setInterrupted(false);
     setStatusReason(null);
     setMeasuredAckMs(null);
+
+    // Pre-create & resume playback AudioContext directly from user gesture so autoplay never stalls audio
+    const PlayAudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (PlayAudioCtx) {
+      if (!playCtxRef.current || playCtxRef.current.state === 'closed') {
+        playCtxRef.current = new PlayAudioCtx({ sampleRate: 24000 });
+        nextPlayTimeRef.current = playCtxRef.current.currentTime;
+      } else if (playCtxRef.current.state === 'suspended') {
+        playCtxRef.current.resume().catch(() => {});
+      }
+    }
 
     // 1. Acquire microphone directly from the explicit user gesture BEFORE opening WebSocket
     let stream = streamRef.current;
@@ -573,13 +621,29 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           setInterrupted(false);
           setNativeLive(Boolean(msg.native_live));
           setVoiceState((msg.state as VoiceState) || (msg.native_live ? 'listening' : 'unavailable'));
+          if (lastSyncedSignatureRef.current !== syncSignature && ws.readyState === WebSocket.OPEN) {
+            lastSyncedSignatureRef.current = syncSignature;
+            ws.send(
+              JSON.stringify({
+                type: 'session_init',
+                incident_id: incidentId || undefined,
+                language_hint: effectiveLang || undefined,
+              })
+            );
+          }
         } else if (t === 'session_recovered') {
           sessionReadyRef.current = true;
           reconnectCountRef.current = 0;
           setStatusReason(null);
           setInterrupted(false);
-          setNativeLive(Boolean(msg.native_live));
-          setVoiceState((msg.state as VoiceState) || 'listening');
+          if (typeof msg.native_live === 'boolean') {
+            setNativeLive(msg.native_live);
+          }
+          if (msg.state) {
+            setVoiceState(msg.state as VoiceState);
+          } else if (msg.pending_proposal) {
+            setVoiceState('awaiting_approval');
+          }
         } else if (t === 'fallback_notice') {
           sessionReadyRef.current = false;
           manualStopRef.current = true;
@@ -588,8 +652,17 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           setVoiceState('unavailable');
           setStatusReason(String(msg.reason || 'Native Gemini Live unavailable.'));
           stopAudioCapture();
+          stopPlaybackImmediately();
+          try {
+            ws.close(1000, 'fallback_unavailable');
+          } catch {
+            // ignore
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
         } else if (t === 'state_change' && msg.state) {
-          if (msg.state === 'speaking' || msg.state === 'listening') {
+          if (msg.state === 'speaking') {
             setInterrupted(false);
           }
           setVoiceState(msg.state as VoiceState);
@@ -678,8 +751,20 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         } else if (t === 'investigation_updated') {
           onInvestigationUpdated?.(msg);
         } else if (t === 'error') {
-          if (msg.retryable === false) {
+          if (msg.retryable === false || msg.code === 'quota_exceeded') {
             manualStopRef.current = true;
+            sessionReadyRef.current = false;
+            stopAudioCapture();
+            stopPlaybackImmediately();
+            setNativeLive(false);
+            try {
+              ws.close(1000, String(msg.code || 'fatal_error').slice(0, 40));
+            } catch {
+              // ignore
+            }
+            if (wsRef.current === ws) {
+              wsRef.current = null;
+            }
           }
           setStatusReason(String(msg.message || 'Voice gateway error'));
           setVoiceState(msg.code === 'quota_exceeded' ? 'quota_exhausted' : 'error');
@@ -691,6 +776,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
     ws.onclose = (evt) => {
       if (connGenRef.current !== gen) return;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      connGenRef.current += 1;
       sessionReadyRef.current = false;
       stopAudioCapture();
       stopPlaybackImmediately();
@@ -806,8 +895,18 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             rmsLevel={rmsLevel}
             muted={muted}
             size="lg"
-            disabled={!isActive && !canUseVoice}
-            onClick={() => (isActive ? stopSession('stopped') : connectVoice())}
+            disabled={
+              !isActive &&
+              (!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable')
+            }
+            onClick={() => {
+              if (isActive) {
+                stopSession('stopped');
+              } else {
+                reconnectCountRef.current = 0;
+                connectVoice();
+              }
+            }}
             ariaLabel={
               isActive
                 ? `Stop live voice session (currently ${displayStatus})`
@@ -913,7 +1012,14 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
               muted={muted}
               size="sm"
               disabled={(!isActive && (!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'))}
-              onClick={() => (isActive ? stopSession('stopped') : connectVoice())}
+              onClick={() => {
+                if (isActive) {
+                  stopSession('stopped');
+                } else {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }
+              }}
               ariaLabel={isActive ? 'Stop voice session' : 'Start voice session'}
             />
 
