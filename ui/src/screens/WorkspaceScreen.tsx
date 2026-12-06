@@ -407,7 +407,13 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       latestIncidentRevRef.current = { id, rev: detail.incident.revision };
       setIncident(detail.incident);
       setArtifacts(detail.artifacts || []);
-      setEvents(detail.events || []);
+      setEvents((prev) => {
+        const incoming = detail.events || [];
+        if (incoming.length === 0) return prev;
+        const maxIncomingSeq = incoming.reduce((mx, e) => Math.max(mx, e.seq || 0), 0);
+        const tailLive = prev.filter((e) => (e.seq || 0) > maxIncomingSeq);
+        return tailLive.length > 0 ? [...incoming, ...tailLive] : incoming;
+      });
       setProposals(detail.proposals || []);
       setOperations(detail.operations || []);
       setVerifications(detail.verifications || []);
@@ -476,13 +482,17 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       if (latestIndep) setIndependentVerification(latestIndep);
       if (latestRoute) setRoutingDecision(latestRoute);
       setThread((prev) => {
-        const pendingLocalVoice = prev.filter(
-          (entry) =>
-            entry.modality === 'voice' &&
-            entry.streaming &&
-            (!entry.utteranceId || !seenKeys.has(`utt:${entry.utteranceId}`))
-        );
-        return [...rebuiltThread, ...pendingLocalVoice];
+        const unpersistedVoice = prev.filter((entry) => {
+          if (entry.modality !== 'voice') return false;
+          if (entry.utteranceId && seenKeys.has(`utt:${entry.utteranceId}`)) return false;
+          if (entry.turnId && seenKeys.has(`${entry.role}:${entry.turnId}`)) return false;
+          return !rebuiltThread.some(
+            (r) =>
+              (entry.utteranceId && r.utteranceId === entry.utteranceId) ||
+              (r.role === entry.role && r.text === entry.text)
+          );
+        });
+        return [...rebuiltThread, ...unpersistedVoice];
       });
       if (detail.incident.verified_report_ref || (detail.artifacts || []).length > 0) {
         setSteeringMode((prev) => (prev === 'redirect' ? 'redirect' : 'ask'));

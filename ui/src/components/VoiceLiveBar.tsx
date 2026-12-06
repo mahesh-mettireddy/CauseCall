@@ -275,7 +275,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     src.buffer = audioBuf;
     src.connect(ctx.destination);
 
-    const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+    const startAt =
+      nextPlayTimeRef.current <= ctx.currentTime + 0.002
+        ? ctx.currentTime + 0.045
+        : nextPlayTimeRef.current;
     nextPlayTimeRef.current = startAt + audioBuf.duration;
     activeSourcesRef.current.add(src);
     src.onended = () => {
@@ -375,7 +378,6 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       captureCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
 
-      let lastBargeInAt = 0;
       const forwardPcm = (buffer: ArrayBuffer, rms: number) => {
         const pct = Math.min(100, Math.round(rms * 320));
         setRmsLevel(mutedRef.current ? 0 : pct);
@@ -387,23 +389,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         ) {
           return;
         }
-        const nowMs = Date.now();
-        if (voiceStateRef.current === 'speaking') {
-          if (rms > 0.11) {
-            highRmsFramesRef.current += 1;
-          } else {
-            highRmsFramesRef.current = 0;
-          }
-          if (highRmsFramesRef.current >= 2 && nowMs - lastBargeInAt >= 450) {
-            highRmsFramesRef.current = 0;
-            lastBargeInAt = nowMs;
-            stopPlaybackImmediately();
-            markInterrupted();
-            ws.send(JSON.stringify({ type: 'barge_in', speech_end_ms: nowMs }));
-          }
-        } else {
-          highRmsFramesRef.current = 0;
-        }
+        // Let Gemini Live's native hardware-aware VAD (START_OF_ACTIVITY_INTERRUPTS)
+        // trigger real speech barge-in rather than local speaker-echo RMS spikes;
+        // explicit manual interruption remains available via the Interrupt button.
+        highRmsFramesRef.current = 0;
         if (buffer.byteLength <= 65536) {
           ws.send(buffer);
         }

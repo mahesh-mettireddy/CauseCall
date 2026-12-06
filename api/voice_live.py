@@ -384,7 +384,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         pending_proposal=pending_rb,
         client=injected_client,
         tool_deps=tool_deps,
-        queue_maxsize=128,
+        queue_maxsize=512,
     )
 
     native_active = await bridge.start()
@@ -454,25 +454,18 @@ async def voice_live_ws(websocket: WebSocket) -> None:
             )
 
     recorded_utterances: set[str] = set()
+    persist_tasks: set[asyncio.Task[Any]] = set()
 
-    def _record_redacted_transcript(
+    def _persist_redacted_transcript_sync(
         role: str,
-        text: str,
-        *,
-        utterance_id: Optional[str] = None,
-        turn_id: Optional[str] = None,
-        stream_id: Optional[str] = None,
-        incident_id: Optional[str] = None,
-        interrupted: bool = False,
+        clean: str,
+        masked: int,
+        utterance_id: Optional[str],
+        turn_id: Optional[str],
+        stream_id: Optional[str],
+        target_inc: Optional[str],
+        interrupted: bool,
     ) -> None:
-        clean, masked = scrub_text(text, max_chars=2000)
-        if not clean:
-            return
-        if utterance_id:
-            if utterance_id in recorded_utterances:
-                return
-            recorded_utterances.add(utterance_id)
-        target_inc = incident_id or bridge.incident_id
         if store is not None and target_inc:
             inc = store.get_incident(session.tenant_id, target_inc)
             if inc is not None:
@@ -523,6 +516,40 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                         "pii_masked_count": masked,
                     },
                 )
+
+    def _record_redacted_transcript(
+        role: str,
+        text: str,
+        *,
+        utterance_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        stream_id: Optional[str] = None,
+        incident_id: Optional[str] = None,
+        interrupted: bool = False,
+    ) -> None:
+        clean, masked = scrub_text(text, max_chars=2000)
+        if not clean:
+            return
+        if utterance_id:
+            if utterance_id in recorded_utterances:
+                return
+            recorded_utterances.add(utterance_id)
+        target_inc = incident_id or bridge.incident_id
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                _persist_redacted_transcript_sync,
+                role,
+                clean,
+                masked,
+                utterance_id,
+                turn_id,
+                stream_id,
+                target_inc,
+                interrupted,
+            )
+        )
+        persist_tasks.add(task)
+        task.add_done_callback(lambda t: persist_tasks.discard(t))
 
     async def _consume_voice_quota() -> tuple[bool, str]:
         nonlocal last_billed_seconds
@@ -804,3 +831,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
+        if persist_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*list(persist_tasks), return_exceptions=True),
+                    timeout=3.0,
+                )

@@ -589,3 +589,69 @@ def test_scenario_b_boundary_defect_vs_valid_policy_rejections() -> None:
     )
     hyps_cut, _ = _fallback_hypotheses([code_cutoff, rec_after_cutoff], [])
     assert "valid policy rejection" in hyps_cut[0].statement.lower()
+
+
+def test_get_incident_detail_returns_persisted_voice_transcript_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CAUSECALL_STATE_BACKEND", "sqlite")
+    monkeypatch.setenv("CAUSECALL_SQLITE_PATH", str(tmp_path / "detail_events.db"))
+    monkeypatch.setenv("CAUSECALL_MAX_EVAL_MODEL_CALLS", "0")
+    monkeypatch.setenv("CAUSECALL_CORS_ORIGINS", "http://localhost:5173")
+
+    from api.main import _wire_causecall_app_state, app
+
+    store = SQLiteStateStore(tmp_path / "detail_events.db")
+    app.state.causecall_store = store
+    app.state.state_store = store
+    _wire_causecall_app_state(app)
+
+    client = TestClient(app)
+    s_resp = client.post(
+        "/api/demo/session",
+        json={"mode": "visitor", "reviewer_label": "det-check"},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert s_resp.status_code == 200
+    sess_data = s_resp.json()
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    inc = store.create_incident(
+        IncidentRecord(
+            incident_id="INC-DET-1",
+            tenant_id=sess_data["tenant_id"],
+            actor_id=sess_data["actor_id"],
+            trace_id="trace-TXN-SBX-DET1",
+            bad_sha="a" * 40,
+            status=IncidentStatus.INVESTIGATING,
+            revision=2,
+            severity=Severity.P2,
+            owner_team="team-payments",
+            title="Voice persistence check",
+            description="Ensure events stay present while investigating",
+            signature="sig-det-1",
+            detected_at=now,
+            updated_at=now,
+        )
+    )
+    store.append_event(
+        sess_data["tenant_id"],
+        inc.incident_id,
+        "transcript_final",
+        2,
+        {
+            "role": "user",
+            "text": "Why is the transfer failing?",
+            "utterance_id": "vstream-det:u:1",
+            "modality": "voice",
+        },
+    )
+
+    resp = client.get(f"/api/incidents/{inc.incident_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "events" in body
+    assert len(body["events"]) == 1
+    assert body["events"][0]["type"] == "transcript_final"
+    assert body["events"][0]["payload"]["utterance_id"] == "vstream-det:u:1"

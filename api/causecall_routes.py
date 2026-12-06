@@ -499,6 +499,7 @@ async def get_incident_route(request: Request, incident_id: str) -> dict[str, An
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
     return {
         "incident": inc.model_dump(mode="json"),
+        "events": [e.model_dump(mode="json") for e in store.list_events(session.tenant_id, incident_id)],
         "artifacts": [a.model_dump(mode="json") for a in store.list_artifacts(session.tenant_id, incident_id)],
         "proposals": [p.model_dump(mode="json") for p in store.list_proposals(session.tenant_id, incident_id)],
         "operations": [o.model_dump(mode="json") for o in store.list_operations(session.tenant_id, incident_id)],
