@@ -159,6 +159,13 @@ def _mcp_protocol_version() -> str:
         return "2025-03-26"
 
 
+def _relax_loopback_cookies(client: httpx.Client, base_url: str) -> None:
+    """Allow Secure cookies returned via HTTPS Cloud Run proxy to traverse loopback HTTP."""
+    if base_url.startswith(("http://127.0.0.1", "http://localhost")):
+        for cookie in client.cookies.jar:
+            cookie.secure = False
+
+
 def run_smoke(
     *,
     base_url: str,
@@ -184,13 +191,21 @@ def run_smoke(
         return ok
 
     with httpx.Client(base_url=base_url, timeout=timeout, follow_redirects=True) as client:
-        # 1. /healthz
+        # 1. /healthz (note: Google Cloud Run GFE reserves /healthz on *.run.app)
         t0 = time.perf_counter()
         try:
             r = client.get("/healthz")
-            body = r.json()
-            ok = r.status_code == 200 and body.get("status") == "ok"
-            record("healthz", ok, t0, {"http_status": r.status_code, "body": body})
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("application/json"):
+                body = r.json()
+                ok = body.get("status") == "ok"
+                record("healthz", ok, t0, {"http_status": r.status_code, "body": body})
+            elif r.status_code == 404 and "google" in r.text.lower():
+                r_alt = client.get("/readyz")
+                alt_body = r_alt.json() if r_alt.headers.get("content-type", "").startswith("application/json") else {}
+                ok = r_alt.status_code == 200 and alt_body.get("status") == "ok"
+                record("healthz", ok, t0, {"http_status": r.status_code, "gfe_reserved_fallback": "/readyz", "readyz_status": r_alt.status_code})
+            else:
+                record("healthz", False, t0, {"http_status": r.status_code, "text": r.text[:160]})
         except Exception as exc:
             record("healthz", False, t0, {"error": f"{type(exc).__name__}: {exc}"})
 
@@ -257,9 +272,10 @@ def run_smoke(
                 json={
                     "access_code": access_code,
                     "reviewer_label": f"smoke-{run_id}",
-                    "mode": "reviewer",
+                    "mode": "reviewer" if access_code else "visitor",
                 },
             )
+            _relax_loopback_cookies(client, base_url)
             session_info = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
             csrf_token = str(session_info.get("csrf_token") or "")
             ok = r.status_code in (200, 201) and bool(session_info.get("session_id")) and bool(session_info.get("tenant_id"))

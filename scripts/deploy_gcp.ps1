@@ -5,15 +5,21 @@
 
 [CmdletBinding()]
 param(
-    [string]$ProjectId = $env:GCP_PROJECT_ID,
-    [string]$Region = $(if ($env:GCP_REGION) { $env:GCP_REGION } else { "us-central1" }),
+    [string]$ProjectId = $(if ($env:GCP_PROJECT_ID) { $env:GCP_PROJECT_ID } else { "causecall" }),
+    [string]$Region = $(if ($env:GCP_REGION) { $env:GCP_REGION } else { "asia-south1" }),
+    [string]$CloudLocation = $(if ($env:GOOGLE_CLOUD_LOCATION) { $env:GOOGLE_CLOUD_LOCATION } else { "global" }),
+    [string]$LiveLocation = $(if ($env:GEMINI_LIVE_LOCATION) { $env:GEMINI_LIVE_LOCATION } else { "asia-south1" }),
+    [string]$TextModel = $(if ($env:GEMINI_TEXT_MODEL) { $env:GEMINI_TEXT_MODEL } else { "gemini-4-hydrogen" }),
+    [string]$ProModel = $(if ($env:GEMINI_PRO_MODEL) { $env:GEMINI_PRO_MODEL } else { "gemini-4-argon" }),
+    [string]$LiveModel = $(if ($env:GEMINI_LIVE_MODEL) { $env:GEMINI_LIVE_MODEL } else { "gemini-3.8-live" }),
+    [string]$EvidenceBucket = $(if ($env:CAUSECALL_EVIDENCE_BUCKET) { $env:CAUSECALL_EVIDENCE_BUCKET } else { "causecall-evidence-artifacts" }),
     [string]$ArtifactRepo = $(if ($env:ARTIFACT_REPO) { $env:ARTIFACT_REPO } else { "causecall" }),
-    [string]$MainServiceName = $(if ($env:MAIN_SERVICE_NAME) { $env:MAIN_SERVICE_NAME } else { "causecall" }),
-    [string]$SandboxServiceName = $(if ($env:SANDBOX_SERVICE_NAME) { $env:SANDBOX_SERVICE_NAME } else { "causecall-sandbox" }),
+    [string]$MainServiceName = $(if ($env:MAIN_SERVICE_NAME) { $env:MAIN_SERVICE_NAME } else { "causecall-staging" }),
+    [string]$SandboxServiceName = $(if ($env:SANDBOX_SERVICE_NAME) { $env:SANDBOX_SERVICE_NAME } else { "causecall-sandbox-staging" }),
     [string]$MainServiceAccount = $env:MAIN_SERVICE_ACCOUNT,
     [string]$SandboxServiceAccount = $env:SANDBOX_SERVICE_ACCOUNT,
     [string]$GitSha = $env:CAUSECALL_GIT_SHA,
-    [string]$FirestoreLocation = $(if ($env:FIRESTORE_LOCATION) { $env:FIRESTORE_LOCATION } else { "nam5" }),
+    [string]$FirestoreLocation = $(if ($env:FIRESTORE_LOCATION) { $env:FIRESTORE_LOCATION } else { "asia-south1" }),
     [string]$GitHubRepo = $(if ($env:GITHUB_REPO) { $env:GITHUB_REPO } else { "mahesh-mettireddy/causecall" }),
     [string]$GitHubSandboxRepo = $env:GITHUB_SANDBOX_REPO,
     [string]$JiraBaseUrl = $env:JIRA_BASE_URL,
@@ -25,13 +31,24 @@ param(
     [string]$SecretSandboxSharedSecret = $(if ($env:SECRET_SANDBOX_SHARED_SECRET) { $env:SECRET_SANDBOX_SHARED_SECRET } else { "causecall-sandbox-shared-secret" }),
     [string]$SecretReviewerAccessCode = $(if ($env:SECRET_REVIEWER_ACCESS_CODE) { $env:SECRET_REVIEWER_ACCESS_CODE } else { "causecall-reviewer-access-code" }),
     [string]$SecretSessionSecret = $(if ($env:SECRET_SESSION_SECRET) { $env:SECRET_SESSION_SECRET } else { "causecall-session-secret" }),
+    [string]$AuthorizedInvokerMember = "",
+    [switch]$AllowUnauthenticated,
     [switch]$CreateFirestoreIfMissing,
     [switch]$SkipApiEnable,
+    [switch]$SkipBuild,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+function Get-GcloudBinary {
+    $cmd = Get-Command "gcloud.cmd" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $fallback = Get-Command "gcloud" -ErrorAction SilentlyContinue
+    if ($fallback) { return $fallback.Source }
+    return $null
+}
 
 function Invoke-Gcloud {
     param([string[]]$ArgsList)
@@ -39,9 +56,18 @@ function Invoke-Gcloud {
         Write-Host "[DRY-RUN] gcloud $($ArgsList -join ' ')" -ForegroundColor DarkCyan
         return ""
     }
-    $out = & gcloud @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "gcloud failed (exit $LASTEXITCODE): gcloud $($ArgsList -join ' ')"
+    $gcBin = Get-GcloudBinary
+    if (-not $gcBin) { throw "gcloud CLI not found in PATH." }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $gcBin @ArgsList 2>&1 | ForEach-Object { "$_" }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        throw "gcloud failed (exit $exitCode): gcloud $($ArgsList -join ' ')`n$($out -join "`n")"
     }
     return ($out | Out-String).Trim()
 }
@@ -49,8 +75,17 @@ function Invoke-Gcloud {
 function Test-GcloudExists {
     param([string[]]$ArgsList)
     if ($DryRun) { return $false }
-    & gcloud @ArgsList *> $null
-    return ($LASTEXITCODE -eq 0)
+    $gcBin = Get-GcloudBinary
+    if (-not $gcBin) { return $false }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $gcBin @ArgsList *> $null
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return ($exitCode -eq 0)
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -58,7 +93,14 @@ Write-Host "  CauseCall -- Parameterized Google Cloud Run Deployment" -Foregroun
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Verify gcloud CLI and explicit ProjectId (never deploy implicitly)
-if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
+if (-not (Get-GcloudBinary)) {
+    $GcloudDefaultBin = Join-Path $env:LOCALAPPDATA "Google\Cloud SDK\google-cloud-sdk\bin"
+    if (Test-Path (Join-Path $GcloudDefaultBin "gcloud.cmd")) {
+        $env:PATH = "$GcloudDefaultBin;$env:PATH"
+    }
+}
+$GcBin = Get-GcloudBinary
+if (-not $GcBin) {
     Write-Error "gcloud CLI is not installed or not in PATH."
     exit 1
 }
@@ -68,20 +110,23 @@ if ([string]::IsNullOrWhiteSpace($ProjectId) -or $ProjectId -eq "(unset)") {
     exit 1
 }
 
-$ActiveAccount = (& gcloud auth list --filter="status:ACTIVE" --format="value(account)" 2>$null | Select-Object -First 1)
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$ActiveAccount = (& $GcBin auth list --filter="status:ACTIVE" --format="value(account)" 2>$null | Select-Object -First 1)
+$ConfiguredProject = (& $GcBin config get-value project 2>$null | Out-String).Trim()
+$ErrorActionPreference = $PrevEap
+
 if ([string]::IsNullOrWhiteSpace($ActiveAccount)) {
     Write-Error "No active gcloud account found. Run 'gcloud auth login' first."
     exit 1
 }
 
-$ConfiguredProject = (& gcloud config get-value project 2>$null | Out-String).Trim()
 if ($ConfiguredProject -and $ConfiguredProject -ne "(unset)" -and $ConfiguredProject -ne $ProjectId) {
     Write-Warning "Active gcloud config project is '$ConfiguredProject', deploying explicitly to '$ProjectId'."
 }
 
 if (-not $DryRun) {
-    & gcloud projects describe $ProjectId --format="value(projectId)" *> $null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Test-GcloudExists @("projects", "describe", $ProjectId, "--format=value(projectId)"))) {
         Write-Error "Unable to access GCP project '$ProjectId'. Check permissions and project ID."
         exit 1
     }
@@ -115,7 +160,8 @@ $RequiredApis = @(
     "cloudbuild.googleapis.com",
     "aiplatform.googleapis.com",
     "firestore.googleapis.com",
-    "secretmanager.googleapis.com"
+    "secretmanager.googleapis.com",
+    "storage.googleapis.com"
 )
 if (-not $SkipApiEnable) {
     Write-Host "[*] Ensuring required APIs are enabled on $ProjectId..." -ForegroundColor Yellow
@@ -150,7 +196,7 @@ if (-not (Test-GcloudExists @("iam", "service-accounts", "describe", $MainServic
     ) | Out-Null
 }
 
-foreach ($role in @("roles/aiplatform.user", "roles/datastore.user", "roles/logging.logWriter")) {
+foreach ($role in @("roles/aiplatform.user", "roles/datastore.user", "roles/logging.logWriter", "roles/storage.objectAdmin")) {
     Invoke-Gcloud @(
         "projects", "add-iam-policy-binding", $ProjectId,
         "--member=serviceAccount:$MainServiceAccount",
@@ -158,6 +204,12 @@ foreach ($role in @("roles/aiplatform.user", "roles/datastore.user", "roles/logg
         "--quiet"
     ) | Out-Null
 }
+Invoke-Gcloud @(
+    "projects", "add-iam-policy-binding", $ProjectId,
+    "--member=serviceAccount:$SandboxServiceAccount",
+    "--role=roles/datastore.user",
+    "--quiet"
+) | Out-Null
 
 # 5. Check Firestore Native database
 if (-not (Test-GcloudExists @("firestore", "databases", "describe", "--database=(default)", "--project", $ProjectId))) {
@@ -175,45 +227,46 @@ if (-not (Test-GcloudExists @("firestore", "databases", "describe", "--database=
     }
 }
 
-# 6. Capture current revisions for rollback reporting
-$PrevSandboxRev = (& gcloud run services describe $SandboxServiceName --platform managed --region $Region --project $ProjectId --format="value(status.latestReadyRevisionName)" 2>$null | Out-String).Trim()
-$PrevMainRev = (& gcloud run services describe $MainServiceName --platform managed --region $Region --project $ProjectId --format="value(status.latestReadyRevisionName)" 2>$null | Out-String).Trim()
-
-# 7. Build immutable SHA-tagged images
-$SandboxImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/${SandboxServiceName}:$ShortSha"
-$MainImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/${MainServiceName}:$ShortSha"
-
-Write-Host "[*] Building sandbox image: $SandboxImage" -ForegroundColor Yellow
+# 5b. Ensure private GCS evidence bucket exists with UBLA + PAP
+if (-not (Test-GcloudExists @("storage", "buckets", "describe", "gs://$EvidenceBucket", "--project", $ProjectId))) {
+    Write-Host "[*] Creating private GCS bucket 'gs://$EvidenceBucket' in '$Region'..." -ForegroundColor Yellow
+    Invoke-Gcloud @(
+        "storage", "buckets", "create", "gs://$EvidenceBucket",
+        "--project=$ProjectId",
+        "--location=$Region",
+        "--uniform-bucket-level-access",
+        "--public-access-prevention"
+    ) | Out-Null
+}
 Invoke-Gcloud @(
-    "builds", "submit", (Join-Path $RepoRoot "transfers-demo-app"),
-    "--project=$ProjectId",
-    "--tag=$SandboxImage"
+    "storage", "buckets", "add-iam-policy-binding", "gs://$EvidenceBucket",
+    "--member=serviceAccount:$MainServiceAccount",
+    "--role=roles/storage.objectAdmin",
+    "--quiet"
 ) | Out-Null
 
-$TempCloudBuild = Join-Path ([System.IO.Path]::GetTempPath()) "causecall-cloudbuild-$PID.yaml"
-try {
-    @"
-steps:
-  - name: 'gcr.io/cloud-builders/docker'
-    args:
-      - 'build'
-      - '--build-arg'
-      - 'CAUSECALL_GIT_SHA=${GitSha}'
-      - '-t'
-      - '${MainImage}'
-      - '.'
-images:
-  - '${MainImage}'
-"@ | Set-Content -Path $TempCloudBuild -Encoding UTF8
+# 6. Capture current revisions for rollback reporting
+$PrevSandboxRev = if (Test-GcloudExists @("run", "services", "describe", $SandboxServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId)) {
+    Invoke-Gcloud @("run", "services", "describe", $SandboxServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId, "--format=value(status.latestReadyRevisionName)")
+} else { "" }
+$PrevMainRev = if (Test-GcloudExists @("run", "services", "describe", $MainServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId)) {
+    Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform", "managed", "--region", $Region, "--project", $ProjectId, "--format=value(status.latestReadyRevisionName)")
+} else { "" }
 
-    Write-Host "[*] Building main CauseCall image: $MainImage" -ForegroundColor Yellow
+# 7. Build immutable SHA-tagged images remotely via Cloud Build (cloudbuild.yaml)
+$SandboxImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/causecall-sandbox:$GitSha"
+$MainImage = "$Region-docker.pkg.dev/$ProjectId/$ArtifactRepo/causecall:$GitSha"
+
+if (-not $SkipBuild) {
+    Write-Host "[*] Submitting remote Cloud Build for both CauseCall images ($GitSha)..." -ForegroundColor Yellow
     Invoke-Gcloud @(
         "builds", "submit", $RepoRoot,
         "--project=$ProjectId",
-        "--config=$TempCloudBuild"
+        "--config=$(Join-Path $RepoRoot 'cloudbuild.yaml')",
+        "--substitutions=_REGION=$Region,_ARTIFACT_REPO=$ArtifactRepo,_GIT_SHA=$GitSha"
     ) | Out-Null
-} finally {
-    if (Test-Path $TempCloudBuild) { Remove-Item -Force $TempCloudBuild }
+} else {
+    Write-Host "[*] Skipping Cloud Build (-SkipBuild specified); deploying existing SHA images ($GitSha)." -ForegroundColor Yellow
 }
 
 # 8. Resolve configured Secret Manager bindings (only mount secrets that exist)
@@ -254,7 +307,17 @@ foreach ($entry in $SecretMap) {
 
 # 9. Deploy private causecall-sandbox
 Write-Host "[*] Deploying private sandbox service '$SandboxServiceName'..." -ForegroundColor Yellow
-$SandboxEnv = "^@^SANDBOX_MODE=live@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=$GitSha"
+$SandboxEnvFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+$SandboxEnvMap = [ordered]@{
+    SANDBOX_MODE             = "live"
+    SANDBOX_STATE_BACKEND    = "firestore"
+    FIRESTORE_PROJECT        = $ProjectId
+    GOOGLE_CLOUD_PROJECT     = $ProjectId
+    SANDBOX_DEFAULT_ARTIFACT = "bad"
+    CAUSECALL_GIT_SHA        = $GitSha
+}
+($SandboxEnvMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $SandboxEnvFile -Encoding UTF8
+
 $SandboxDeployArgs = @(
     "run", "deploy", $SandboxServiceName,
     "--image=$SandboxImage",
@@ -265,16 +328,26 @@ $SandboxDeployArgs = @(
     "--port=8081",
     "--memory=512Mi",
     "--cpu=1",
+    "--concurrency=10",
+    "--timeout=60",
     "--min-instances=0",
     "--max-instances=1",
     "--service-account=$SandboxServiceAccount",
     "--labels=app=causecall,component=sandbox,git-sha=$ShortSha",
-    "--set-env-vars=$SandboxEnv"
+    "--env-vars-file=$SandboxEnvFile"
 )
 if ($SandboxSecrets.Count -gt 0) {
     $SandboxDeployArgs += "--set-secrets=$($SandboxSecrets -join ',')"
 }
-Invoke-Gcloud $SandboxDeployArgs | Out-Null
+try {
+    Invoke-Gcloud $SandboxDeployArgs | Out-Null
+} finally {
+    Remove-Item -Path $SandboxEnvFile -Force -ErrorAction SilentlyContinue
+}
+Invoke-Gcloud @(
+    "run", "services", "update-traffic", $SandboxServiceName,
+    "--to-latest", "--region=$Region", "--project=$ProjectId", "--quiet"
+) | Out-Null
 
 $SandboxUrl = if ($DryRun) {
     "https://${SandboxServiceName}-dryrun.a.run.app"
@@ -293,56 +366,84 @@ Invoke-Gcloud @(
     "--quiet"
 ) | Out-Null
 
-# 11. Deploy public-shell causecall service
-Write-Host "[*] Deploying public-shell service '$MainServiceName'..." -ForegroundColor Yellow
-$MainEnvList = @(
-    "CAUSECALL_MODE=live",
-    "CAUSECALL_EXECUTION_MODE=live",
-    "TRIAGEPILOT_EXECUTION_MODE=live",
-    "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false",
-    "STATE_BACKEND=firestore",
-    "TRIAGEPILOT_PERSISTENCE=firestore",
-    "GOOGLE_GENAI_USE_VERTEXAI=true",
-    "GOOGLE_CLOUD_PROJECT=$ProjectId",
-    "FIRESTORE_PROJECT=$ProjectId",
-    "GOOGLE_CLOUD_LOCATION=$Region",
-    "SANDBOX_URL=$SandboxUrl",
-    "SANDBOX_AUDIENCE=$SandboxUrl",
-    "SANDBOX_DEFAULT_ARTIFACT=bad",
-    "CAUSECALL_GIT_SHA=$GitSha",
-    "GITHUB_REPO=$GitHubRepo",
-    "DEMO_QUOTA_TURNS=40",
-    "DEMO_QUOTA_VOICE_SECONDS=600"
-)
-if ($GitHubSandboxRepo) { $MainEnvList += "GITHUB_SANDBOX_REPO=$GitHubSandboxRepo" }
-if ($JiraBaseUrl) { $MainEnvList += "JIRA_BASE_URL=$JiraBaseUrl" }
-if ($JiraProject) { $MainEnvList += "JIRA_PROJECT=$JiraProject" }
-if ($JiraEmail) { $MainEnvList += "JIRA_EMAIL=$JiraEmail" }
+# 11. Deploy main CauseCall service (restricted IAM by default unless -AllowUnauthenticated is explicitly passed)
+$IngressFlag = if ($AllowUnauthenticated) { "--allow-unauthenticated" } else { "--no-allow-unauthenticated" }
+Write-Host "[*] Deploying '$MainServiceName' ($IngressFlag)..." -ForegroundColor Yellow
+$MainEnvFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+$MainEnvMap = [ordered]@{
+    CAUSECALL_MODE                        = "live"
+    CAUSECALL_EXECUTION_MODE              = "live"
+    CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES    = "false"
+    CAUSECALL_ALLOW_PAID_EVAL             = "false"
+    STATE_BACKEND                         = "firestore"
+    GOOGLE_GENAI_USE_VERTEXAI             = "true"
+    GOOGLE_CLOUD_PROJECT                  = $ProjectId
+    FIRESTORE_PROJECT                     = $ProjectId
+    GOOGLE_CLOUD_LOCATION                 = $CloudLocation
+    GEMINI_LIVE_LOCATION                  = $LiveLocation
+    GEMINI_TEXT_MODEL                     = $TextModel
+    GEMINI_PRO_MODEL                      = $ProModel
+    GEMINI_LIVE_MODEL                     = $LiveModel
+    CAUSECALL_EVIDENCE_BUCKET             = $EvidenceBucket
+    SANDBOX_URL                           = $SandboxUrl
+    SANDBOX_AUDIENCE                      = $SandboxUrl
+    SANDBOX_DEFAULT_ARTIFACT              = "bad"
+    CAUSECALL_GIT_SHA                     = $GitSha
+    GITHUB_REPO                           = $GitHubRepo
+    DEMO_QUOTA_TURNS                      = "40"
+    DEMO_QUOTA_VOICE_SECONDS              = "300"
+    CAUSECALL_DAILY_VOICE_SECONDS         = "3600"
+    CAUSECALL_MAX_DAILY_SESSIONS          = "30"
+    CAUSECALL_MAX_CONCURRENT_SESSIONS     = "6"
+    CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS = "2"
+    CAUSECALL_MAX_REASONING_ATTEMPTS      = "5"
+    CAUSECALL_MAX_ARGON_CALLS             = "1"
+    CAUSECALL_ALLOW_LOOPBACK_PROXY        = $(if ($AllowUnauthenticated) { "false" } else { "true" })
+}
+if ($GitHubSandboxRepo) { $MainEnvMap["GITHUB_SANDBOX_REPO"] = $GitHubSandboxRepo }
+if ($JiraBaseUrl) { $MainEnvMap["JIRA_BASE_URL"] = $JiraBaseUrl }
+if ($JiraProject) { $MainEnvMap["JIRA_PROJECT"] = $JiraProject }
+if ($JiraEmail) { $MainEnvMap["JIRA_EMAIL"] = $JiraEmail }
+($MainEnvMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $MainEnvFile -Encoding UTF8
 
-$MainEnvArg = "^@^" + ($MainEnvList -join "@")
 $MainDeployArgs = @(
     "run", "deploy", $MainServiceName,
     "--image=$MainImage",
     "--project=$ProjectId",
     "--region=$Region",
     "--platform=managed",
-    "--allow-unauthenticated",
+    $IngressFlag,
     "--port=8080",
     "--memory=2Gi",
-    "--cpu=1",
+    "--cpu=2",
     "--min-instances=0",
     "--max-instances=1",
-    "--concurrency=5",
+    "--concurrency=20",
     "--timeout=900",
     "--session-affinity",
     "--service-account=$MainServiceAccount",
     "--labels=app=causecall,component=main,git-sha=$ShortSha",
-    "--set-env-vars=$MainEnvArg"
+    "--env-vars-file=$MainEnvFile"
 )
 if ($MainSecrets.Count -gt 0) {
     $MainDeployArgs += "--set-secrets=$($MainSecrets -join ',')"
 }
-Invoke-Gcloud $MainDeployArgs | Out-Null
+try {
+    Invoke-Gcloud $MainDeployArgs | Out-Null
+} finally {
+    Remove-Item -Path $MainEnvFile -Force -ErrorAction SilentlyContinue
+}
+
+if (-not $AllowUnauthenticated -and -not [string]::IsNullOrWhiteSpace($AuthorizedInvokerMember)) {
+    Invoke-Gcloud @(
+        "run", "services", "add-iam-policy-binding", $MainServiceName,
+        "--project=$ProjectId",
+        "--region=$Region",
+        "--member=$AuthorizedInvokerMember",
+        "--role=roles/run.invoker",
+        "--quiet"
+    ) | Out-Null
+}
 
 $MainUrl = if ($DryRun) {
     "https://${MainServiceName}-dryrun.a.run.app"
@@ -357,15 +458,45 @@ $NewSandboxRev = if ($DryRun) { "${SandboxServiceName}-rev-dryrun" } else {
 }
 
 if (-not $DryRun) {
-    Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $MainUrl..." -ForegroundColor Yellow
+    $UrlsJson = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(metadata.annotations.'run.googleapis.com/urls')")
+    $CorsOriginsList = @($MainUrl)
+    if (-not [string]::IsNullOrWhiteSpace($UrlsJson)) {
+        try {
+            $ParsedUrls = $UrlsJson | ConvertFrom-Json
+            foreach ($u in $ParsedUrls) {
+                if ($u -and ($CorsOriginsList -notcontains $u)) { $CorsOriginsList += $u }
+            }
+        } catch {}
+    }
+    $CorsFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+    try {
+        $FullCorsMap = [ordered]@{}
+        foreach ($kv in $MainEnvMap.GetEnumerator()) {
+            $FullCorsMap[$kv.Key] = $kv.Value
+        }
+        $FullCorsMap["CAUSECALL_CORS_ORIGINS"] = ($CorsOriginsList -join ",")
+        ($FullCorsMap.GetEnumerator() | ForEach-Object { "$($_.Key): `"$($_.Value)`"" }) | Set-Content -Path $CorsFile -Encoding UTF8
+        Write-Host "[*] Locking CAUSECALL_CORS_ORIGINS to $($CorsOriginsList -join ', ')..." -ForegroundColor Yellow
+        Invoke-Gcloud @(
+            "run", "services", "update", $MainServiceName,
+            "--region=$Region", "--project=$ProjectId",
+            "--env-vars-file=$CorsFile"
+        ) | Out-Null
+    } finally {
+        Remove-Item -Path $CorsFile -Force -ErrorAction SilentlyContinue
+    }
     Invoke-Gcloud @(
-        "run", "services", "update", $MainServiceName,
-        "--region=$Region", "--project=$ProjectId",
-        "--update-env-vars=CAUSECALL_CORS_ORIGINS=$MainUrl"
+        "run", "services", "update-traffic", $MainServiceName,
+        "--to-latest", "--region=$Region", "--project=$ProjectId", "--quiet"
     ) | Out-Null
     $NewMainRev = Invoke-Gcloud @("run", "services", "describe", $MainServiceName, "--platform=managed", "--region=$Region", "--project=$ProjectId", "--format=value(status.latestReadyRevisionName)")
-    Write-Host "[*] Probing $MainUrl/healthz..." -ForegroundColor Yellow
-    Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/healthz" -TimeoutSec 15 | Out-Null
+    if ($AllowUnauthenticated) {
+        Write-Host "[*] Probing $MainUrl/readyz..." -ForegroundColor Yellow
+        Invoke-WebRequest -UseBasicParsing -Uri "$MainUrl/readyz" -TimeoutSec 20 | Out-Null
+    } else {
+        Write-Host "[*] Service '$MainServiceName' is restricted (--no-allow-unauthenticated)." -ForegroundColor Yellow
+        Write-Host "    Verify locally via: gcloud run services proxy $MainServiceName --region=$Region --project=$ProjectId --port=18080" -ForegroundColor Cyan
+    }
 }
 
 $RollbackMainRev = if ($PrevMainRev) { $PrevMainRev } else { $NewMainRev }
@@ -381,8 +512,8 @@ Write-Host "  Sandbox Revision:     $NewSandboxRev" -ForegroundColor Cyan
 Write-Host "  Secrets Mounted:      $(if ($MainSecrets.Count -gt 0) { $MainSecrets -join ', ' } else { 'none configured in Secret Manager' })" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Billing / Quota Guardrails Configured:" -ForegroundColor Yellow
-Write-Host "    - causecall:         min-instances=0, max-instances=2, concurrency=5, memory=2Gi, cpu=1, timeout=900s"
-Write-Host "    - causecall-sandbox: min-instances=0, max-instances=1, memory=512Mi, private (--no-allow-unauthenticated)"
+Write-Host "    - $($MainServiceName):         min-instances=0, max-instances=1, concurrency=20, memory=2Gi, cpu=2, timeout=900s"
+Write-Host "    - $($SandboxServiceName): min-instances=0, max-instances=1, concurrency=10, memory=512Mi, cpu=1, timeout=60s, private (--no-allow-unauthenticated)"
 Write-Host "    - App Quotas:        DEMO_QUOTA_TURNS=40, DEMO_QUOTA_VOICE_SECONDS=600"
 Write-Host "    - Billing Alert Tip: Configure `$5 / `$10 / `$15 budget alerts in Cloud Billing (alerts do not auto-cap spend)."
 Write-Host ""

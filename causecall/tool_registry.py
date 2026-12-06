@@ -228,7 +228,10 @@ class ToolRegistry:
 
         sandbox = self._sandbox()
         if sandbox is not None:
-            rec = await sandbox.get_transaction(transfer_id)
+            try:
+                rec = await sandbox.get_transaction(transfer_id, tenant_id=session.tenant_id)
+            except TypeError:
+                rec = await sandbox.get_transaction(transfer_id)
             if rec is not None:
                 rec_tenant = rec.get("tenant_id")
                 if rec_tenant and rec_tenant != session.tenant_id:

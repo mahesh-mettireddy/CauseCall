@@ -77,3 +77,38 @@
 4. **Live Smoke E2E (`scripts/smoke_e2e.py`)**: **`14/14 PASS`** against live SQLite + isolated HTTP `transfers-demo-app` (including `GET /api/sandbox/artifacts`).
 5. **Playwright Visual/Functional QA (`scripts/run_browser_qa.py`)**: **`PASS`** across `1440x900` (`518ms`), `768x1024` (`406ms`), `360x800` (`672ms`), zero console/page errors, zero overflow.
 6. **Secret & License Scan (`scripts/secret_license_scan.py`)**: Clean (`0` findings); final post-doc scan executed prior to push.
+
+---
+
+## Round 3 — Release Candidate Fresh-Context Goldfish Audit (`26ba3d86-e0ad-4dbe-bb73-384fde79583a`)
+
+- **Scope**: Branch `feat/causecall-release` covering LangGraph harness migration, Gemini 4 ThinkingLevel compatibility, voice non-mutation enforcement, patch/digest binding, 3-way ablations + bounded live Vertex check, Dockerfile/CI/deploy scripts, and `README.md` accuracy.
+- **Pre-Fix Verdict**: **REJECT** (`1 Critical`, `4 High`, `4 Medium`, `2 Low` = 11 findings)
+
+| # | Severity | Finding | Elephant Adjudication & Fix Applied | Status |
+|---|---|---|---|---|
+| R1 | CRITICAL | Unimported `Path` caused `NameError` crash in Goldfish bounded correction (`causecall/workflow.py:1398-1399`) | Imported `from pathlib import Path` and added `test_goldfish_audit_findings_regressions` exercising `_node_goldfish_verify` bounded correction. | FIXED & TESTED |
+| R2 | HIGH | `HttpSandboxClient.stage_artifact` omitted `staged_modules` and `artifact_digest`, silently triggering `ActionService` `TypeError` fallback | Added optional `staged_modules` and `artifact_digest` arguments & JSON body fields in `causecall/integrations/sandbox_client.py` + regression assertion. | FIXED & TESTED |
+| R3 | HIGH | 3-way ablation did not isolate Arm A from Argon escalation, reported `held_out_test_hit_rate=1.0` with empty held-out list, and marked `S11` `cause_reproduced=True` | Added `tool_budget_override` + `disable_pro_escalation` to `InvestigationCreateRequest`, isolated Arm A strictly onto Hydrogen Routine Pass (`eval/ablations.py`), computed `held_out_test_hit_rate=None` when empty, set `cause_reproduced=None` when no culprit/healthy-op applies (`eval/metrics.py`), and re-ran live Vertex ablation (`evidence/live-vertex-eval.json`). | FIXED & TESTED |
+| R4 | HIGH | Cloud Run GCS env-var mismatch (`CAUSECALL_EVIDENCE_BUCKET` vs `CAUSECALL_GCS_BUCKET`) and summary `max-instances=2` echo | Updated `api/causecall_routes.py` to check `CAUSECALL_EVIDENCE_BUCKET` (with `CAUSECALL_GCS_BUCKET` fallback) and fixed `--max-instances=1` echo in `scripts/deploy_gcp.{ps1,sh}`. | FIXED & VERIFIED |
+| R5 | HIGH | `create_demo_session` allowed `reviewer` mutation scopes without `CAUSECALL_REVIEWER_ACCESS_CODE` even in `CAUSECALL_MODE=live` | Restricted open visitor/reviewer fallback solely to `CAUSECALL_MODE=local`; `live` mode fails closed to `guest_readonly` when `CAUSECALL_REVIEWER_ACCESS_CODE` is missing or invalid (`causecall/auth.py`). | FIXED & TESTED |
+| R6 | MEDIUM | `compute_3d_routing` model selection & specialist budget not forwarded into `InvestigationCreateRequest` | Forwarded `tool_budget_override` and `disable_pro_escalation` from `RoutingDecision` into `InvestigationManager` in `causecall/workflow.py` (`timeout=120.0`). | FIXED & TESTED |
+| R7 | MEDIUM | `FirestoreStateStore` lacked `verify_tenant_audit_chain` | Extracted shared `_verify_audit_entries` helper and implemented `verify_tenant_audit_chain` on both `SQLiteStateStore` and `FirestoreStateStore` (`causecall/store.py`). | FIXED & TESTED |
+| R8 | MEDIUM | Unused `_voice_approval_executor` remained attached on `app.state` in `api/main.py` | Removed `_voice_approval_executor` and `target_app.state.voice_approval_executor` from `api/main.py` cleanly. | FIXED & VERIFIED |
+| R9 | MEDIUM | Legacy `TriagePilot` and `Gemini 2.5 Flash` strings leaked in `report_agent.py`, `ProofModal.tsx`, `api/main.py`, `api/voice.py` | Updated labels/titles/loggers to `CauseCall` / `Gemini Vision OCR` / `Gemini multimodal` and rebuilt UI. | FIXED & VERIFIED |
+| R10 | LOW | Missing `Optional` import in `engine/ai_runtime.py` broke `typing.get_type_hints(build_thinking_config)` | Imported `Optional` in `engine/ai_runtime.py` and verified `get_type_hints(build_thinking_config)` in pytest. | FIXED & TESTED |
+| R11 | LOW | `Dockerfile` lacked `--uid 10001` and `README.md` / `docs/ARCHITECTURE.md` claimed read-only rootfs and wrong `CAUSECALL_SQLITE_PATH` default | Pinned `-g 10001` / `-u 10001` in `Dockerfile`, updated docs to state writes scoped to `/app/data` and `data/causecall.db` default. | FIXED & VERIFIED |
+
+---
+
+## Final Post-Round-3 & Focused Hardening Verification Summary
+
+1. **Focused Hardening Goldfish Audit (`f1eaa235-d97c-439c-bee7-e6a27dbc31e8`, post-`ff66c60`)**: Verified zero `CRITICAL`/`HIGH` defects across paid-call budget guard (`engine/ai_runtime.py`, `tests/conftest.py`), no cross-tier fallback multiplication, `ToolBudgetExceeded` short-circuit in all 5 specialists, ADK/Pi retirement, and offline benchmark honesty. Resolved the remaining `MEDIUM` (`CAUSECALL_*` primary env vars in `observability.py`, `persistence.py`, `ai_runtime.py`) and `LOW` (`budget > 0` retry re-reservation inside fallback loop, `GeminiLiveSessionBridge.start` unmocked budget check, docstring cleanup).
+2. **`pytest -q --import-mode=importlib` (root)**: **`324 passed, 0 failed, 0 skipped, 0 warnings`** (`184.87s`, deterministic/mocked; `engine.adk_orchestration` & `engine.pi_harness` retired).
+3. **`transfers-demo-app` `pytest -q`**: **`6 passed, 0 failed`** (`1.92s`).
+4. **`evals/run_benchmarks.py`**: **`25/25 PASS`** (offline executed security/reliability assertions, zero paid model calls).
+5. **Bounded Live Vertex AI Ablation (`evidence/live-vertex-eval.json`)**: Preserved without re-running (`provider=vertex_ai`, `gemini-4-hydrogen` / `gemini-4-argon`, `mode_a` hit `0.5` `$0.000517`, `mode_b` hit `1.0` `$0.00353`, `mode_c` hit `1.0` `$0.003943`, `S01 goldfish=agreed`, `S11 goldfish=disputed`).
+6. **UI Production Build**: `tsc -b && vite build` exit `0` (`1590` modules, `344.25 kB` JS, `48.25 kB` CSS).
+7. **Live Smoke E2E (`scripts/smoke_e2e.py`)**: **`14/14 PASS`** (`CAUSECALL_EVAL_MODE=1`, `CAUSECALL_MAX_EVAL_MODEL_CALLS=0`).
+8. **Playwright QA (`scripts/run_browser_qa.py`)**: **`PASS`** across `1440x900` (`1412ms`), `768x1024` (`500ms`), `360x800` (`786ms`), zero console/page errors, zero overflow.
+9. **Secret & License Scan (`scripts/secret_license_scan.py`)**: Clean (`0` findings).

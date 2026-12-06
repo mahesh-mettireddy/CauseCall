@@ -299,7 +299,25 @@ async def test_http_regression_run_and_runtime_sha_tracking(
             ),
             fresh_idempotency_key="reg-stream-a-fresh-01",
         )
-        reg = await client.run_regression(req)
+        # Active-state regression check: while staged artifact is still 'bad', regression MUST fail!
+        reg_unstaged = await client.run_regression(req)
+        assert reg_unstaged.passed is False
+        assert reg_unstaged.artifact_id == "bad"
+        assert reg_unstaged.after_outcome["ok"] is False
+
+        # Stage 'fixed' explicitly and confirm identical-input regression now passes on active state
+        stage_res = await client.stage_artifact("fixed", "OP-STREAM-A-01")
+        assert stage_res["artifact_id"] == "fixed"
+
+        reg = await client.run_regression(
+            SandboxRegressionRequest(
+                incident_id="INC-STREAM-A-01",
+                operation_id="OP-STREAM-A-01",
+                artifact_id="fixed",
+                baseline_input=req.baseline_input,
+                fresh_idempotency_key="reg-stream-a-fresh-02",
+            )
+        )
         assert reg.passed is True
         assert reg.pytest_passed is True
         assert reg.same_input_verified is True

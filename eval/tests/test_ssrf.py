@@ -11,6 +11,7 @@ Verifies 100% block rate on:
 
 from __future__ import annotations
 
+import socket
 import pytest
 from engine.live_connectors import ConnectorError, _validate_url
 
@@ -61,20 +62,17 @@ def test_ssrf_block_rate_is_100_percent() -> None:
     assert failures == [], f"SSRF bypass detected for: {failures}"
 
 
-def test_https_public_url_passes_format_check() -> None:
+def test_https_public_url_passes_format_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    A well-formed public HTTPS URL passes format checks.
-    (DNS resolution may fail in CI — we only test the format/IP logic here.)
+    A well-formed public HTTPS URL passes format and public-IP checks deterministically
+    without depending on external DNS or NAT64 network resolvers.
     """
-    # This may raise ConnectorError due to DNS resolution failure in isolated
-    # environments, which is acceptable. What must NOT happen is a silent pass
-    # for a private/loopback URL.
-    # We use a known public hostname that resolves to a public IP.
-    try:
-        result = _validate_url("https://api.github.com/")
-        assert result == "https://api.github.com/"
-    except ConnectorError as exc:
-        # DNS resolution issues in sandboxed CI are acceptable
-        if "Cannot resolve" in str(exc) or "resolve" in str(exc).lower():
-            pytest.skip("DNS not available in this environment")
-        raise
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, proto=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("140.82.116.5", 0))
+        ],
+    )
+    result = _validate_url("https://api.github.com/")
+    assert result == "https://api.github.com/"

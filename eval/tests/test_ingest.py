@@ -92,9 +92,18 @@ def test_disallowed_extension_blocked() -> None:
     assert ".exe" in r.error or "not allowed" in r.error.lower()
 
 
-def test_py_extension_blocked() -> None:
-    r = ingest_file("script.py", b"import os; os.system('rm -rf /')")
+def test_py_extension_accepted_as_inert_text() -> None:
+    r = ingest_file("script.py", b"def check_cutoff(hour: int):\n    return hour < 16\n")
+    assert r.error is None
+    assert r.format == "py"
+    assert "check_cutoff" in r.scrubbed_content
+
+
+def test_xml_xxe_rejected() -> None:
+    xxe = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>'
+    r = ingest_file("payload.xml", xxe)
     assert r.error is not None
+    assert "doctype" in r.error.lower() or "entity" in r.error.lower()
 
 
 def test_all_allowed_extensions_accepted() -> None:

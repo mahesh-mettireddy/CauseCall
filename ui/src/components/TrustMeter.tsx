@@ -11,7 +11,7 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
 
   if (!trust) {
     return (
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 text-center text-slate-500 text-xs">
+      <div className="bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] rounded-xl p-4 text-center text-[var(--cc-text-muted)] text-xs">
         No trust assessment available yet
       </div>
     );
@@ -19,37 +19,36 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
 
   const scorePct = Math.round(trust.score * 100);
 
-  // Band styles
   const bandConfig = {
     HIGH: {
-      color: 'text-emerald-400',
-      bg: 'bg-emerald-950/40',
-      border: 'border-emerald-500/30',
-      bar: 'bg-gradient-to-r from-teal-500 to-emerald-400',
+      color: 'text-[var(--cc-success-fg)]',
+      bg: 'bg-[var(--cc-success-soft)]',
+      border: 'border-[var(--cc-success-border)]',
+      bar: 'bg-[var(--cc-success)]',
       icon: ShieldCheck,
       desc: 'High confidence. Deterministically grounded across multi-source evidence.',
     },
     MEDIUM: {
-      color: 'text-amber-400',
-      bg: 'bg-amber-950/40',
-      border: 'border-amber-500/30',
-      bar: 'bg-gradient-to-r from-amber-500 to-yellow-400',
+      color: 'text-[var(--cc-warning-fg)]',
+      bg: 'bg-[var(--cc-warning-soft)]',
+      border: 'border-[var(--cc-warning-border)]',
+      bar: 'bg-[var(--cc-warning)]',
       icon: Shield,
       desc: 'Medium confidence. Single specialist or minor contradiction detected.',
     },
     LOW: {
-      color: 'text-rose-400',
-      bg: 'bg-rose-950/40',
-      border: 'border-rose-500/30',
-      bar: 'bg-gradient-to-r from-rose-600 to-rose-400',
+      color: 'text-[var(--cc-danger-fg)]',
+      bg: 'bg-[var(--cc-danger-soft)]',
+      border: 'border-[var(--cc-danger-border)]',
+      bar: 'bg-[var(--cc-danger)]',
       icon: ShieldAlert,
       desc: 'Low confidence / Abstention policy triggered. Manual engineering triage required.',
     },
   }[trust.band] || {
-    color: 'text-slate-400',
-    bg: 'bg-slate-800/40',
-    border: 'border-slate-700',
-    bar: 'bg-slate-500',
+    color: 'text-[var(--cc-text-secondary)]',
+    bg: 'bg-[var(--cc-surface-alt)]',
+    border: 'border-[var(--cc-border)]',
+    bar: 'bg-[var(--cc-text-muted)]',
     icon: Shield,
     desc: 'Unclassified',
   };
@@ -57,34 +56,34 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
   const Icon = bandConfig.icon;
 
   const policyActionBadges: Record<string, { label: string; class: string }> = {
-    CONCLUDE: { label: 'POLICY: CONCLUDE', class: 'bg-emerald-900/60 text-emerald-300 border-emerald-500/40' },
-    CONCLUDE_WITH_CAVEAT: { label: 'POLICY: CONCLUDE WITH CAVEAT', class: 'bg-amber-900/60 text-amber-300 border-amber-500/40' },
-    ABSTAIN: { label: 'POLICY: ABSTAIN (LOW TRUST)', class: 'bg-rose-900/60 text-rose-300 border-rose-500/40' },
-    ESCALATE_SECURITY: { label: 'POLICY: ESCALATE SECURITY', class: 'bg-purple-900/60 text-purple-300 border-purple-500/40' },
+    CONCLUDE: { label: 'POLICY: CONCLUDE', class: 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)]' },
+    CONCLUDE_WITH_CAVEAT: { label: 'POLICY: CONCLUDE WITH CAVEAT', class: 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)]' },
+    ABSTAIN: { label: 'POLICY: ABSTAIN', class: 'bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)] border-[var(--cc-danger-border)]' },
+    ESCALATE_SECURITY: { label: 'POLICY: ESCALATE SECURITY', class: 'bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border-[var(--cc-accent-border)]' },
   };
 
   const gateOutcomeBadges: Record<string, { label: string; class: string }> = {
     REPRODUCED_IN_FIXTURE: {
-      label: 'GATE: REPRODUCED IN FIXTURE',
-      class: 'bg-emerald-950/80 text-emerald-300 border-emerald-400/40',
+      label: 'GATE: REPRODUCED',
+      class: 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)]',
     },
     SUPPORTED_HYPOTHESIS: {
-      label: 'GATE: SUPPORTED HYPOTHESIS',
-      class: 'bg-teal-950/80 text-teal-300 border-teal-400/40',
+      label: 'GATE: SUPPORTED',
+      class: 'bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border-[var(--cc-accent-border)]',
     },
     NEED_EVIDENCE: {
       label: 'GATE: NEED EVIDENCE',
-      class: 'bg-amber-950/80 text-amber-300 border-amber-400/40',
+      class: 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)]',
     },
     BLOCKED: {
       label: 'GATE: BLOCKED',
-      class: 'bg-rose-950/80 text-rose-300 border-rose-400/40',
+      class: 'bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)] border-[var(--cc-danger-border)]',
     },
   };
 
   const currentPolicy = policyActionBadges[trust.policy_action] || {
     label: `POLICY: ${trust.policy_action}`,
-    class: 'bg-slate-800 text-slate-300 border-slate-700',
+    class: 'bg-[var(--cc-surface-alt)] text-[var(--cc-text-secondary)] border-[var(--cc-border)]',
   };
   const currentGate = trust.gate_outcome ? gateOutcomeBadges[trust.gate_outcome] : undefined;
 
@@ -99,16 +98,13 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
   };
 
   return (
-    <div className={`rounded-xl border ${bandConfig.border} ${bandConfig.bg} p-4 transition-all duration-300 shadow-lg backdrop-blur-sm`}>
-      {/* Top Header */}
+    <div className={`rounded-xl border ${bandConfig.border} ${bandConfig.bg} p-4`}>
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-2">
-          <Icon className={`w-5 h-5 ${bandConfig.color}`} />
-          <span className="font-semibold text-sm text-slate-200">
-            Evidentiary Trust Gate
-          </span>
-          <span className={`text-[11px] font-bold px-2 py-0.5 rounded border ${bandConfig.border} ${bandConfig.color} bg-slate-900/80`}>
-            {trust.band} BAND
+          <Icon className={`w-4 h-4 ${bandConfig.color}`} aria-hidden="true" />
+          <span className="font-semibold text-sm text-[var(--cc-text)]">Evidentiary Trust Gate</span>
+          <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${bandConfig.border} ${bandConfig.color} bg-[var(--cc-surface)]`}>
+            {trust.band}
           </span>
         </div>
 
@@ -121,107 +117,73 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
           <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${currentPolicy.class}`}>
             {currentPolicy.label}
           </span>
-          <span className={`text-2xl font-mono font-black ${bandConfig.color}`}>
-            {trust.score.toFixed(2)}
+          <span className={`text-xl font-mono font-bold ${bandConfig.color}`}>
+            {(typeof trust.score === 'number' && Number.isFinite(trust.score) ? trust.score : 0).toFixed(2)}
           </span>
         </div>
       </div>
 
-      {/* Progress Bar */}
-      <div className="w-full h-2.5 bg-slate-950/80 rounded-full overflow-hidden border border-slate-800 my-2">
+      <div
+        role="progressbar"
+        aria-label="Trust confidence score"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(scorePct)}
+        className="w-full h-2 bg-[var(--cc-surface)] rounded-full overflow-hidden border border-[var(--cc-border)] my-2"
+      >
         <div
-          className={`h-full ${bandConfig.bar} transition-all duration-700 ease-out`}
-          style={{ width: `${Math.min(100, Math.max(5, scorePct))}%` }}
+          className={`h-full ${bandConfig.bar} transition-all duration-500`}
+          style={{ width: `${scorePct <= 0 ? 0 : Math.min(100, Math.max(4, scorePct))}%` }}
         />
       </div>
 
-      {/* Rationale text */}
-      <p className="text-xs text-slate-300 mt-2 leading-relaxed">
+      <p className="text-xs text-[var(--cc-text-secondary)] mt-2 leading-relaxed">
         {trust.rationale || bandConfig.desc}
       </p>
 
-      {/* Hard Conclusion Gate Reasons */}
       {trust.gate_reasons && trust.gate_reasons.length > 0 && (
-        <div className="mt-2 pt-2 border-t border-slate-800/70 text-[11px] font-mono text-slate-300 space-y-0.5">
+        <div className="mt-2 pt-2 border-t border-[var(--cc-border)] text-[11px] font-mono text-[var(--cc-text-secondary)] space-y-0.5">
           {trust.gate_reasons.map((reason, idx) => (
             <div key={idx} className="flex items-start gap-1.5">
-              <span className="text-teal-400">▸</span>
+              <span className="text-[var(--cc-accent-fg)]">▸</span>
               <span>{reason}</span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Expand formula toggle */}
-      <div className="mt-3 pt-2 border-t border-slate-800/80">
+      <div className="mt-3 pt-2 border-t border-[var(--cc-border)]">
         <button
+          type="button"
+          aria-expanded={showBreakdown}
           onClick={() => setShowBreakdown(!showBreakdown)}
-          className="flex items-center justify-between w-full text-[11px] font-medium text-slate-400 hover:text-slate-200 transition-colors"
+          className="min-h-[36px] flex items-center justify-between w-full text-[11px] font-medium text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] transition-colors"
         >
           <span className="flex items-center gap-1.5">
-            <Info className="w-3.5 h-3.5 text-teal-400" />
-            Inspect Trust Formula: T = 0.40·c_ver + 0.25·c_div + 0.20·c_spec + 0.15·c_time − 0.30·p_contra − 0.20·p_unver
+            <Info className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+            <span>Inspect Trust Formula Breakdown</span>
           </span>
-          {showBreakdown ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          {showBreakdown ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}
         </button>
 
         {showBreakdown && (
-          <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono bg-slate-950/90 p-3 rounded-lg border border-slate-800">
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">c_ver (weight 0.40)</div>
-              <div className="text-teal-400 font-bold mt-0.5">
-                +{(0.40 * comps.c_ver).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.c_ver.toFixed(2)})</span>
+          <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono bg-[var(--cc-surface)] p-3 rounded-lg border border-[var(--cc-border)]">
+            {[
+              { name: 'c_ver (0.40)', val: `+${(0.40 * comps.c_ver).toFixed(2)}`, sub: `${comps.unique_provenance_count ?? 0} unique`, pos: true },
+              { name: 'c_div (0.25)', val: `+${(0.25 * comps.c_div).toFixed(2)}`, sub: 'Diversity', pos: true },
+              { name: 'c_spec (0.20)', val: `+${(0.20 * comps.c_spec).toFixed(2)}`, sub: 'Specialists', pos: true },
+              { name: 'c_time (0.15)', val: `+${(0.15 * comps.c_time).toFixed(2)}`, sub: 'Time sync', pos: true },
+              { name: 'p_contra (-0.30)', val: `-${(0.30 * comps.p_contra).toFixed(2)}`, sub: 'Conflicts', pos: false },
+              { name: 'p_unver (-0.20)', val: `-${(0.20 * comps.p_unver).toFixed(2)}`, sub: 'Drops', pos: false },
+            ].map((item) => (
+              <div key={item.name} className="p-2 rounded bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                <div className="text-[10px] text-[var(--cc-text-muted)]">{item.name}</div>
+                <div className={`font-bold mt-0.5 ${item.pos ? 'text-[var(--cc-success-fg)]' : 'text-[var(--cc-danger-fg)]'}`}>
+                  {item.val}
+                </div>
+                <div className="text-[9px] text-[var(--cc-text-muted)]">{item.sub}</div>
               </div>
-              <div className="text-[9px] text-slate-400">
-                Deduplicated ({comps.unique_provenance_count ?? 0} unique)
-              </div>
-            </div>
-
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">c_div (weight 0.25)</div>
-              <div className="text-teal-400 font-bold mt-0.5">
-                +{(0.25 * comps.c_div).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.c_div.toFixed(2)})</span>
-              </div>
-              <div className="text-[9px] text-slate-400">Source Diversity</div>
-            </div>
-
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">c_spec (weight 0.20)</div>
-              <div className="text-teal-400 font-bold mt-0.5">
-                +{(0.20 * comps.c_spec).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.c_spec.toFixed(2)})</span>
-              </div>
-              <div className="text-[9px] text-slate-400">Specialist Coverage</div>
-            </div>
-
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">c_time (weight 0.15)</div>
-              <div className="text-teal-400 font-bold mt-0.5">
-                +{(0.15 * comps.c_time).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.c_time.toFixed(2)})</span>
-              </div>
-              <div className="text-[9px] text-slate-400">Time Correlation</div>
-            </div>
-
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">p_contra (weight −0.30)</div>
-              <div className="text-rose-400 font-bold mt-0.5">
-                −{(0.30 * comps.p_contra).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.p_contra.toFixed(2)})</span>
-              </div>
-              <div className="text-[9px] text-slate-400">Contradictions</div>
-            </div>
-
-            <div className="p-2 rounded bg-slate-900/60 border border-slate-800">
-              <div className="text-[10px] text-slate-500">p_unver (weight −0.20)</div>
-              <div className="text-rose-400 font-bold mt-0.5">
-                −{(0.20 * comps.p_unver).toFixed(2)}{' '}
-                <span className="text-[10px] text-slate-400 font-normal">(raw {comps.p_unver.toFixed(2)})</span>
-              </div>
-              <div className="text-[9px] text-slate-400">Dropped/Unverified</div>
-            </div>
+            ))}
           </div>
         )}
       </div>

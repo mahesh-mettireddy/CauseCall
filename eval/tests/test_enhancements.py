@@ -132,9 +132,10 @@ def test_adk_registration_is_budgeted_and_not_claimed_as_execution():
     events = []
     while not queue.empty():
         events.append(queue.get_nowait())
-    orchestration = next(event for event in events if event.type == "adk_orchestration")
+    orchestration = next(event for event in events if event.type == "route_selected")
     assert orchestration.data["native_adk_executed"] is False
-    assert orchestration.data["execution"] == "registration_only"
+    assert orchestration.data["orchestrator"] == "LangGraph"
+    assert orchestration.data["execution"] == "langgraph_parallel_swarm"
     assert cards == []
     assert plan.tool_calls_used == 0
     assert plan.tool_budget_rejections > 0

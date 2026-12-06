@@ -41,6 +41,7 @@ export type OperationStatus = 'RESERVED' | 'EXECUTING' | 'COMPLETED' | 'PARTIAL'
 
 export type VoiceState =
   | 'ready'
+  | 'requesting_mic'
   | 'connecting'
   | 'listening'
   | 'investigating'
@@ -48,6 +49,7 @@ export type VoiceState =
   | 'awaiting_approval'
   | 'reconnecting'
   | 'error'
+  | 'quota_exhausted'
   | 'stopped'
   | 'unavailable';
 
@@ -55,12 +57,43 @@ export interface DemoSessionInfo {
   session_id: string;
   tenant_id: string;
   actor_id: string;
-  role: 'reviewer' | 'guest_readonly';
+  role: 'visitor' | 'reviewer' | 'guest_readonly';
   scopes: string[];
   csrf_token: string;
   expires_at: string;
+  idle_expires_at?: string;
   quota_turns_remaining: number;
   quota_voice_seconds_remaining: number;
+  tool_calls_used?: number;
+  tool_calls_limit?: number;
+  verification_calls_reserved?: number;
+  argon_calls_used?: number;
+  argon_calls_limit?: number;
+  attachments_count?: number;
+  attachments_total_bytes?: number;
+}
+
+export interface RoutingDecision {
+  route: 'direct' | 'routine' | 'complex';
+  technical_complexity: 'low' | 'medium' | 'high';
+  evidence_uncertainty: 'low' | 'medium' | 'high';
+  action_risk: 'none' | 'low' | 'high';
+  model: string;
+  specialists: string[];
+  trigger_goldfish: boolean;
+  rationale: string;
+}
+
+export interface IndependentVerificationSummary {
+  invoked: boolean;
+  status: 'skipped' | 'agreed' | 'disputed' | 'blocked_budget' | 'unavailable' | 'clarification_needed';
+  model?: string;
+  agreed?: boolean;
+  findings: string[];
+  disagreements: string[];
+  clarification_question?: string;
+  argon_calls_used: number;
+  latency_ms?: number;
 }
 
 export interface SandboxTransferRequest {

@@ -12,6 +12,8 @@ from causecall.contracts import (
     OperationRecord,
     ProposalDecisionRequest,
     ProposalRecord,
+    RuntimeQuotaConfig,
+    RuntimeQuotaUpdateRequest,
     SandboxRegressionRequest,
     SandboxRegressionResult,
     SandboxTransactionResult,
@@ -38,7 +40,43 @@ class StateStore(ABC):
     def get_session(self, session_id: str) -> Optional[DemoSessionInfo]: ...
 
     @abstractmethod
-    def consume_session_quota(self, session_id: str, *, turns: int = 0, voice_seconds: int = 0) -> DemoSessionInfo: ...
+    def consume_session_quota(
+        self,
+        session_id: str,
+        *,
+        turns: int = 0,
+        voice_seconds: int = 0,
+        tool_calls: int = 0,
+        argon_calls: int = 0,
+        reasoning_calls: int = 0,
+        for_verification: bool = False,
+    ) -> DemoSessionInfo: ...
+
+    def get_runtime_quota_config(self) -> RuntimeQuotaConfig:
+        return RuntimeQuotaConfig.from_env()
+
+    def update_runtime_quota_config(
+        self,
+        update: RuntimeQuotaUpdateRequest,
+        *,
+        updated_by: str = "admin",
+    ) -> RuntimeQuotaConfig:
+        raise NotImplementedError("Runtime quota configuration update is not supported on this store")
+
+    def get_daily_usage(self, day_utc: Optional[str] = None) -> dict[str, Any]:
+        return {"day_utc": day_utc or "", "session_count": 0, "voice_seconds_used": 0}
+
+    def acquire_voice_lease(self, session_id: str, *, tenant_id: str = "", ttl_seconds: int = 30) -> dict[str, Any]:
+        return {"session_id": session_id, "active_count": 1}
+
+    def renew_voice_lease(self, session_id: str, *, ttl_seconds: int = 30) -> None:
+        return None
+
+    def release_voice_lease(self, session_id: str) -> None:
+        return None
+
+    def count_active_voice_leases(self) -> int:
+        return 0
 
     @abstractmethod
     def create_incident(self, incident: IncidentRecord) -> IncidentRecord: ...

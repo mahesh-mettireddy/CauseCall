@@ -173,6 +173,72 @@ class ActionService:
         if hasattr(self._store, "append_audit_entry"):
             self._store.append_audit_entry(tenant_id, incident_id, step, payload)  # type: ignore[attr-defined]
 
+    def _resolve_reviewed_patch_binding(
+        self,
+        incident: IncidentRecord,
+        req: ProposalCreateRequest,
+    ) -> tuple[dict[str, str], dict[str, str], str, list[str]]:
+        """
+        Resolve and verify the exact reviewed patch content and SHA-256 digests
+        bound into the proposal canonical payload.
+        """
+        reviewed = _load_reviewed_fixed_files()
+        selected: dict[str, str] = {}
+
+        if req.reviewed_patch_files:
+            for raw_path, supplied_content in req.reviewed_patch_files.items():
+                norm = raw_path.strip().replace("\\", "/")
+                fname = Path(norm).name
+                target_rel = (
+                    _FIXED_ARTIFACT_SOURCE_MAP[fname][1]
+                    if fname in _FIXED_ARTIFACT_SOURCE_MAP
+                    else norm
+                )
+                if target_rel not in reviewed:
+                    raise ActionGateError(
+                        403,
+                        f"Patch file '{raw_path}' is outside reviewed remediation artifacts",
+                    )
+                expected_norm = reviewed[target_rel].replace("\r\n", "\n")
+                supplied_norm = supplied_content.replace("\r\n", "\n")
+                if supplied_norm != expected_norm:
+                    raise ActionGateError(
+                        409,
+                        f"Patch content for '{target_rel}' does not match reviewed fixed artifact",
+                    )
+                selected[target_rel] = reviewed[target_rel]
+        else:
+            for fpath in incident.culprit_files:
+                norm = fpath.strip().replace("\\", "/")
+                fname = Path(norm).name
+                if fname in _FIXED_ARTIFACT_SOURCE_MAP:
+                    target_rel = _FIXED_ARTIFACT_SOURCE_MAP[fname][1]
+                    if target_rel in reviewed:
+                        selected[target_rel] = reviewed[target_rel]
+                elif norm in reviewed:
+                    selected[norm] = reviewed[norm]
+
+        if req.action_kind == ActionKind.CREATE_REMEDIATION_PR and not selected:
+            raise ActionGateError(
+                409,
+                f"No reviewed fixed remediation artifact matches culprit_files={incident.culprit_files}; refusing fallback PR",
+            )
+
+        patch_digests: dict[str, str] = {
+            path: hashlib.sha256(content.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+            for path, content in sorted(selected.items())
+        }
+        artifact_digest = hashlib.sha256(
+            canonical_json_dumps(patch_digests).encode("utf-8")
+        ).hexdigest()
+        if req.artifact_digest and req.artifact_digest.strip().lower() != artifact_digest:
+            raise ActionGateError(
+                409,
+                "Supplied artifact_digest does not match reviewed patch content digest",
+            )
+        staged_modules = sorted(Path(p).name for p in selected.keys())
+        return selected, patch_digests, artifact_digest, staged_modules
+
     def _select_reviewed_file_changes(self, incident: IncidentRecord) -> dict[str, str]:
         reviewed = _load_reviewed_fixed_files()
         changes: dict[str, str] = {}
@@ -201,6 +267,13 @@ class ActionService:
         turn_id: Optional[str] = None,
     ) -> ProposalRecord:
         """Create a canonical, challenge-bound, TTL-bounded action proposal (never executes)."""
+        if session.role not in ("reviewer", "visitor"):
+            raise ActionGateError(403, "Guest read-only sessions cannot propose mutating actions")
+        if session.role != "reviewer" and req.action_kind != ActionKind.STAGE_FIXED_ARTIFACT:
+            raise ActionGateError(
+                403,
+                "External GitHub/Jira mutations require reviewer privileges; visitor sessions may stage isolated sandbox fixes only.",
+            )
         incident = self._store.get_incident(session.tenant_id, incident_id)
         if incident is None:
             raise StoreNotFoundError(f"Incident {incident_id} not found")
@@ -245,9 +318,14 @@ class ActionService:
         clean_assignee = guard.scrub(req.assignee.strip(), max_chars=128).scrubbed_text
         clean_team = guard.scrub(req.owner_team.strip(), max_chars=64).scrubbed_text
 
+        reviewed_patch_files, patch_digests, artifact_digest, staged_modules = self._resolve_reviewed_patch_binding(
+            incident, req
+        )
+
         effects = list(effects_for_action_kind(req.action_kind).keys())
         canonical_payload = {
             "action_kind": req.action_kind.value,
+            "artifact_digest": artifact_digest,
             "assignee": clean_assignee,
             "culprit_files": list(incident.culprit_files),
             "description": clean_desc,
@@ -255,7 +333,10 @@ class ActionService:
             "fixed_artifact_id": req.fixed_artifact_id,
             "incident_id": incident_id,
             "owner_team": clean_team,
+            "patch_digests": patch_digests,
+            "reviewed_patch_files": reviewed_patch_files,
             "severity": req.severity.value,
+            "staged_modules": staged_modules,
             "target_jira_project": target_jira,
             "target_repo": target_repo,
             "title": clean_title,
@@ -592,13 +673,30 @@ class ActionService:
             )
 
         if effect_key == "github_pr":
-            file_changes = self._select_reviewed_file_changes(incident)
+            bound_patches = payload.get("reviewed_patch_files")
+            bound_digests = payload.get("patch_digests") or {}
+            if isinstance(bound_patches, dict) and bound_patches:
+                file_changes: dict[str, str] = {}
+                for path, content in bound_patches.items():
+                    actual_digest = hashlib.sha256(
+                        str(content).replace("\r\n", "\n").encode("utf-8")
+                    ).hexdigest()
+                    expected_digest = bound_digests.get(path)
+                    if expected_digest and actual_digest != expected_digest:
+                        raise ActionGateError(
+                            409,
+                            f"Approved patch digest mismatch for '{path}'; refusing PR execution",
+                        )
+                    file_changes[str(path)] = str(content)
+            else:
+                file_changes = self._select_reviewed_file_changes(incident)
             branch_name = f"causecall/fix-{incident.incident_id.lower()}-op-{operation.operation_id.lower()[-6:]}"
             body = (
                 f"Automated remediation PR for verified incident {incident.incident_id}.\n\n"
                 f"{desc}\n\n"
                 f"- Bad SHA: {incident.bad_sha}\n"
                 f"- Evidence Ref: {proposal.evidence_ref}\n"
+                f"- Artifact Digest: {payload.get('artifact_digest', '')}\n"
                 f"- Note: Opening this PR does NOT resolve the incident; fixed artifact staging and regression proof are required."
             )
             return await self._github.create_remediation_pr(
@@ -614,14 +712,25 @@ class ActionService:
         if effect_key == "sandbox_stage":
             sandbox = self._get_sandbox()
             artifact_choice = str(payload.get("fixed_artifact_id") or "fixed")
+            staged_modules = payload.get("staged_modules") or []
+            artifact_digest = str(payload.get("artifact_digest") or "")
             try:
                 stage_res = await sandbox.stage_artifact(
                     artifact_choice,
                     operation.operation_id,
                     tenant_id=incident.tenant_id,
+                    staged_modules=staged_modules,
+                    artifact_digest=artifact_digest,
                 )
             except TypeError:
-                stage_res = await sandbox.stage_artifact(artifact_choice, operation.operation_id)
+                try:
+                    stage_res = await sandbox.stage_artifact(
+                        artifact_choice,
+                        operation.operation_id,
+                        tenant_id=incident.tenant_id,
+                    )
+                except TypeError:
+                    stage_res = await sandbox.stage_artifact(artifact_choice, operation.operation_id)
             # Mandatory GET readback verification when sandbox exposes staged_operation_id (real sandbox always does)
             try:
                 rev_info = await sandbox.get_revision(artifact_choice, tenant_id=incident.tenant_id)

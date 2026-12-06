@@ -78,10 +78,10 @@ def _launch_browser(playwright_ctx: Any, *, is_loopback: bool = False) -> Any:
 def _maybe_unlock_session(page: Any, access_code: str | None) -> None:
     """Authenticate reviewer session modal if access code is configured or needed."""
     if not access_code:
-        # Check if already reviewer or Guest Read-Only auto-bootstrapped
-        if page.locator('header button:has-text("Reviewer")').count() > 0:
+        # Check if already Active/Reviewer or Guest Read-Only auto-bootstrapped
+        if page.locator('header button:has-text("Active"), header button:has-text("Reviewer")').count() > 0:
             return
-        start_rev = page.locator('button:has-text("Start Reviewer Session")').first
+        start_rev = page.locator('button:has-text("Start Session"), button:has-text("Start Reviewer Session")').first
         if start_rev.count() > 0 and start_rev.is_visible():
             start_rev.click()
             page.wait_for_timeout(400)
@@ -91,7 +91,7 @@ def _maybe_unlock_session(page: Any, access_code: str | None) -> None:
     code_input = page.locator('#access-code-input, input[type="password"]').first
     if code_input.count() == 0 or not code_input.is_visible():
         session_btn = page.locator(
-            'header button:has-text("Guest"), header button:has-text("Session"), header button:has-text("Reviewer")'
+            'header button:has-text("Guest"), header button:has-text("Session"), header button:has-text("Active"), header button:has-text("Reviewer")'
         ).first
         if session_btn.count() > 0 and session_btn.is_visible():
             session_btn.click()

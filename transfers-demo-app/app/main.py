@@ -29,6 +29,7 @@ from app.models import (
 from app.sandbox_store import (
     ArtifactNotStagedError,
     ClockConfigError,
+    check_sandbox_backend_ready,
     execute_sandbox_transaction,
     get_active_artifact_id,
     get_revision_info,
@@ -51,7 +52,8 @@ app = FastAPI(
 
 @app.get("/healthz")
 def healthz(tenant_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
-    """Liveness probe."""
+    """Liveness/readiness probe with backend status."""
+    backend, backend_ready, backend_err = check_sandbox_backend_ready()
     try:
         active_id = get_active_artifact_id(tenant_id=tenant_id)
         rev = get_revision_info(active_id, tenant_id=tenant_id)
@@ -60,27 +62,51 @@ def healthz(tenant_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
         active_id = "unknown"
         runtime_sha = ""
     return {
-        "status": "ok",
+        "status": "ok" if backend_ready else "not_ready",
         "service": settings.app_name,
+        "git_sha": os.environ.get("CAUSECALL_GIT_SHA", "dev"),
+        "state_backend": backend,
+        "state_backend_ready": backend_ready,
+        "state_backend_error": backend_err,
         "active_artifact_id": active_id,
         "runtime_sha": runtime_sha,
     }
 
 
 @app.get("/health")
-def health(tenant_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
-    """Detailed health endpoint retaining legacy fields plus sandbox metadata."""
+def health(tenant_id: Optional[str] = Query(default=None)) -> JSONResponse:
+    """Detailed health endpoint checking configured SQLite/Firestore readiness without silent fallback."""
+    backend, backend_ready, backend_err = check_sandbox_backend_ready()
+    if not backend_ready:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "service": settings.app_name,
+                "version": settings.version,
+                "state_backend": backend,
+                "state_backend_ready": False,
+                "state_backend_error": backend_err,
+            },
+        )
     active_id = get_active_artifact_id(tenant_id=tenant_id)
     rev = get_revision_info(active_id, tenant_id=tenant_id)
-    return {
-        "status": "healthy",
-        "service": settings.app_name,
-        "version": settings.version,
-        "environment": settings.environment,
-        "active_artifact_id": active_id,
-        "runtime_sha": rev["runtime_sha"],
-        "sqlite_ready": True,
-    }
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "healthy",
+            "service": settings.app_name,
+            "version": settings.version,
+            "git_sha": os.environ.get("CAUSECALL_GIT_SHA", "dev"),
+            "environment": settings.environment,
+            "state_backend": backend,
+            "state_backend_ready": True,
+            "active_artifact_id": active_id,
+            "runtime_sha": rev["runtime_sha"],
+            "sqlite_ready": backend == "sqlite" and backend_ready,
+            "firestore_ready": backend == "firestore" and backend_ready,
+        },
+    )
 
 
 @app.get("/api/revision")
@@ -111,9 +137,12 @@ async def create_sandbox_transaction(
 
 
 @app.get("/api/sandbox/transactions/{transfer_id}")
-def read_sandbox_transaction(transfer_id: str) -> dict[str, Any]:
-    """Fetch a persisted synthetic transfer record from SQLite."""
-    record = get_sandbox_transaction(transfer_id)
+def read_sandbox_transaction(
+    transfer_id: str,
+    tenant_id: Optional[str] = Query(default=None),
+) -> dict[str, Any]:
+    """Fetch a persisted synthetic transfer record from Firestore or SQLite (tenant-scoped when supplied)."""
+    record = get_sandbox_transaction(transfer_id, tenant_id=tenant_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"Sandbox transfer {transfer_id} not found")
     return record
@@ -147,9 +176,14 @@ def run_regression_endpoint(req: SandboxRegressionRequest) -> SandboxRegressionR
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class _ExtendedArtifactStageRequest(ArtifactStageRequest):
+    staged_modules: Optional[list[str]] = None
+    artifact_digest: Optional[str] = None
+
+
 @app.post("/api/artifacts/stage")
 def stage_artifact_endpoint(
-    req: ArtifactStageRequest,
+    req: _ExtendedArtifactStageRequest,
     x_sandbox_secret: Optional[str] = Header(default=None, alias="X-Sandbox-Secret"),
 ) -> dict[str, Any]:
     """Persistently switch the active reviewed sandbox artifact."""
@@ -161,7 +195,13 @@ def stage_artifact_endpoint(
         if not x_sandbox_secret or not hmac.compare_digest(x_sandbox_secret, expected_secret):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Sandbox-Secret")
     try:
-        return stage_artifact_in_store(req.artifact_id, req.operation_id, tenant_id=req.tenant_id)
+        return stage_artifact_in_store(
+            req.artifact_id,
+            req.operation_id,
+            tenant_id=req.tenant_id,
+            staged_modules=req.staged_modules,
+            artifact_digest=req.artifact_digest,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

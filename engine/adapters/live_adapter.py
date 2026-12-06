@@ -1,7 +1,7 @@
 """
 engine/adapters/live_adapter.py
 -------------------------------
-Production-grade Live Connectors for TriagePilot's 6 Hexagonal Ports.
+Production-grade Live Connectors for CauseCall's 6 Hexagonal Ports.
 
 Connects the neuro-symbolic triage pipeline to:
   1. Live Target Codebase (`transfers-demo-app/app`) via an isolated Git mirror
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -75,6 +77,26 @@ _ALLOWLISTED_LIVE_FILES: dict[str, str] = {
     "app/fees/calculator.py": "Fee Calculator (Float vs Decimal Rounding)",
     "app/notifications/sms.py": "SMS Notification Dispatcher (Retry Loop)",
 }
+
+_ACTIVE_TENANT_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "causecall_live_adapter_tenant_id",
+    default=None,
+)
+
+
+def get_active_live_tenant_id() -> Optional[str]:
+    val = _ACTIVE_TENANT_ID.get()
+    return str(val).strip() if val and str(val).strip() else None
+
+
+@contextlib.contextmanager
+def use_live_tenant_id(tenant_id: Optional[str]):
+    clean = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    token = _ACTIVE_TENANT_ID.set(clean)
+    try:
+        yield
+    finally:
+        _ACTIVE_TENANT_ID.reset(token)
 
 
 def _is_baseline_commit(sha: str) -> bool:
@@ -132,7 +154,7 @@ def ensure_live_git_repo() -> Path:
     # Fallback: copy transfers-demo-app and git init
     shutil.copytree(_DEMO_APP_DIR, _LIVE_REPO_DIR, dirs_exist_ok=True)
     subprocess.run(["git", "init"], cwd=str(_LIVE_REPO_DIR), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["git", "config", "user.email", "dev@triagepilot.io"], cwd=str(_LIVE_REPO_DIR), check=False)
+    subprocess.run(["git", "config", "user.email", "dev@causecall.local"], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "config", "user.name", "live-developer"], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "add", "."], cwd=str(_LIVE_REPO_DIR), check=False)
     subprocess.run(["git", "commit", "-m", "chore: initial baseline"], cwd=str(_LIVE_REPO_DIR), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -175,7 +197,7 @@ def sync_live_workspace(commit_message: Optional[str] = None) -> dict[str, Any]:
         if all_touched or repo.is_dirty(untracked_files=True):
             with repo.config_writer() as cw:
                 cw.set_value("user", "name", "live-developer")
-                cw.set_value("user", "email", "dev@triagepilot.io")
+                cw.set_value("user", "email", "dev@causecall.local")
             repo.git.add(A=True)
             msg = commit_message
             if not msg:
@@ -552,7 +574,8 @@ class LiveGitCodeAdapter(FixtureCodeAdapter):
         client = _build_sandbox_client()
         if client is None:
             return None
-        rev = _run_sandbox_call(lambda: client.get_revision(artifact_id))
+        tid = get_active_live_tenant_id()
+        rev = _run_sandbox_call(lambda: client.get_revision(artifact_id, tenant_id=tid))
         if isinstance(rev, dict) and rev.get("runtime_sha"):
             self._sandbox_revision_cache[str(rev["runtime_sha"])] = rev
             return rev
@@ -835,7 +858,8 @@ class LiveGitHistoryAdapter(FixtureHistoryAdapter):
 
         client = _build_sandbox_client()
         if client is not None:
-            rev = _run_sandbox_call(lambda: client.get_revision(None))
+            tid = get_active_live_tenant_id()
+            rev = _run_sandbox_call(lambda: client.get_revision(None, tenant_id=tid))
             if isinstance(rev, dict) and rev.get("runtime_sha"):
                 sha = str(rev["runtime_sha"])
                 active_id = str(rev.get("active_artifact_id") or rev.get("artifact_id") or "bad")
@@ -897,7 +921,8 @@ class LiveLogAdapter(FixtureLogAdapter):
         http_logs: list[dict[str, Any]] = []
         client = _build_sandbox_client()
         if client is not None:
-            fetched = _run_sandbox_call(lambda: client.query_logs(trace_id=trace_id, limit=limit))
+            tid = get_active_live_tenant_id()
+            fetched = _run_sandbox_call(lambda: client.query_logs(trace_id=trace_id, tenant_id=tid, limit=limit))
             if isinstance(fetched, list):
                 http_logs = fetched
 
@@ -992,7 +1017,8 @@ class LiveRecordAdapter(FixtureRecordAdapter):
         if not re.fullmatch(r"S\d{2}", scenario_id or ""):
             client = _build_sandbox_client()
             if client is not None:
-                remote = _run_sandbox_call(lambda: client.get_transaction(transfer_id))
+                tid = get_active_live_tenant_id()
+                remote = _run_sandbox_call(lambda: client.get_transaction(transfer_id, tenant_id=tid))
                 if isinstance(remote, dict) and remote.get("transfer_id"):
                     return {
                         **remote,
@@ -1027,10 +1053,10 @@ class LiveWriteAdapter(FixtureWriteAdapter):
 
         _ensure_live_dirs()
         inv_id = jira_draft.get("investigation_id", "unknown")
-        title = jira_draft.get("title", "[TriagePilot] Verified Root Cause Issue")
+        title = jira_draft.get("title", "[CauseCall] Verified Root Cause Issue")
         body = jira_draft.get("description", "")
         report_hash = jira_draft.get("report_hash", "")
-        labels = jira_draft.get("labels", ["triagepilot"])
+        labels = jira_draft.get("labels", ["causecall"])
 
         digest = hashlib.sha256(f"live:{inv_id}:{report_hash}:{title}:{body}".encode("utf-8")).hexdigest()[:6].upper()
         issue_key = f"ISS-{digest}"
@@ -1056,7 +1082,7 @@ class LiveWriteAdapter(FixtureWriteAdapter):
                 }
 
         gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
-        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/TriagePilot").strip()
+        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/causecall").strip()
 
         if gh_token and "/" in gh_repo:
             try:
@@ -1067,7 +1093,7 @@ class LiveWriteAdapter(FixtureWriteAdapter):
                         "Authorization": f"Bearer {gh_token}",
                         "Accept": "application/vnd.github+json",
                         "Content-Type": "application/json",
-                        "User-Agent": "TriagePilot-Enterprise",
+                        "User-Agent": "CauseCall-Enterprise",
                     },
                     method="POST",
                 )

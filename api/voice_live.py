@@ -38,6 +38,7 @@ from causecall.voice_gateway import (
     INPUT_AUDIO_MIME,
     OUTPUT_AUDIO_MIME,
     OUTPUT_SAMPLE_RATE,
+    SUPPORTED_VOICE_LANGUAGES,
     GeminiLiveSessionBridge,
     OutboundAudioFrame,
     VoiceToolDeps,
@@ -132,13 +133,36 @@ def _resolve_ws_session(websocket: WebSocket, store: Optional[StateStore]) -> Op
 
 
 def _is_session_expired(session: DemoSessionInfo) -> bool:
+    now = datetime.now(timezone.utc)
     try:
         exp = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) >= exp
+        if now >= exp:
+            return True
     except Exception:
         return True
+    idle_raw = getattr(session, "idle_expires_at", None)
+    if idle_raw:
+        try:
+            idle_exp = datetime.fromisoformat(idle_raw.replace("Z", "+00:00"))
+            if idle_exp.tzinfo is None:
+                idle_exp = idle_exp.replace(tzinfo=timezone.utc)
+            if now >= idle_exp:
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _parse_optional_ms(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        ms = int(float(val))
+        return ms if ms >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _session_has_voice_scope(session: DemoSessionInfo) -> bool:
@@ -220,6 +244,7 @@ class VoiceLiveStatusResponse(BaseModel):
     audio_output_sample_rate: int = OUTPUT_SAMPLE_RATE
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
     default_voice_quota_seconds: int = DEFAULT_VOICE_QUOTA_SECONDS
+    supported_languages: list[str] = list(SUPPORTED_VOICE_LANGUAGES)
     synthetic_only: bool = True
     disclosure: str = AUDIO_EGRESS_DISCLOSURE
 
@@ -228,7 +253,14 @@ class VoiceLiveStatusResponse(BaseModel):
 async def voice_live_status(request: Request) -> VoiceLiveStatusResponse:
     """Report non-secret Gemini Live configuration and availability status."""
     injected = getattr(request.app.state, "voice_live_client", None) is not None
-    cfg = resolve_live_provider_config(has_injected_client=injected)
+    store = _resolve_state_store(request.app)
+    cfg = resolve_live_provider_config(has_injected_client=injected, store=store)
+    voice_quota_sec = _default_voice_quota_seconds()
+    if store is not None and hasattr(store, "get_runtime_quota_config"):
+        try:
+            voice_quota_sec = int(store.get_runtime_quota_config().voice_seconds_per_session_limit)
+        except Exception:
+            pass
     return VoiceLiveStatusResponse(
         native_live_configured=cfg.configured,
         mode=cfg.mode,
@@ -237,7 +269,7 @@ async def voice_live_status(request: Request) -> VoiceLiveStatusResponse:
         state=VoiceState.READY.value if cfg.configured else VoiceState.UNAVAILABLE.value,
         reason=cfg.reason,
         max_frame_bytes=_max_frame_bytes(),
-        default_voice_quota_seconds=_default_voice_quota_seconds(),
+        default_voice_quota_seconds=voice_quota_sec,
     )
 
 
@@ -247,45 +279,81 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     # 1. Strict Origin validation before accepting WebSocket
     origin = websocket.headers.get("origin")
     if not validate_websocket_origin(origin, websocket):
-        logger.warning("Rejected voice WS connection from disallowed/missing origin")
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (origin_rejected): origin=%s", origin)
+        await websocket.close(code=1008, reason="origin_rejected")
         return
 
     # 2. Scoped session validation & tenant binding
     store = _resolve_state_store(websocket.app)
     session = _resolve_ws_session(websocket, store)
 
-    if session is None or _is_session_expired(session):
-        await websocket.close(code=1008)
+    if session is None:
+        logger.warning("Rejected voice WS (auth_required): missing or invalid signed session")
+        await websocket.close(code=1008, reason="auth_required")
+        return
+    if _is_session_expired(session):
+        logger.warning("Rejected voice WS (session_expired): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="session_expired")
         return
 
     if not _session_has_voice_scope(session):
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (voice_scope_denied): role=%s", session.role)
+        await websocket.close(code=1008, reason="voice_scope_denied")
         return
 
     # Never allow client-supplied tenant_id override
     client_tenant = (websocket.query_params.get("tenant_id") or "").strip()
     if client_tenant and client_tenant != session.tenant_id:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (tenant_mismatch): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="tenant_mismatch")
         return
 
-    max_quota = min(session.quota_voice_seconds_remaining, _default_voice_quota_seconds())
+    runtime_cfg = None
+    if store is not None and hasattr(store, "get_runtime_quota_config"):
+        with contextlib.suppress(Exception):
+            runtime_cfg = store.get_runtime_quota_config()
+    if runtime_cfg is not None and (runtime_cfg.emergency_shutdown or not runtime_cfg.voice_enabled):
+        logger.warning("Rejected voice WS (voice_disabled): shutdown=%s voice_enabled=%s", runtime_cfg.emergency_shutdown, runtime_cfg.voice_enabled)
+        await websocket.close(code=1008, reason="voice_disabled")
+        return
+
+    per_sess_cap = (
+        int(runtime_cfg.voice_seconds_per_session_limit)
+        if runtime_cfg is not None
+        else _default_voice_quota_seconds()
+    )
+    max_quota = min(session.quota_voice_seconds_remaining, max(0, per_sess_cap - getattr(session, "voice_seconds_used", 0)))
     if session.quota_voice_seconds_remaining <= 0 or max_quota <= 0:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (quota_exceeded): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="quota_exceeded")
         return
 
     requested_incident = (websocket.query_params.get("incident_id") or "").strip() or None
+    raw_lang = (websocket.query_params.get("language_hint") or "").strip()[:32]
+    language_hint = scrub_text(raw_lang, max_chars=32)[0] if raw_lang else None
     allowed_inc, inc_meta, pending_prop, ctx_text, recovered_cnt = _load_incident_recovery_context(
         store, session.tenant_id, requested_incident
     )
     if not allowed_inc:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (incident_not_found): incident_id=%s", requested_incident)
+        await websocket.close(code=1008, reason="incident_not_found")
         return
 
     existing_ws = _ACTIVE_VOICE_SOCKETS.get(session.session_id)
     if existing_ws is not None and existing_ws.client_state == WebSocketState.CONNECTED:
-        await websocket.close(code=1008)
+        logger.warning("Rejected voice WS (active_lease_exists): session_id=%s", session.session_id)
+        await websocket.close(code=1008, reason="active_lease_exists")
         return
+
+    lease_acquired = False
+    if store is not None and hasattr(store, "acquire_voice_lease"):
+        try:
+            store.acquire_voice_lease(session.session_id, tenant_id=session.tenant_id, ttl_seconds=30)
+            lease_acquired = True
+        except Exception as exc:
+            logger.warning("Rejected voice WS (lease_acquire_failed): %s", exc)
+            await websocket.close(code=1008, reason="lease_acquire_failed")
+            return
 
     _ACTIVE_VOICE_SOCKETS[session.session_id] = websocket
     await websocket.accept()
@@ -295,7 +363,12 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     tool_deps = getattr(websocket.app.state, "voice_tool_deps", None)
     if tool_deps is None:
         sandbox_client = getattr(websocket.app.state, "sandbox_client", None)
-        tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox_client)
+        tool_deps = VoiceToolDeps(
+            state_store=store,
+            sandbox_client=sandbox_client,
+            workflow=getattr(websocket.app.state, "workflow", None),
+            action_service=getattr(websocket.app.state, "action_service", None),
+        )
     elif tool_deps.state_store is None and store is not None:
         tool_deps.state_store = store
 
@@ -307,10 +380,11 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         role=session.role,
         incident_id=requested_incident,
         incident_context=ctx_text,
+        language_hint=language_hint,
         pending_proposal=pending_rb,
         client=injected_client,
         tool_deps=tool_deps,
-        queue_maxsize=128,
+        queue_maxsize=512,
     )
 
     native_active = await bridge.start()
@@ -323,6 +397,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         except Exception:
             await bridge.close()
             _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+            if lease_acquired and hasattr(store, "release_voice_lease"):
+                with contextlib.suppress(Exception):
+                    store.release_voice_lease(session.session_id)
             await websocket.close(code=1008)
             return
     inbound_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
@@ -330,6 +407,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     ready_payload: dict[str, Any] = {
         "type": "session_ready",
         "session_id": session.session_id,
+        "stream_id": bridge.stream_id,
         "tenant_id": session.tenant_id,
         "native_live": native_active,
         "state": bridge.state.value,
@@ -345,7 +423,17 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         "disclosure": AUDIO_EGRESS_DISCLOSURE,
         "audio_input_mime": INPUT_AUDIO_MIME,
         "audio_output_mime": OUTPUT_AUDIO_MIME,
+        "supported_languages": list(SUPPORTED_VOICE_LANGUAGES),
+        "language_hint": language_hint,
+        "expires_at": session.expires_at,
+        "idle_expires_at": getattr(session, "idle_expires_at", None),
         "quota_voice_seconds_remaining": session.quota_voice_seconds_remaining,
+        "tool_calls_used": getattr(session, "tool_calls_used", 0),
+        "tool_calls_limit": max(
+            1,
+            int(getattr(session, "tool_calls_limit", 30)) - int(getattr(session, "verification_calls_reserved", 5)),
+        ),
+        "provider_connect_ms": bridge.latencies_ms.get("provider_connect_ms"),
     }
     await websocket.send_json(ready_payload)
     if pending_rb is not None:
@@ -365,12 +453,21 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 },
             )
 
-    def _record_redacted_transcript(role: str, text: str) -> None:
-        clean, masked = scrub_text(text, max_chars=2000)
-        if not clean:
-            return
-        if store is not None and bridge.incident_id:
-            inc = store.get_incident(session.tenant_id, bridge.incident_id)
+    recorded_utterances: set[str] = set()
+    persist_tasks: set[asyncio.Task[Any]] = set()
+
+    def _persist_redacted_transcript_sync(
+        role: str,
+        clean: str,
+        masked: int,
+        utterance_id: Optional[str],
+        turn_id: Optional[str],
+        stream_id: Optional[str],
+        target_inc: Optional[str],
+        interrupted: bool,
+    ) -> None:
+        if store is not None and target_inc:
+            inc = store.get_incident(session.tenant_id, target_inc)
             if inc is not None:
                 with contextlib.suppress(Exception):
                     store.append_event(
@@ -383,52 +480,106 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "text": clean,
                             "pii_masked_count": masked,
                             "modality": "voice",
+                            "stream_id": stream_id or bridge.stream_id,
+                            "turn_id": turn_id,
+                            "utterance_id": utterance_id,
+                            "state": "interrupted" if interrupted else "final",
+                            "interrupted": interrupted,
                         },
                     )
         if store is not None and hasattr(store, "append_audit_entry"):
             with contextlib.suppress(Exception):
                 store.append_audit_entry(  # type: ignore[attr-defined]
                     session.tenant_id,
-                    bridge.incident_id or session.session_id,
+                    target_inc or session.session_id,
                     f"voice_transcript_{role}",
                     {
                         "session_id": session.session_id,
                         "role": role,
+                        "utterance_id": utterance_id,
+                        "turn_id": turn_id,
+                        "interrupted": interrupted,
                         "text": clean[:400],
                         "pii_masked_count": masked,
                     },
                 )
-        if bridge.incident_id:
+        if target_inc:
             with contextlib.suppress(Exception):
                 audit.append(
-                    bridge.incident_id,
+                    target_inc,
                     f"voice_transcript_{role}",
                     {
                         "role": role,
+                        "utterance_id": utterance_id,
+                        "interrupted": interrupted,
                         "text": clean[:400],
                         "pii_masked_count": masked,
                     },
                 )
 
-    async def _consume_voice_quota() -> bool:
+    def _record_redacted_transcript(
+        role: str,
+        text: str,
+        *,
+        utterance_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        stream_id: Optional[str] = None,
+        incident_id: Optional[str] = None,
+        interrupted: bool = False,
+    ) -> None:
+        clean, masked = scrub_text(text, max_chars=2000)
+        if not clean:
+            return
+        if utterance_id:
+            if utterance_id in recorded_utterances:
+                return
+            recorded_utterances.add(utterance_id)
+        target_inc = incident_id or bridge.incident_id
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                _persist_redacted_transcript_sync,
+                role,
+                clean,
+                masked,
+                utterance_id,
+                turn_id,
+                stream_id,
+                target_inc,
+                interrupted,
+            )
+        )
+        persist_tasks.add(task)
+        task.add_done_callback(lambda t: persist_tasks.discard(t))
+
+    async def _consume_voice_quota() -> tuple[bool, str]:
         nonlocal last_billed_seconds
         if _is_session_expired(session):
-            return False
+            return False, "Session expired."
+        if store is not None and hasattr(store, "get_runtime_quota_config"):
+            with contextlib.suppress(Exception):
+                live_cfg = store.get_runtime_quota_config()
+                if live_cfg.emergency_shutdown:
+                    return False, "Service temporarily paused by administrator kill switch."
+                if not live_cfg.voice_enabled:
+                    return False, "Voice mode disabled by administrator."
         elapsed = max(1, int(time.monotonic() - session_started_mono))
         delta = elapsed - last_billed_seconds
         if delta <= 0:
-            return True
+            return True, ""
         last_billed_seconds = elapsed
         if store is not None:
             try:
                 updated = store.consume_session_quota(session.session_id, voice_seconds=delta)
+                if hasattr(store, "renew_voice_lease") and elapsed % 5 == 0:
+                    with contextlib.suppress(Exception):
+                        store.renew_voice_lease(session.session_id, ttl_seconds=30)
                 if updated.quota_voice_seconds_remaining <= 0:
-                    return False
-            except Exception:
-                return False
+                    return False, "Voice session quota exhausted."
+            except Exception as exc:
+                return False, str(exc) or "Voice session quota exhausted."
         elif elapsed >= max_quota:
-            return False
-        return True
+            return False, "Voice session quota exhausted."
+        return True, ""
 
     async def _sender_loop() -> None:
         while True:
@@ -445,6 +596,11 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                     _record_redacted_transcript(
                         str(item.get("role") or "assistant"),
                         str(item.get("text") or ""),
+                        utterance_id=item.get("utterance_id"),
+                        turn_id=item.get("turn_id"),
+                        stream_id=item.get("stream_id"),
+                        incident_id=item.get("incident_id"),
+                        interrupted=bool(item.get("interrupted")),
                     )
                 await websocket.send_json(item)
 
@@ -456,16 +612,20 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     async def _quota_loop() -> None:
         while True:
             await asyncio.sleep(1.0)
-            ok = await _consume_voice_quota()
+            ok, reason = await _consume_voice_quota()
             if not ok:
-                await websocket.send_json({
-                    "type": "error",
-                    "code": "quota_exceeded",
-                    "status": 429,
-                    "message": "Voice session quota exhausted.",
-                    "retryable": False,
-                })
-                await websocket.close(code=1008)
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({
+                        "type": "error",
+                        "code": "quota_exceeded",
+                        "status": 429,
+                        "message": reason or "Voice session quota exhausted.",
+                        "retryable": False,
+                    })
+                with contextlib.suppress(Exception):
+                    await bridge.close()
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1008)
                 break
 
     sender_task = asyncio.create_task(_sender_loop())
@@ -528,13 +688,34 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 ctrl_type = str(data.get("type") or "")
 
                 if ctrl_type == "ping":
-                    await websocket.send_json({"type": "pong", "ts": _utc_now()})
+                    pong_payload: dict[str, Any] = {
+                        "type": "pong",
+                        "ts": _utc_now(),
+                        "ack_ms": int(time.time() * 1000),
+                    }
+                    sp_end = _parse_optional_ms(data.get("speech_end_ms"))
+                    if sp_end is not None:
+                        pong_payload["speech_end_ms"] = sp_end
+                    await websocket.send_json(pong_payload)
                 elif ctrl_type in {"barge_in", "interrupt"}:
-                    await bridge.handle_barge_in(reason="client_barge_in")
+                    await bridge.handle_barge_in(
+                        reason="client_barge_in",
+                        speech_end_ms=_parse_optional_ms(data.get("speech_end_ms")),
+                    )
                 elif ctrl_type == "audio_end":
+                    sp_end = _parse_optional_ms(data.get("speech_end_ms"))
                     await bridge.send_audio_end()
+                    if sp_end is not None:
+                        await websocket.send_json({
+                            "type": "audio_end_ack",
+                            "speech_end_ms": sp_end,
+                            "ack_ms": int(time.time() * 1000),
+                        })
                 elif ctrl_type == "session_init":
                     new_inc = str(data.get("incident_id") or "").strip() or None
+                    new_lang = str(data.get("language_hint") or "").strip()[:32]
+                    if new_lang:
+                        bridge.language_hint = scrub_text(new_lang, max_chars=32)[0] or bridge.language_hint
                     ok_inc, meta, prop, ctx, rec_cnt = _load_incident_recovery_context(
                         store, session.tenant_id, new_inc
                     )
@@ -547,24 +728,34 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "retryable": False,
                         })
                         continue
-                    bridge.incident_id = new_inc
-                    bridge.incident_context = ctx
-                    bridge.set_pending_proposal(prop)
+                    await bridge.update_context(
+                        incident_id=new_inc,
+                        incident_context=ctx,
+                        language_hint=new_lang or None,
+                        pending_proposal=prop.model_dump(mode="json") if prop is not None else None,
+                    )
                     await websocket.send_json({
                         "type": "session_recovered",
+                        "stream_id": bridge.stream_id,
                         "incident_id": new_inc,
                         "incident_revision": meta["revision"] if meta else None,
                         "incident_status": meta["status"] if meta else None,
                         "recovered_events_count": rec_cnt,
                         "pending_proposal": bridge.pending_proposal,
+                        "language_hint": bridge.language_hint,
+                        "tool_calls_used": bridge.tool_calls_used,
+                        "tool_calls_limit": bridge.tool_calls_limit,
+                        "expires_at": session.expires_at,
+                        "idle_expires_at": getattr(session, "idle_expires_at", None),
+                        "quota_voice_seconds_remaining": session.quota_voice_seconds_remaining,
                     })
                 elif ctrl_type == "text_turn":
                     text_msg = str(data.get("text") or "").strip()
                     if text_msg:
-                        _record_redacted_transcript("user", text_msg)
                         if bridge.native_live:
                             await bridge.send_text(text_msg)
                         else:
+                            _record_redacted_transcript("user", text_msg)
                             await websocket.send_json({
                                 "type": "fallback_notice",
                                 "native_live": False,
@@ -574,33 +765,29 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                                 "fallback_mode": "text_and_stt",
                             })
                 elif ctrl_type == "confirm_speech":
+                    # CRITICAL SECURITY INVARIANT: Voice NEVER authorizes or executes mutations.
+                    # Spoken confirmation only checks challenge phrase alignment and directs the
+                    # operator to click the explicit authenticated on-screen Approve button.
                     transcript = str(data.get("transcript") or "")
-                    res = bridge.evaluate_confirmation_speech(transcript)
-                    if res.accepted and session.role == "reviewer":
-                        executor: Optional[Callable[..., Awaitable[dict[str, Any]]]] = getattr(
-                            websocket.app.state, "voice_approval_executor", None
-                        )
-                        if callable(executor) and bridge.pending_proposal:
-                            try:
-                                exec_res = await executor(
-                                    session=session,
-                                    proposal=bridge.pending_proposal,
-                                    confirmation_phrase=res.scrubbed_transcript,
-                                )
-                                await websocket.send_json({
-                                    "type": "confirmation_executed",
-                                    "proposal_id": bridge.pending_proposal.get("proposal_id"),
-                                    "result": scrub_payload(exec_res),
-                                })
-                                bridge.set_pending_proposal(None)
-                            except Exception as exc:
-                                await websocket.send_json({
-                                    "type": "error",
-                                    "code": "approval_execution_failed",
-                                    "status": 409,
-                                    "message": str(exc)[:300],
-                                    "retryable": False,
-                                })
+                    sp_end = _parse_optional_ms(data.get("speech_end_ms"))
+                    had_pending = bridge.pending_proposal is not None
+                    res = bridge.evaluate_confirmation_speech(transcript, speech_end_ms=sp_end)
+                    if not had_pending:
+                        no_prop_payload: dict[str, Any] = {
+                            "type": "confirmation_result",
+                            "accepted": False,
+                            "intent": res.intent,
+                            "clarification_required": True,
+                            "requires_on_screen_approval": False,
+                            "executed": False,
+                            "reason": res.reason,
+                            "transcript": res.scrubbed_transcript,
+                            "turn_generation": bridge.turn_generation,
+                            "ack_ms": int(time.time() * 1000),
+                        }
+                        if sp_end is not None:
+                            no_prop_payload["speech_end_ms"] = sp_end
+                        await websocket.send_json(no_prop_payload)
                     elif res.accepted and session.role != "reviewer":
                         await websocket.send_json({
                             "type": "error",
@@ -609,11 +796,27 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "message": "Guest read-only sessions cannot authorize action execution.",
                             "retryable": False,
                         })
+                    elif res.accepted and store is not None and hasattr(store, "append_audit_entry"):
+                        with contextlib.suppress(Exception):
+                            store.append_audit_entry(  # type: ignore[attr-defined]
+                                session.tenant_id,
+                                bridge.incident_id or session.session_id,
+                                "voice_confirmation_noted",
+                                {
+                                    "session_id": session.session_id,
+                                    "proposal_id": (bridge.pending_proposal or {}).get("proposal_id"),
+                                    "requires_on_screen_approval": True,
+                                    "executed": False,
+                                },
+                            )
     except WebSocketDisconnect:
         pass
     finally:
         if _ACTIVE_VOICE_SOCKETS.get(session.session_id) is websocket:
             _ACTIVE_VOICE_SOCKETS.pop(session.session_id, None)
+        if lease_acquired and store is not None and hasattr(store, "release_voice_lease"):
+            with contextlib.suppress(Exception):
+                store.release_voice_lease(session.session_id)
         with contextlib.suppress(Exception):
             await _consume_voice_quota()
         for t in (audio_task, quota_task):
@@ -628,3 +831,9 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
+        if persist_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*list(persist_tasks), return_exceptions=True),
+                    timeout=3.0,
+                )

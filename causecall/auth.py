@@ -87,6 +87,15 @@ def _is_same_origin(normalized_origin: str, request_like: Any) -> bool:
     return normalized_origin == f"{scheme}://{host}"
 
 
+_LOOPBACK_ORIGIN_RX = re.compile(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$")
+
+
+def _is_allowed_loopback_proxy_origin(normalized_origin: str) -> bool:
+    if os.getenv("CAUSECALL_ALLOW_LOOPBACK_PROXY", "").strip().lower() not in {"1", "true", "yes"}:
+        return False
+    return bool(_LOOPBACK_ORIGIN_RX.fullmatch(normalized_origin))
+
+
 def validate_origin(request: Request) -> None:
     """Enforce strict Origin allowlist (or exact same-origin) when Origin header is present."""
     origin = request.headers.get("origin")
@@ -94,7 +103,7 @@ def validate_origin(request: Request) -> None:
         return
     normalized = origin.strip().rstrip("/").lower()
     allowed = get_allowed_origins()
-    if normalized not in allowed and not _is_same_origin(normalized, request):
+    if normalized not in allowed and not _is_same_origin(normalized, request) and not _is_allowed_loopback_proxy_origin(normalized):
         logger.warning("Blocked request from disallowed origin: %s", normalized)
         raise HTTPException(status_code=403, detail="Origin not allowed")
 
@@ -105,7 +114,7 @@ def validate_websocket_origin(origin: Optional[str], websocket: Any = None) -> b
         return False
     normalized = origin.strip().rstrip("/").lower()
     allowed = get_allowed_origins()
-    if normalized in allowed:
+    if normalized in allowed or _is_allowed_loopback_proxy_origin(normalized):
         return True
     return websocket is not None and _is_same_origin(normalized, websocket)
 
@@ -172,12 +181,30 @@ def create_demo_session(
 ) -> tuple[DemoSessionInfo, str]:
     """Issue a bounded synthetic-tenant demo session and signed token."""
     configured_code = os.getenv("CAUSECALL_REVIEWER_ACCESS_CODE", "").strip()
-    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
     supplied_code = (req.access_code or "").strip()
     valid_code = bool(configured_code) and hmac.compare_digest(supplied_code, configured_code)
+    is_local = os.getenv("CAUSECALL_MODE", "local").strip().lower() == "local"
 
+    # Public sandbox mode ("visitor") always receives an isolated synthetic tenant with bounded
+    # quotas and sandbox-only mutation rights, without requiring a reviewer access code.
+    # Privileged "reviewer" mode requires valid CAUSECALL_REVIEWER_ACCESS_CODE outside local mode.
     if req.mode == "reviewer" and ((is_local and not configured_code) or valid_code):
         role: str = "reviewer"
+        scopes = [
+            "incidents:read",
+            "incidents:write",
+            "sandbox:read",
+            "sandbox:write",
+            "proposals:create",
+            "proposals:decide",
+            "operations:read",
+            "verify:run",
+            "mcp:call",
+            "voice:live",
+            "external:write",
+        ]
+    elif req.mode == "visitor":
+        role = "visitor"
         scopes = [
             "incidents:read",
             "incidents:write",
@@ -194,11 +221,20 @@ def create_demo_session(
         role = "guest_readonly"
         scopes = ["incidents:read", "sandbox:read", "operations:read", "mcp:read"]
 
-    ttl_seconds = max(300, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "7200")))
-    turns_quota = max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40"))) if role == "reviewer" else 0
-    voice_quota = max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "600"))) if role == "reviewer" else 0
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "1800")))
+    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
+    effective_idle = min(ttl_seconds, idle_seconds)
+    is_interactive = role in ("reviewer", "visitor")
+    runtime_cfg = store.get_runtime_quota_config() if hasattr(store, "get_runtime_quota_config") else None
+    turns_quota = (runtime_cfg.turns_per_session_limit if runtime_cfg is not None else max(1, int(os.getenv("DEMO_QUOTA_TURNS", "40")))) if is_interactive else 0
+    voice_quota = (runtime_cfg.voice_seconds_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("DEMO_QUOTA_VOICE_SECONDS", "300")))) if is_interactive else 0
+    tool_calls_limit = max(1, int(os.getenv("CAUSECALL_MAX_TOOL_CALLS", "30")))
+    verification_reserved = max(0, min(tool_calls_limit, int(os.getenv("CAUSECALL_VERIFICATION_CALLS_RESERVED", "5"))))
+    reasoning_limit = runtime_cfg.reasoning_attempts_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("CAUSECALL_MAX_REASONING_ATTEMPTS", "5")))
+    argon_limit = runtime_cfg.complex_escalations_per_session_limit if runtime_cfg is not None else max(0, int(os.getenv("CAUSECALL_MAX_ARGON_CALLS", "1")))
 
-    clean_label = re.sub(r"[^a-zA-Z0-9_-]", "", req.reviewer_label or "reviewer")[:24] or "reviewer"
+    now = _utc_now()
+    clean_label = re.sub(r"[^a-zA-Z0-9_-]", "", req.reviewer_label or "visitor")[:24] or "visitor"
     session = DemoSessionInfo(
         session_id=f"ses-{secrets.token_hex(8)}",
         tenant_id=f"ten-{secrets.token_hex(6)}",
@@ -206,9 +242,21 @@ def create_demo_session(
         role=role,  # type: ignore[arg-type]
         scopes=scopes,
         csrf_token=secrets.token_urlsafe(24),
-        expires_at=(_utc_now() + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z"),
+        expires_at=(now + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z"),
+        idle_expires_at=(now + timedelta(seconds=effective_idle)).isoformat().replace("+00:00", "Z"),
         quota_turns_remaining=turns_quota,
         quota_voice_seconds_remaining=voice_quota,
+        turns_used=0,
+        voice_seconds_used=0,
+        tool_calls_used=0,
+        tool_calls_limit=tool_calls_limit,
+        verification_calls_reserved=verification_reserved,
+        reasoning_calls_used=0,
+        reasoning_calls_limit=reasoning_limit,
+        argon_calls_used=0,
+        argon_calls_limit=argon_limit,
+        attachments_count=0,
+        attachments_total_bytes=0,
     )
     store.create_session(session)
     token = sign_session_token(session)
@@ -222,7 +270,7 @@ def set_session_cookie(
     request: Optional[Request] = None,
 ) -> None:
     """Attach signed HttpOnly SameSite=Lax cookie and token header to response."""
-    ttl_seconds = max(300, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "7200")))
+    ttl_seconds = max(30, int(os.getenv("CAUSECALL_SESSION_TTL_SECONDS", "1800")))
     is_https = False
     if request is not None:
         forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
@@ -259,20 +307,93 @@ def _extract_token(request: Request) -> tuple[Optional[str], bool]:
 
 
 def authenticate_token(token: str, store: StateStore) -> DemoSessionInfo:
-    """Verify a raw signed session token against signature, expiry, and durable store."""
+    """Verify a raw signed session token against signature, expiry, idle expiry, and durable store."""
     claims = verify_session_token(token)
+    if hasattr(store, "get_runtime_quota_config"):
+        try:
+            cfg = store.get_runtime_quota_config()
+            if getattr(cfg, "emergency_shutdown", False):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Service temporarily paused by administrator kill switch.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     session = store.get_session(str(claims["sid"]))
     if session is None:
         raise HTTPException(status_code=401, detail="Session not found or invalidated")
     if session.tenant_id != claims["tid"]:
         raise HTTPException(status_code=401, detail="Session tenant mismatch")
+    now = _utc_now()
     try:
         exp_dt = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
-        if exp_dt <= _utc_now():
+        if exp_dt <= now:
             raise HTTPException(status_code=401, detail="Session expired")
     except ValueError:
         raise HTTPException(status_code=401, detail="Invalid session expiration")
+    if session.idle_expires_at:
+        try:
+            idle_dt = datetime.fromisoformat(session.idle_expires_at.replace("Z", "+00:00"))
+            if idle_dt <= now:
+                active_work = False
+                try:
+                    from causecall.workflow import get_turn_coordinator
+
+                    if get_turn_coordinator().has_active_tenant_turn(session.tenant_id):
+                        active_work = True
+                except Exception:
+                    pass
+                if not active_work:
+                    leases = getattr(store, "_voice_leases", None)
+                    if isinstance(leases, dict) and session.session_id in leases:
+                        active_work = True
+                if not active_work:
+                    raise HTTPException(status_code=401, detail="Session expired due to inactivity")
+        except HTTPException:
+            raise
+        except ValueError:
+            raise HTTPException(status_code=401, detail="Invalid session idle expiration")
+        idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
+        new_idle_dt = min(exp_dt, now + timedelta(seconds=idle_seconds))
+        new_idle_iso = new_idle_dt.isoformat().replace("+00:00", "Z")
+        if hasattr(store, "touch_session"):
+            try:
+                touched = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+                if touched is not None:
+                    session = touched
+            except Exception:
+                pass
     return session
+
+
+def renew_demo_session(
+    request: Request,
+    store: StateStore,
+) -> tuple[DemoSessionInfo, str]:
+    """Extend idle expiry (bounded by absolute expires_at) for a valid signed session without changing tenant."""
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=False)
+    now = _utc_now()
+    try:
+        exp_dt = datetime.fromisoformat(session.expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid session expiration")
+    if exp_dt <= now:
+        raise HTTPException(status_code=401, detail="Session absolute lifetime expired; start a new session")
+    idle_seconds = max(15, int(os.getenv("CAUSECALL_SESSION_IDLE_SECONDS", "600")))
+    new_idle_dt = min(exp_dt, now + timedelta(seconds=idle_seconds))
+    new_idle_iso = new_idle_dt.isoformat().replace("+00:00", "Z")
+    if hasattr(store, "touch_session"):
+        touched = store.touch_session(session.session_id, new_idle_iso)  # type: ignore[attr-defined]
+        if touched is not None:
+            session = touched
+        else:
+            session = session.model_copy(update={"idle_expires_at": new_idle_iso})
+    else:
+        session = session.model_copy(update={"idle_expires_at": new_idle_iso})
+    token = sign_session_token(session)
+    return session, token
 
 
 def authenticate_request(
@@ -295,13 +416,36 @@ def authenticate_request(
         if not csrf_header or not hmac.compare_digest(csrf_header.strip(), session.csrf_token):
             raise HTTPException(status_code=403, detail="Missing or invalid CSRF token")
 
-    if require_reviewer and session.role != "reviewer":
+    if require_reviewer and session.role not in ("reviewer", "visitor"):
         raise HTTPException(
             status_code=403,
-            detail="Reviewer privileges required; guest_readonly sessions cannot mutate state",
+            detail="Interactive Visitor or Reviewer session required; guest_readonly sessions cannot mutate state",
         )
 
     return session
+
+
+def require_external_reviewer(session: DemoSessionInfo) -> None:
+    """Enforce privileged reviewer role for external GitHub/Jira write operations."""
+    if session.role != "reviewer":
+        raise HTTPException(
+            status_code=403,
+            detail="Reviewer privileges required for external GitHub/Jira mutations",
+        )
+
+
+def require_admin_token(request: Request) -> str:
+    """Enforce dedicated administrator Bearer / header token (never accessible to public visitors)."""
+    expected = (os.getenv("CAUSECALL_ADMIN_TOKEN") or os.getenv("CAUSECALL_A2A_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=403, detail="Administrator token is not configured")
+    header_tok = (request.headers.get("x-causecall-admin-token") or "").strip()
+    auth_header = (request.headers.get("authorization") or "").strip()
+    bearer_tok = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    supplied = header_tok or bearer_tok
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Valid administrator token required")
+    return "admin_token"
 
 
 def authenticate_optional(request: Request, store: StateStore) -> Optional[DemoSessionInfo]:

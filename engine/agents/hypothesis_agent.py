@@ -3,7 +3,7 @@ engine/agents/hypothesis_agent.py
 ---------------------------------
 Step 6 of the 12-step pipeline: Hypothesis & Semantic Reconciler.
 
-Uses gemini-2.5-pro (or keyword fallback) to:
+Uses gemini-4-argon (or keyword fallback) to:
   1. Compare verified DOC cards vs verified CODE cards to detect
      BEHAVIOUR_MISMATCH and SCOPE_MISMATCH.
   2. Output <= 4 Hypothesis objects citing verified card_ids only.
@@ -29,7 +29,7 @@ from engine.schemas import (
     SourceType,
     Stance,
 )
-from engine.ai_runtime import get_ai_runtime, get_pro_model
+from engine.ai_runtime import build_thinking_config, get_ai_runtime, get_pro_model
 from engine.masking import quarantine_prompt_injection
 
 logger = logging.getLogger(__name__)
@@ -62,9 +62,14 @@ and deterministic contradiction flags. Your job:
 
 1. Identify BEHAVIOUR_MISMATCH ONLY when a verified DOC card and a verified CODE card
    describe the SAME feature/module and directly conflict (e.g., DOC-SMS-01 says "retries 3 times"
-   while sms.py has no retry loop, or DOC-LIMITS-01 permits exact boundary amounts while
-   daily_limit.py uses >=). Emit at most 1 BEHAVIOUR_MISMATCH per doc/file pair.
-2. Propose <= 3 hypotheses. Each must cite verified card_ids as supporting or contradicting.
+   while sms.py has no retry loop, or DOC-LIMITS-01 permits exact boundary ₹1,00,000 transfers while
+   daily_limit.py:29 uses >= instead of >). Emit at most 1 BEHAVIOUR_MISMATCH per doc/file pair.
+2. IMPORTANT — Valid policy rejections are NOT code defects:
+   - If an attempted transfer exceeds 100000.00 INR (e.g., 100001.00 against 100000.00 limit)
+     and fails with DailyLimitExceededException, classify it as a valid policy rejection (not an equality-boundary defect).
+   - If an attempted transfer is at/after 16:00 IST (e.g., 16:05 IST) and fails cutoff validation,
+     classify it as a valid cutoff policy rejection (not a UTC/timezone defect).
+3. Propose <= 3 hypotheses. Each must cite verified card_ids as supporting or contradicting.
    Score the primary supported root-cause hypothesis between 0.85 and 0.95, and any
    secondary hypothesis <= 0.55 unless evidence is genuinely tied.
 
@@ -174,6 +179,20 @@ def _fallback_hypotheses(
                 culprit_commit = sha
                 break
 
+        # Check if observed transaction/log evidence reflects a valid policy rejection
+        # (> limit, e.g. 100001 INR; or >= 16:00 IST cutoff, e.g. 16:05 IST).
+        telemetry_blob = " ".join(f"{c.snippet} {c.claim}" for c in (record_cards + log_cards)).lower()
+        amt_matches = re.findall(r"(?:attempted|amount[=:\s]+)\s*([0-9]+(?:\.[0-9]+)?)", telemetry_blob)
+        above_limit_tx = any(float(a) > 100000.0 for a in amt_matches) and not any(
+            float(a) == 100000.0 for a in amt_matches
+        )
+        exact_limit_tx = any(float(a) == 100000.0 for a in amt_matches)
+        ist_times = re.findall(r"(?:clock_ist=[^t\s]+t(\d{2}):(\d{2})|(\d{2}):(\d{2})\s*ist)", telemetry_blob)
+        after_cutoff_ist = any(
+            int(hh1 or hh2) > 16 or (int(hh1 or hh2) == 16 and int(mm1 or mm2) >= 0)
+            for hh1, mm1, hh2, mm2 in ist_times
+        ) and "cutoff" in " ".join(str(c.pointer.get("path", "")).lower() for c in code_cards)
+
         # Check if this is a live developer fix where COMPLETED record + '>' boundary check succeeded
         rec_completed = any("status=completed" in c.snippet.lower() for c in record_cards)
         is_live_fix = bool(
@@ -194,6 +213,21 @@ def _fallback_hypotheses(
                 f"[LIVE GIT FIX VERIFIED] Developer commit @{str(culprit_commit or '')[:7]} in "
                 f"{', '.join(culprit_files)} resolved the boundary defect ({primary_code.claim}). "
                 f"Live payment completed with zero policy contradictions."
+            )
+        elif above_limit_tx and "daily_limit" in " ".join(culprit_files):
+            stmt = (
+                "Valid policy rejection: attempted transfer exceeds the 100000.00 INR daily limit per DOC-LIMITS-01 "
+                "(not an equality-boundary defect)."
+            )
+        elif after_cutoff_ist and "cutoff" in " ".join(culprit_files):
+            stmt = (
+                "Valid policy rejection: transfer occurred at or after the 16:00 IST cutoff per DOC-CUTOFF-01 "
+                "(not a timezone comparison defect)."
+            )
+        elif exact_limit_tx and "daily_limit" in " ".join(culprit_files) and ">=" in primary_code.snippet:
+            stmt = (
+                f"Equality-boundary defect in {', '.join(culprit_files)} (`>=` vs `>`): "
+                f"{primary_code.claim} — blocks exact 100000.00 INR transfers permitted by DOC-LIMITS-01."
             )
         elif ctx_source == "DEV_STEER":
             is_confirmation = any(
@@ -298,6 +332,10 @@ def _fallback_hypotheses(
                 ))
             # Detect: Limits doc permits exact boundary, but daily_limit.py uses >=
             elif ("1,00,000" in doc_snippet or "100000" in doc_snippet or "limit" in page_id.lower()) and "limit" in code_path and ">=" in code_snippet:
+                telemetry_text = " ".join(f"{c.snippet} {c.claim}" for c in (record_cards + log_cards)).lower()
+                amt_vals = [float(a) for a in re.findall(r"(?:attempted|amount[=:\s]+)\s*([0-9]+(?:\.[0-9]+)?)", telemetry_text)]
+                if amt_vals and all(a > 100000.0 for a in amt_vals):
+                    continue
                 seen_pairs.add(pair_key)
                 semantic_contradictions.append(Contradiction(
                     kind=ContradictionKind.BEHAVIOUR_MISMATCH,
@@ -305,8 +343,8 @@ def _fallback_hypotheses(
                     card_a=doc_card.card_id,
                     card_b=code_card.card_id,
                     note=(
-                        f"Doc {page_id} permits exact boundary transfers, "
-                        f"but {code_card.pointer.get('path','')} uses >= boundary check"
+                        f"Doc {page_id} permits exact ₹1,00,000 boundary transfers, "
+                        f"but {code_card.pointer.get('path','')} uses >= instead of >"
                     ),
                 ))
 
@@ -324,8 +362,9 @@ async def _llm_hypotheses(
     verified_cards: list[EvidenceCard],
     contradictions: list[Contradiction],
     human_context: Optional[Any] = None,
+    model_override: Optional[str] = None,
 ) -> tuple[list[Hypothesis], list[Contradiction]]:
-    """Use gemini-2.5-pro to generate hypotheses from verified evidence."""
+    """Use gemini-4-argon (or Hydrogen override) to generate hypotheses from verified evidence."""
     runtime = get_ai_runtime()
     if not runtime.status.configured:
         return _fallback_hypotheses(verified_cards, contradictions, human_context=human_context)
@@ -378,14 +417,13 @@ async def _llm_hypotheses(
             "response_mime_type": "application/json",
             "temperature": 0.0,
         }
-        if hasattr(types, "ThinkingConfig"):
-            try:
-                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=128)
-            except Exception:
-                pass
+        target_model = model_override or get_pro_model()
+        tc = build_thinking_config(target_model, level="LOW", legacy_budget=128)
+        if tc is not None:
+            config_kwargs["thinking_config"] = tc
 
         raw = await runtime.generate_json(
-            model=get_pro_model(),
+            model=target_model,
             prompt=prompt,
             config=types.GenerateContentConfig(**config_kwargs),
             operation="hypothesis_reconciliation",
@@ -490,16 +528,22 @@ async def generate_hypotheses(
     verified_cards: list[EvidenceCard],
     contradictions: list[Contradiction],
     human_context: Optional[Any] = None,
+    model_override: Optional[str] = None,
 ) -> tuple[list[Hypothesis], list[Contradiction]]:
     """
     Generate hypotheses and semantic contradictions.
 
-    Uses gemini-2.5-pro if GOOGLE_API_KEY is set; otherwise falls back to
-    deterministic pattern matching.
+    Uses the configured reasoning model (Argon or Hydrogen override) if live inference
+    is active; otherwise falls back to deterministic pattern matching.
 
     Returns:
         (hypotheses, semantic_contradictions)
     """
     if get_ai_runtime().status.configured:
-        return await _llm_hypotheses(verified_cards, contradictions, human_context=human_context)
+        return await _llm_hypotheses(
+            verified_cards,
+            contradictions,
+            human_context=human_context,
+            model_override=model_override,
+        )
     return _fallback_hypotheses(verified_cards, contradictions, human_context=human_context)
