@@ -69,7 +69,10 @@ logger = logging.getLogger("causecall.api")
 configure_structured_logging()
 
 def _wire_causecall_app_state(target_app: FastAPI) -> None:
-    """Bind shared CauseCall store, sandbox client, and voice read/propose tool deps."""
+    """Bind shared CauseCall store, sandbox client, workflow, and voice read/propose tool deps."""
+    from causecall.action_service import ActionService
+    from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+
     store = getattr(target_app.state, "causecall_store", None) or getattr(target_app.state, "state_store", None)
     if store is None:
         store = get_state_store()
@@ -78,7 +81,29 @@ def _wire_causecall_app_state(target_app: FastAPI) -> None:
 
     sandbox = getattr(target_app.state, "sandbox_client", None) or resolve_default_sandbox_client()
     target_app.state.sandbox_client = sandbox
-    target_app.state.voice_tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox)
+
+    action_service = getattr(target_app.state, "action_service", None) or ActionService(
+        store=store,
+        sandbox_client=sandbox,
+        event_publisher=_EVENT_BUS.publish,
+    )
+    target_app.state.action_service = action_service
+
+    workflow = getattr(target_app.state, "workflow", None) or CauseCallWorkflow(
+        store=store,
+        action_service=action_service,
+        sandbox_client=sandbox,
+        coordinator=get_turn_coordinator(),
+        event_publisher=_EVENT_BUS.publish,
+    )
+    target_app.state.workflow = workflow
+
+    target_app.state.voice_tool_deps = VoiceToolDeps(
+        state_store=store,
+        sandbox_client=sandbox,
+        workflow=workflow,
+        action_service=action_service,
+    )
 
 
 @asynccontextmanager

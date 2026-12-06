@@ -286,17 +286,21 @@ class InvestigationManager:
         start_time = datetime.now(timezone.utc)
         runtime = get_ai_runtime()
         runtime_call_start = len(runtime.calls)
-        scenario_id = req.scenario_id or "S01"
+        scenario_id = req.scenario_id or "CUSTOM"
         raw_text = (req.text or "").strip()
         bundle_ticket: dict[str, Any] = {}
 
         # Synchronize live workspace when running in LIVE or CUSTOM mode.
-        # NEVER silently map arbitrary CUSTOM queries into S01..S11 fixtures or
+        # NEVER silently map TXN-SBX live/sandbox queries into S01..S11 fixtures or
         # auto-execute live demo transactions when evidence is missing.
         if scenario_id in ("LIVE", "CUSTOM"):
             import re as _re
             sync_live_workspace()
-            if scenario_id == "CUSTOM" and raw_text:
+            is_sandbox_live = bool(
+                _re.search(r"TXN-SBX-[A-Z0-9-]+", raw_text, _re.IGNORECASE)
+                or "Sandbox transaction" in raw_text
+            )
+            if scenario_id == "CUSTOM" and raw_text and not is_sandbox_live:
                 explicit_s_match = _re.search(r"\b(S(?:0[1-9]|1[0-1]))\b", raw_text)
                 fixture_txn_map = {
                     "TXN-1009": "S01",
@@ -306,7 +310,7 @@ class InvestigationManager:
                     "TXN-4015": "S04",
                     "TXN-6001": "S06",
                 }
-                mentioned_txns = [t.upper() for t in _re.findall(r"TXN-[A-Z0-9]+", raw_text, _re.IGNORECASE)]
+                mentioned_txns = [t.upper() for t in _re.findall(r"TXN-[A-Z0-9-]+", raw_text, _re.IGNORECASE)]
                 if explicit_s_match:
                     scenario_id = explicit_s_match.group(1)
                 else:

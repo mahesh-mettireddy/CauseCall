@@ -441,11 +441,16 @@ def _looks_like_contradiction_or_update(
 def _choose_scenario_id(clean_message: str, selected_artifact_id: Optional[str], incident: IncidentRecord) -> str:
     if selected_artifact_id and re.fullmatch(r"S\d{2}", selected_artifact_id.strip()):
         return selected_artifact_id.strip()
+    is_live_sandbox = bool(
+        incident.last_transaction
+        or str(incident.trace_id or "").startswith("trace-TXN-SBX-")
+        or str(incident.title or "").startswith("[Sandbox]")
+    )
+    if is_live_sandbox:
+        return "CUSTOM"
     match = re.search(r"\b(S(?:0[1-9]|1[0-1]))\b", clean_message)
     if match:
         return match.group(1)
-    if incident.last_transaction:
-        return "CUSTOM"
     return "CUSTOM"
 
 
@@ -970,12 +975,18 @@ class CauseCallWorkflow:
         clean_msg = state["clean_message"]
         guard = get_pii_guard()
 
-        # Bounded sandbox log query (when trace_id and SandboxClient exist)
+        # Bounded sandbox log & revision query (when SandboxClient exists)
         sandbox_logs: list[dict[str, Any]] = []
+        culprit_code_snippet: Optional[str] = None
+        sandbox_runtime_meta: dict[str, Any] = {}
         sandbox = self._sandbox_client or _resolve_sandbox_client()
         if sandbox is not None and incident.trace_id:
             try:
-                raw_logs = await sandbox.query_logs(trace_id=incident.trace_id, limit=10)
+                raw_logs = await sandbox.query_logs(
+                    trace_id=incident.trace_id,
+                    tenant_id=tenant_id,
+                    limit=10,
+                )
                 for row in raw_logs[:10]:
                     scrubbed_msg = guard.scrub(str(row.get("message") or ""), max_chars=300).scrubbed_text
                     sandbox_logs.append(
@@ -989,6 +1000,25 @@ class CauseCallWorkflow:
                     )
             except Exception as exc:
                 logger.warning("Scoped sandbox log retrieval skipped: %s", exc)
+        if sandbox is not None and hasattr(sandbox, "get_revision"):
+            try:
+                rev = await sandbox.get_revision(incident.active_artifact_id, tenant_id=tenant_id)
+                if isinstance(rev, dict):
+                    sandbox_runtime_meta = {
+                        "runtime_sha": rev.get("runtime_sha"),
+                        "active_artifact_id": rev.get("active_artifact_id") or rev.get("artifact_id"),
+                        "staged_modules": rev.get("staged_modules") or [],
+                    }
+                    files_map = rev.get("files") if isinstance(rev.get("files"), dict) else {}
+                    tx_culprit = (
+                        str((incident.last_transaction or {}).get("culprit_file") or "")
+                        or (incident.culprit_files[0] if incident.culprit_files else "")
+                    )
+                    if tx_culprit and tx_culprit in files_map and isinstance(files_map[tx_culprit], dict):
+                        raw_code = str(files_map[tx_culprit].get("content") or "")
+                        culprit_code_snippet = f"{tx_culprit}:\n" + raw_code[:700]
+            except Exception as exc:
+                logger.warning("Scoped sandbox revision retrieval skipped: %s", exc)
 
         knowledge_res = search_knowledge(
             self._store,
@@ -1032,6 +1062,8 @@ class CauseCallWorkflow:
             "preserved_receipts": preserved_receipts[-10:],
             "last_transaction": incident.last_transaction,
             "sandbox_logs": sandbox_logs,
+            "sandbox_runtime": sandbox_runtime_meta,
+            "culprit_code_snippet": culprit_code_snippet,
             "knowledge_hits": knowledge_res.get("hits", []),
             "attachments": attachments,
         }
@@ -1110,12 +1142,18 @@ class CauseCallWorkflow:
         parts = [clean_msg]
         if incident.last_transaction:
             tx = incident.last_transaction
+            amount_inr = tx.get("amount")
+            if amount_inr is None and tx.get("amount_minor") is not None:
+                amount_inr = round(float(tx["amount_minor"]) / 100.0, 2)
             parts.append(
                 f"Sandbox transaction {tx.get('transfer_id')}: status={tx.get('status')}, "
+                f"amount_inr={amount_inr}, amount_minor={tx.get('amount_minor')}, "
                 f"error={tx.get('error_code')}, message={tx.get('error_message')}, "
                 f"clock_utc={tx.get('evaluated_clock_utc')}, clock_ist={tx.get('evaluated_clock_ist')}, "
-                f"culprit={tx.get('culprit_file')}"
+                f"culprit={tx.get('culprit_file')}:{tx.get('culprit_line')}"
             )
+        if scoped_ctx.get("culprit_code_snippet"):
+            parts.append("Active runtime code: " + str(scoped_ctx["culprit_code_snippet"])[:450])
         if scoped_ctx.get("sandbox_logs"):
             log_lines = [
                 f"{l.get('log_id')} {l.get('level')} {l.get('message')}"
@@ -1168,15 +1206,18 @@ class CauseCallWorkflow:
             disable_pro_escalation=disable_pro,
         )
 
-        if self._investigation_runner is not None:
-            report = await self._investigation_runner(inv_req)
-        else:
-            manager = get_manager()
-            inv_id = await manager.start_investigation(inv_req, wait=True)
-            report = await manager.wait_for_report(inv_id, timeout=120.0)
-            if report is None:
-                err = manager.get_error(inv_id) or "Investigation produced no report"
-                return {"error": err}
+        from engine.adapters.live_adapter import use_live_tenant_id
+
+        with use_live_tenant_id(state["tenant_id"]):
+            if self._investigation_runner is not None:
+                report = await self._investigation_runner(inv_req)
+            else:
+                manager = get_manager()
+                inv_id = await manager.start_investigation(inv_req, wait=True)
+                report = await manager.wait_for_report(inv_id, timeout=120.0)
+                if report is None:
+                    err = manager.get_error(inv_id) or "Investigation produced no report"
+                    return {"error": err}
 
         if self._is_cancelled(state):
             return {"cancelled": True, "abstention_reason": "turn_cancelled"}
@@ -1841,6 +1882,7 @@ class CauseCallWorkflow:
             self._coordinator.cancel_turn(session.tenant_id, incident_id)
         turn_rev = self._coordinator.begin_turn(session.tenant_id, incident_id)
 
+        effective_read_only = bool(read_only or getattr(req, "read_only", False))
         initial: WorkflowState = {
             "tenant_id": session.tenant_id,
             "actor_id": session.actor_id,
@@ -1854,7 +1896,7 @@ class CauseCallWorkflow:
             "expected_revision": req.expected_revision,
             "modality": req.modality,
             "auto_propose": auto_propose,
-            "read_only": read_only,
+            "read_only": effective_read_only,
             "ask_only": False,
             "human_context_source": human_context_source,
             "steering_action": req.steering_action,

@@ -43,7 +43,7 @@ import { ProofModal } from '../components/ProofModal';
 import { IncidentStatusBadge, SeverityBadge, VerificationBadge } from '../components/StatusBadges';
 import { TimelineStream } from '../components/TimelineStream';
 import { TrustMeter } from '../components/TrustMeter';
-import { VoiceLiveBar } from '../components/VoiceLiveBar';
+import { VoiceLiveBar, VoiceTranscriptEvent } from '../components/VoiceLiveBar';
 import {
   Activity,
   AlertCircle,
@@ -82,6 +82,10 @@ interface ChatThreadEntry {
   role: 'user' | 'assistant' | 'system';
   text: string;
   ts: string;
+  utteranceId?: string;
+  turnId?: string;
+  streaming?: boolean;
+  interrupted?: boolean;
   verificationLevel?: string | null;
   artifacts?: TypedArtifact[];
   modality?: 'text' | 'voice';
@@ -368,6 +372,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   const turnAbortRef = useRef<AbortController | null>(null);
   const userStoppedRef = useRef(false);
   const latestIncidentRevRef = useRef<{ id: string; rev: number }>({ id: '', rev: 0 });
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const [hasNewBelow, setHasNewBelow] = useState(false);
+  const [activeVoiceTool, setActiveVoiceTool] = useState<{
+    name: string;
+    callId?: string;
+    status: 'running' | 'completed' | 'failed';
+  } | null>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -426,14 +438,21 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         if (evt.type === 'transcript_final' && evt.payload?.text) {
           const role = evt.payload.role === 'user' ? 'user' : 'assistant';
           const text = String(evt.payload.text);
-          const turnKey = `${role}:${String(evt.payload.turn_id || evt.event_id)}`;
+          const uttId = evt.payload.utterance_id ? String(evt.payload.utterance_id) : undefined;
+          const turnKey = uttId
+            ? `utt:${uttId}`
+            : `${role}:${String(evt.payload.turn_id || evt.event_id)}`;
           if (seenKeys.has(turnKey)) continue;
           seenKeys.add(turnKey);
           rebuiltThread.push({
-            id: evt.event_id,
+            id: uttId || evt.event_id,
             role,
             text,
             ts: evt.ts,
+            utteranceId: uttId,
+            turnId: evt.payload.turn_id ? String(evt.payload.turn_id) : undefined,
+            streaming: false,
+            interrupted: Boolean(evt.payload.interrupted),
             modality: evt.payload.modality === 'voice' ? 'voice' : 'text',
           });
         } else if (evt.type === 'report_ready' && evt.payload?.summary) {
@@ -456,7 +475,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       }
       if (latestIndep) setIndependentVerification(latestIndep);
       if (latestRoute) setRoutingDecision(latestRoute);
-      setThread(rebuiltThread);
+      setThread((prev) => {
+        const pendingLocalVoice = prev.filter(
+          (entry) =>
+            entry.modality === 'voice' &&
+            entry.streaming &&
+            (!entry.utteranceId || !seenKeys.has(`utt:${entry.utteranceId}`))
+        );
+        return [...rebuiltThread, ...pendingLocalVoice];
+      });
       if (detail.incident.verified_report_ref || (detail.artifacts || []).length > 0) {
         setSteeringMode((prev) => (prev === 'redirect' ? 'redirect' : 'ask'));
       } else {
@@ -588,8 +615,79 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   }, [incident?.incident_id, incident?.status, loadIncidentBundle, loadRecentIncidents, onRefreshSession]);
 
   useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [thread.length]);
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (isNearBottomRef.current) {
+      window.requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+        }
+      });
+      setHasNewBelow(false);
+    } else if (thread.length > 0) {
+      setHasNewBelow(true);
+    }
+  }, [thread]);
+
+  const handleMainScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist <= 96;
+    isNearBottomRef.current = near;
+    if (near) {
+      setHasNewBelow(false);
+    }
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    isNearBottomRef.current = true;
+    setHasNewBelow(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, []);
+
+  const handleVoiceTranscriptEvent = useCallback((evt: VoiceTranscriptEvent) => {
+    const text = (evt.text || '').trim();
+    if (!text) return;
+    const isFinal = evt.type === 'transcript_final';
+    const uttId = evt.utterance_id;
+    const entryId = uttId || `voice-live-${evt.role}`;
+    setThread((prev) => {
+      const idx = prev.findIndex(
+        (m) => (uttId && m.utteranceId === uttId) || m.id === entryId
+      );
+      if (idx >= 0) {
+        const updated = [...prev];
+        updated[idx] = {
+          ...updated[idx],
+          id: entryId,
+          utteranceId: uttId || updated[idx].utteranceId,
+          turnId: evt.turn_id || updated[idx].turnId,
+          text,
+          streaming: !isFinal,
+          interrupted: Boolean(evt.interrupted),
+          ts: evt.ts || updated[idx].ts,
+        };
+        return updated;
+      }
+      return [
+        ...prev,
+        {
+          id: entryId,
+          utteranceId: uttId,
+          turnId: evt.turn_id,
+          role: evt.role,
+          text,
+          ts: evt.ts || new Date().toISOString(),
+          modality: 'voice',
+          streaming: !isFinal,
+          interrupted: Boolean(evt.interrupted),
+        },
+      ];
+    });
+  }, []);
 
   const activeProposal = useMemo(() => {
     if (proposals.length === 0) return null;
@@ -1411,7 +1509,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   );
 
   return (
-    <div className={`flex-1 flex min-h-0 max-w-full overflow-x-clip ${incident ? 'h-[calc(100dvh-3.5rem)] overflow-hidden' : ''}`}>
+    <div className="flex-1 flex min-h-0 h-full max-w-full overflow-hidden">
       {/* Desktop Collapsible Left Incident Rail (248px when open) */}
       {desktopRailOpen && (
         <aside aria-label="Incident list" className="hidden lg:block w-[248px] shrink-0 border-r border-[var(--cc-border)]">
@@ -1534,7 +1632,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         </div>
 
         {/* Main Scroll Area */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleMainScroll}
+          className="relative flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5 space-y-5"
+        >
           {!incident ? (
             <div className="max-w-3xl mx-auto w-full py-2 sm:py-6 flex flex-col items-center gap-7">
               {/* Unboxed Voice-First Hero */}
@@ -2036,6 +2138,16 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                           {msg.modality === 'voice' ? ' (Voice)' : ''}
                         </span>
                         <div className="flex items-center gap-2">
+                          {msg.streaming && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)]">
+                              Live
+                            </span>
+                          )}
+                          {msg.interrupted && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)]">
+                              Interrupted
+                            </span>
+                          )}
                           {typeof msg.measurements?.latency_ms === 'number' && (
                             <span className="font-mono text-[11px] text-[var(--cc-text-muted)]">
                               {msg.measurements.latency_ms}ms
@@ -2070,10 +2182,30 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           )}
         </div>
 
+        {/* Floating Jump to Latest control when reading upward */}
+        {incident && hasNewBelow && (
+          <div className="relative h-0 flex justify-center pointer-events-none z-30">
+            <button
+              type="button"
+              onClick={jumpToLatest}
+              className="pointer-events-auto -translate-y-10 px-3 py-1 rounded-full bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border-strong)] shadow-[var(--cc-shadow-md)] text-xs font-medium hover:bg-[var(--cc-surface)]"
+            >
+              Jump to latest ↓
+            </button>
+          </div>
+        )}
+
         {/* Docked Voice + Composer ONLY when an active incident is selected (non-overlapping flex-none footer) */}
         {incident && (
           <div className="shrink-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur-md px-3 sm:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-            <div className="max-w-4xl mx-auto w-full space-y-2.5">
+            <div className="max-w-4xl mx-auto w-full space-y-2">
+              {activeVoiceTool && activeVoiceTool.status === 'running' && (
+                <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[11px] text-[var(--cc-text-secondary)] w-fit shadow-[var(--cc-shadow-sm)]">
+                  <span className="w-2 h-2 rounded-full bg-[var(--cc-accent-fg)] animate-pulse" aria-hidden="true" />
+                  <span className="font-mono text-[var(--cc-accent-fg)]">{activeVoiceTool.name}</span>
+                  <span>running backend check…</span>
+                </div>
+              )}
               <VoiceLiveBar
                 session={session}
                 incidentId={incident.incident_id}
@@ -2084,38 +2216,38 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 investigatingExternal={sendingTurn}
                 onLanguageHintChange={setLanguageHint}
                 onVoiceStateChange={onVoiceStateChange}
-                onUserTranscriptFinal={(text) => {
-                  setThread((prev) => [
-                    ...prev,
-                    {
-                      id: `voice-u-${Date.now()}`,
-                      role: 'user',
-                      text,
-                      ts: new Date().toISOString(),
-                      modality: 'voice',
-                    },
-                  ]);
-                }}
-                onAssistantTranscriptFinal={(text) => {
-                  setThread((prev) => [
-                    ...prev,
-                    {
-                      id: `voice-a-${Date.now()}`,
-                      role: 'assistant',
-                      text,
-                      ts: new Date().toISOString(),
-                      modality: 'voice',
-                    },
-                  ]);
-                }}
+                onTranscriptEvent={handleVoiceTranscriptEvent}
                 onProposalReadback={() => {
                   loadIncidentBundle(incident.incident_id);
                 }}
                 onConfirmationFeedback={(fb) => {
                   setVoiceFeedback(fb);
                 }}
-                onToolEvent={() => {
-                  loadIncidentBundle(incident.incident_id);
+                onSessionBudget={() => {
+                  onRefreshSession?.();
+                }}
+                onInvestigationUpdated={() => {
+                  loadIncidentBundle(incident.incident_id, { force: true });
+                  loadRecentIncidents();
+                  onRefreshSession?.();
+                }}
+                onToolEvent={(evt) => {
+                  const evType = String(evt.type || '');
+                  const toolName = String(evt.tool_name || 'tool');
+                  if (evType === 'tool_started') {
+                    setActiveVoiceTool({
+                      name: toolName,
+                      callId: evt.call_id ? String(evt.call_id) : undefined,
+                      status: 'running',
+                    });
+                  } else {
+                    setActiveVoiceTool(null);
+                    if (evType === 'tool_completed' && (toolName === 'propose_action' || toolName === 'investigate_incident')) {
+                      loadIncidentBundle(incident.incident_id, { force: true });
+                      loadRecentIncidents();
+                      onRefreshSession?.();
+                    }
+                  }
                 }}
                 onFallbackToText={(corrected) => setComposerText(corrected)}
                 onMicDenied={() => composerInputRef.current?.focus()}

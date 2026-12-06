@@ -363,7 +363,12 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     tool_deps = getattr(websocket.app.state, "voice_tool_deps", None)
     if tool_deps is None:
         sandbox_client = getattr(websocket.app.state, "sandbox_client", None)
-        tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox_client)
+        tool_deps = VoiceToolDeps(
+            state_store=store,
+            sandbox_client=sandbox_client,
+            workflow=getattr(websocket.app.state, "workflow", None),
+            action_service=getattr(websocket.app.state, "action_service", None),
+        )
     elif tool_deps.state_store is None and store is not None:
         tool_deps.state_store = store
 
@@ -402,6 +407,7 @@ async def voice_live_ws(websocket: WebSocket) -> None:
     ready_payload: dict[str, Any] = {
         "type": "session_ready",
         "session_id": session.session_id,
+        "stream_id": bridge.stream_id,
         "tenant_id": session.tenant_id,
         "native_live": native_active,
         "state": bridge.state.value,
@@ -422,6 +428,12 @@ async def voice_live_ws(websocket: WebSocket) -> None:
         "expires_at": session.expires_at,
         "idle_expires_at": getattr(session, "idle_expires_at", None),
         "quota_voice_seconds_remaining": session.quota_voice_seconds_remaining,
+        "tool_calls_used": getattr(session, "tool_calls_used", 0),
+        "tool_calls_limit": max(
+            1,
+            int(getattr(session, "tool_calls_limit", 30)) - int(getattr(session, "verification_calls_reserved", 5)),
+        ),
+        "provider_connect_ms": bridge.latencies_ms.get("provider_connect_ms"),
     }
     await websocket.send_json(ready_payload)
     if pending_rb is not None:
@@ -441,12 +453,28 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 },
             )
 
-    def _record_redacted_transcript(role: str, text: str) -> None:
+    recorded_utterances: set[str] = set()
+
+    def _record_redacted_transcript(
+        role: str,
+        text: str,
+        *,
+        utterance_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        stream_id: Optional[str] = None,
+        incident_id: Optional[str] = None,
+        interrupted: bool = False,
+    ) -> None:
         clean, masked = scrub_text(text, max_chars=2000)
         if not clean:
             return
-        if store is not None and bridge.incident_id:
-            inc = store.get_incident(session.tenant_id, bridge.incident_id)
+        if utterance_id:
+            if utterance_id in recorded_utterances:
+                return
+            recorded_utterances.add(utterance_id)
+        target_inc = incident_id or bridge.incident_id
+        if store is not None and target_inc:
+            inc = store.get_incident(session.tenant_id, target_inc)
             if inc is not None:
                 with contextlib.suppress(Exception):
                     store.append_event(
@@ -459,28 +487,38 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "text": clean,
                             "pii_masked_count": masked,
                             "modality": "voice",
+                            "stream_id": stream_id or bridge.stream_id,
+                            "turn_id": turn_id,
+                            "utterance_id": utterance_id,
+                            "state": "interrupted" if interrupted else "final",
+                            "interrupted": interrupted,
                         },
                     )
         if store is not None and hasattr(store, "append_audit_entry"):
             with contextlib.suppress(Exception):
                 store.append_audit_entry(  # type: ignore[attr-defined]
                     session.tenant_id,
-                    bridge.incident_id or session.session_id,
+                    target_inc or session.session_id,
                     f"voice_transcript_{role}",
                     {
                         "session_id": session.session_id,
                         "role": role,
+                        "utterance_id": utterance_id,
+                        "turn_id": turn_id,
+                        "interrupted": interrupted,
                         "text": clean[:400],
                         "pii_masked_count": masked,
                     },
                 )
-        if bridge.incident_id:
+        if target_inc:
             with contextlib.suppress(Exception):
                 audit.append(
-                    bridge.incident_id,
+                    target_inc,
                     f"voice_transcript_{role}",
                     {
                         "role": role,
+                        "utterance_id": utterance_id,
+                        "interrupted": interrupted,
                         "text": clean[:400],
                         "pii_masked_count": masked,
                     },
@@ -531,6 +569,11 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                     _record_redacted_transcript(
                         str(item.get("role") or "assistant"),
                         str(item.get("text") or ""),
+                        utterance_id=item.get("utterance_id"),
+                        turn_id=item.get("turn_id"),
+                        stream_id=item.get("stream_id"),
+                        incident_id=item.get("incident_id"),
+                        interrupted=bool(item.get("interrupted")),
                     )
                 await websocket.send_json(item)
 
@@ -658,17 +701,23 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                             "retryable": False,
                         })
                         continue
-                    bridge.incident_id = new_inc
-                    bridge.incident_context = ctx
-                    bridge.set_pending_proposal(prop)
+                    await bridge.update_context(
+                        incident_id=new_inc,
+                        incident_context=ctx,
+                        language_hint=new_lang or None,
+                        pending_proposal=prop.model_dump(mode="json") if prop is not None else None,
+                    )
                     await websocket.send_json({
                         "type": "session_recovered",
+                        "stream_id": bridge.stream_id,
                         "incident_id": new_inc,
                         "incident_revision": meta["revision"] if meta else None,
                         "incident_status": meta["status"] if meta else None,
                         "recovered_events_count": rec_cnt,
                         "pending_proposal": bridge.pending_proposal,
                         "language_hint": bridge.language_hint,
+                        "tool_calls_used": bridge.tool_calls_used,
+                        "tool_calls_limit": bridge.tool_calls_limit,
                         "expires_at": session.expires_at,
                         "idle_expires_at": getattr(session, "idle_expires_at", None),
                         "quota_voice_seconds_remaining": session.quota_voice_seconds_remaining,
@@ -676,10 +725,10 @@ async def voice_live_ws(websocket: WebSocket) -> None:
                 elif ctrl_type == "text_turn":
                     text_msg = str(data.get("text") or "").strip()
                     if text_msg:
-                        _record_redacted_transcript("user", text_msg)
                         if bridge.native_live:
                             await bridge.send_text(text_msg)
                         else:
+                            _record_redacted_transcript("user", text_msg)
                             await websocket.send_json({
                                 "type": "fallback_notice",
                                 "native_live": False,

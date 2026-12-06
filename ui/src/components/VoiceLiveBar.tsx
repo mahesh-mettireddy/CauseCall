@@ -11,6 +11,18 @@ import {
   VolumeX,
 } from 'lucide-react';
 
+export interface VoiceTranscriptEvent {
+  type: 'transcript_partial' | 'transcript_final';
+  role: 'user' | 'assistant';
+  text: string;
+  utterance_id?: string;
+  turn_id?: string;
+  stream_id?: string;
+  state?: string;
+  interrupted?: boolean;
+  ts?: string;
+}
+
 export interface VoiceLiveBarProps {
   session: DemoSessionInfo | null;
   incidentId?: string | null;
@@ -20,6 +32,7 @@ export interface VoiceLiveBarProps {
   variant?: 'hero' | 'dock';
   investigatingExternal?: boolean;
   onLanguageHintChange?: (lang: string) => void;
+  onTranscriptEvent?: (evt: VoiceTranscriptEvent) => void;
   onUserTranscriptFinal?: (text: string) => void;
   onAssistantTranscriptFinal?: (text: string) => void;
   onProposalReadback?: (payload: Record<string, any>) => void;
@@ -32,6 +45,8 @@ export interface VoiceLiveBarProps {
   }) => void;
   onVoiceStateChange?: (state: VoiceState, nativeLive: boolean) => void;
   onToolEvent?: (evt: Record<string, any>) => void;
+  onSessionBudget?: (budget: Record<string, any>) => void;
+  onInvestigationUpdated?: (evt: Record<string, any>) => void;
   onFallbackToText?: (correctedText: string) => void;
   onMicDenied?: () => void;
 }
@@ -81,12 +96,15 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   variant = 'dock',
   investigatingExternal = false,
   onLanguageHintChange,
+  onTranscriptEvent,
   onUserTranscriptFinal,
   onAssistantTranscriptFinal,
   onProposalReadback,
   onConfirmationFeedback,
   onVoiceStateChange,
   onToolEvent,
+  onSessionBudget,
+  onInvestigationUpdated,
   onFallbackToText,
   onMicDenied,
 }) => {
@@ -152,6 +170,24 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const connGenRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const interruptTimerRef = useRef<number | null>(null);
+  const highRmsFramesRef = useRef(0);
+  const wsConnectStartRef = useRef<number | null>(null);
+  const firstAudioRecordedRef = useRef(false);
+  const lastSyncedIncidentRef = useRef<string | null | undefined>(incidentId);
+
+  useEffect(() => {
+    if (lastSyncedIncidentRef.current === incidentId) return;
+    lastSyncedIncidentRef.current = incidentId;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && sessionReadyRef.current) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session_init',
+          incident_id: incidentId || undefined,
+          language_hint: effectiveLang || undefined,
+        })
+      );
+    }
+  }, [effectiveLang, incidentId]);
 
   const markInterrupted = useCallback(() => {
     setInterrupted(true);
@@ -352,11 +388,21 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           return;
         }
         const nowMs = Date.now();
-        if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
-          lastBargeInAt = nowMs;
-          stopPlaybackImmediately();
-          markInterrupted();
-          ws.send(JSON.stringify({ type: 'barge_in', speech_end_ms: nowMs }));
+        if (voiceStateRef.current === 'speaking') {
+          if (rms > 0.11) {
+            highRmsFramesRef.current += 1;
+          } else {
+            highRmsFramesRef.current = 0;
+          }
+          if (highRmsFramesRef.current >= 2 && nowMs - lastBargeInAt >= 450) {
+            highRmsFramesRef.current = 0;
+            lastBargeInAt = nowMs;
+            stopPlaybackImmediately();
+            markInterrupted();
+            ws.send(JSON.stringify({ type: 'barge_in', speech_end_ms: nowMs }));
+          }
+        } else {
+          highRmsFramesRef.current = 0;
         }
         if (buffer.byteLength <= 65536) {
           ws.send(buffer);
@@ -477,6 +523,8 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
     // 2. Open authenticated WebSocket
     setVoiceState('connecting');
+    wsConnectStartRef.current = performance.now();
+    firstAudioRecordedRef.current = false;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({ session_id: session.session_id });
     if (incidentId) qs.set('incident_id', incidentId);
@@ -490,6 +538,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         ws.close(1000, 'stale_socket');
         return;
       }
+      if (wsConnectStartRef.current !== null) {
+        const ms = Math.max(1, Math.round(performance.now() - wsConnectStartRef.current));
+        setMeasuredAckMs((prev) => prev ?? ms);
+      }
       if (stream) {
         await attachStreamToWebSocket(ws, stream, gen);
       }
@@ -498,6 +550,11 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     ws.onmessage = (evt) => {
       if (connGenRef.current !== gen) return;
       if (evt.data instanceof ArrayBuffer) {
+        if (!firstAudioRecordedRef.current && wsConnectStartRef.current !== null) {
+          firstAudioRecordedRef.current = true;
+          const ms = Math.max(1, Math.round(performance.now() - wsConnectStartRef.current));
+          setMeasuredAckMs((prev) => prev ?? ms);
+        }
         playPcm24kChunk(evt.data);
         return;
       }
@@ -535,14 +592,28 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             setMeasuredAckMs(Math.max(0, msg.ack_ms - msg.speech_end_ms));
           }
         } else if (t === 'transcript_partial') {
-          if (msg.role === 'user') {
-            setUserCaption(String(msg.text || ''));
+          const text = String(msg.text || '');
+          const role = msg.role === 'user' ? 'user' : 'assistant';
+          if (role === 'user') {
+            setUserCaption(text);
           } else {
-            setAssistantCaption(String(msg.text || ''));
+            setAssistantCaption(text);
           }
+          onTranscriptEvent?.({
+            type: 'transcript_partial',
+            role,
+            text,
+            utterance_id: msg.utterance_id ? String(msg.utterance_id) : undefined,
+            turn_id: msg.turn_id ? String(msg.turn_id) : undefined,
+            stream_id: msg.stream_id ? String(msg.stream_id) : undefined,
+            state: String(msg.state || 'partial'),
+            interrupted: Boolean(msg.interrupted),
+            ts: new Date().toISOString(),
+          });
         } else if (t === 'transcript_final') {
           const text = String(msg.text || '');
-          if (msg.role === 'user') {
+          const role = msg.role === 'user' ? 'user' : 'assistant';
+          if (role === 'user') {
             setUserCaption(text);
             setEditableCaption(text);
             onUserTranscriptFinal?.(text);
@@ -550,6 +621,17 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             setAssistantCaption(text);
             onAssistantTranscriptFinal?.(text);
           }
+          onTranscriptEvent?.({
+            type: 'transcript_final',
+            role,
+            text,
+            utterance_id: msg.utterance_id ? String(msg.utterance_id) : undefined,
+            turn_id: msg.turn_id ? String(msg.turn_id) : undefined,
+            stream_id: msg.stream_id ? String(msg.stream_id) : undefined,
+            state: String(msg.state || 'final'),
+            interrupted: Boolean(msg.interrupted),
+            ts: new Date().toISOString(),
+          });
         } else if (t === 'proposal_readback') {
           setVoiceState('awaiting_approval');
           onProposalReadback?.(msg);
@@ -579,6 +661,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           });
         } else if (t === 'tool_started' || t === 'tool_completed' || t === 'tool_failed') {
           onToolEvent?.(msg);
+        } else if (t === 'session_budget') {
+          onSessionBudget?.(msg);
+        } else if (t === 'investigation_updated') {
+          onInvestigationUpdated?.(msg);
         } else if (t === 'error') {
           if (msg.retryable === false) {
             manualStopRef.current = true;
@@ -634,9 +720,12 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     markInterrupted,
     onAssistantTranscriptFinal,
     onConfirmationFeedback,
+    onInvestigationUpdated,
     onMicDenied,
     onProposalReadback,
+    onSessionBudget,
     onToolEvent,
+    onTranscriptEvent,
     onUserTranscriptFinal,
     playPcm24kChunk,
     session,
@@ -906,22 +995,22 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         </div>
       )}
 
-      {(userCaption || assistantCaption) && (
-        <div className="w-full space-y-2 text-xs bg-[var(--cc-surface)] p-3 rounded-xl border border-[var(--cc-border)]">
-          {userCaption && (
+      {(variant === 'hero' ? userCaption || assistantCaption : Boolean(editableCaption && (pendingProposal || !nativeLive))) && (
+        <div className="w-full space-y-2 text-xs bg-[var(--cc-surface)] p-2.5 rounded-xl border border-[var(--cc-border)]">
+          {variant === 'hero' && userCaption && (
             <div>
               <span className="font-mono text-[var(--cc-accent-fg)] font-semibold">You: </span>
               <span className="text-[var(--cc-text)]">{userCaption}</span>
             </div>
           )}
-          {assistantCaption && (
+          {variant === 'hero' && assistantCaption && (
             <div aria-live="polite">
               <span className="font-mono text-[var(--cc-success-fg)] font-semibold">CauseCall: </span>
               <span className="text-[var(--cc-text)]">{assistantCaption}</span>
             </div>
           )}
-          {editableCaption && (
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--cc-border)]">
+          {editableCaption && (pendingProposal || variant === 'hero' || !nativeLive) && (
+            <div className="flex flex-wrap items-center gap-2">
               <label htmlFor={`voice-caption-correct-${variant}`} className="text-[11px] text-[var(--cc-text-muted)]">
                 Transcript:
               </label>

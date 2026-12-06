@@ -35,7 +35,10 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from causecall.contracts import (
     ActionKind,
+    DemoSessionInfo,
+    IncidentStatus,
     ProposalRecord,
+    TurnRequest,
     VoiceState,
     compute_canonical_action_hash,
 )
@@ -682,6 +685,8 @@ def build_live_connect_config(
         "2) You have strictly READ and DRAFT-PROPOSAL tools (investigate_incident, query_logs, inspect_commit, search_runbooks, propose_action). "
         "3) Voice NEVER authorizes or executes external mutations. NEVER claim an action, GitHub issue, Jira ticket, PR, or fix has been executed until the server confirms explicit authenticated on-screen approval. "
         "4) Only state root causes grounded in verified tool results; abstain honestly if evidence is missing or conflicting. "
+        "For live incident questions, ALWAYS call `investigate_incident` (when the incident is still DETECTED or lacks a verified report, or when new evidence/re-investigation is requested), `query_logs`, `inspect_commit`, or `search_runbooks` BEFORE stating a root cause or assuming a policy rule. "
+        "When inspecting limit rejections in `app/limits/daily_limit.py`, compare the exact attempted INR amount against the active comparison operator (e.g., `>=` blocking exact 100000 INR is an equality-boundary defect violating DOC-LIMITS-01, whereas an amount strictly > 100000 INR is a valid policy rejection). "
         "5) When proposing an action via propose_action, state the exact challenge ID clearly and instruct the operator to click Approve on screen to authorize execution (or say Reject / Edit to cancel or modify)."
     )
     if language_hint and language_hint.strip():
@@ -723,6 +728,8 @@ def build_live_connect_config(
 class VoiceToolDeps:
     state_store: Any = None
     sandbox_client: Any = None
+    workflow: Any = None
+    action_service: Any = None
     investigate_fn: Optional[Callable[..., Awaitable[dict[str, Any]]]] = None
     query_logs_fn: Optional[Callable[..., Awaitable[Any]]] = None
     inspect_commit_fn: Optional[Callable[..., Awaitable[dict[str, Any]]]] = None
@@ -730,6 +737,97 @@ class VoiceToolDeps:
     propose_action_fn: Optional[Callable[..., Awaitable[dict[str, Any]]]] = None
     max_tool_calls: int = 12
     tool_timeout_seconds: float = 12.0
+
+
+def _merge_transcript_chunk(existing: str, chunk: str) -> str:
+    """Coalesce streaming STT/TTS fragments into one clean natural utterance without duplicating prefixes."""
+    raw = str(chunk or "").replace("\r\n", "\n")
+    if not raw or not raw.strip():
+        return existing
+    if not existing:
+        return raw.strip()
+    ex_stripped = existing.rstrip()
+    ch_stripped = raw.strip()
+    # Handle cumulative replacement updates from streaming providers
+    if ch_stripped == ex_stripped:
+        return ex_stripped
+    if len(ex_stripped) >= 4 and ch_stripped.lower().startswith(ex_stripped.lower()):
+        return ch_stripped
+    if len(ch_stripped) >= 4 and ex_stripped.lower().endswith(ch_stripped.lower()):
+        return ex_stripped
+    if ch_stripped[0] in ".,!?;:%)]}@":
+        return f"{ex_stripped}{ch_stripped}"
+    if ex_stripped[-1] in "([-/'\"₹$@":
+        return f"{ex_stripped}{ch_stripped}"
+    # Word/phrase boundary joining across trimmed Gemini transcription chunks
+    return f"{ex_stripped} {ch_stripped}"
+
+
+def _is_clarifying_followup_question(incident: Any, question: str) -> bool:
+    """Return True when incident already has a verified report and user is asking read-only Q&A."""
+    if incident is None or not getattr(incident, "verified_report_ref", None):
+        return False
+    status_val = getattr(incident.status, "value", str(incident.status))
+    if status_val not in {
+        IncidentStatus.ROOT_CAUSE_VERIFIED.value,
+        IncidentStatus.ACTION_PROPOSED.value,
+        IncidentStatus.AWAITING_APPROVAL.value,
+        IncidentStatus.REMEDIATION_STAGED.value,
+        IncidentStatus.RESOLVED.value,
+    }:
+        return False
+    q = (question or "").strip().lower()
+    if not q:
+        return True
+    reinvestigate_markers = (
+        "re-investigate",
+        "reinvestigate",
+        "run again",
+        "rerun",
+        "contradict",
+        "actually",
+        "new evidence",
+        "update evidence",
+        "redirect",
+        "not cutoff",
+        "check again",
+        "different module",
+    )
+    return not any(marker in q for marker in reinvestigate_markers)
+
+
+def _safe_sse_event_publisher():
+    try:
+        from api.causecall_routes import _EVENT_BUS
+        return _EVENT_BUS.publish
+    except Exception:
+        return None
+
+
+def _resolve_voice_actor_session(
+    deps: VoiceToolDeps,
+    *,
+    tenant_id: str,
+    actor_id: str,
+    session_id: Optional[str],
+    default_role: str = "reviewer",
+) -> DemoSessionInfo:
+    if deps.state_store is not None and session_id:
+        sess = deps.state_store.get_session(session_id)
+        if sess is not None and sess.tenant_id == tenant_id:
+            return sess
+    now = datetime.now(timezone.utc)
+    return DemoSessionInfo(
+        session_id=session_id or f"voice-{uuid.uuid4().hex[:8]}",
+        tenant_id=tenant_id,
+        actor_id=actor_id or "voice-operator",
+        role=default_role if default_role in {"visitor", "reviewer", "guest_readonly"} else "reviewer",
+        scopes=["read", "sandbox", "voice"],
+        csrf_token=f"voice-csrf-{uuid.uuid4().hex[:8]}",
+        expires_at=(now + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        quota_turns_remaining=40,
+        quota_voice_seconds_remaining=300,
+    )
 
 
 def _validate_repo_path(path: str) -> str:
@@ -750,20 +848,35 @@ async def _default_query_logs(
     limit: int = 20,
 ) -> dict[str, Any]:
     bounded_limit = max(1, min(int(limit or 20), 50))
-    effective_trace = trace_id
-    if not effective_trace and incident_id and deps.state_store is not None:
+    effective_trace = trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None
+    if incident_id and deps.state_store is not None:
         inc = deps.state_store.get_incident(tenant_id, incident_id)
-        if inc is not None:
+        if inc is None:
+            raise PermissionError(f"Incident {incident_id} not found in tenant scope.")
+        if effective_trace and effective_trace != inc.trace_id:
+            raise PermissionError(f"Trace '{effective_trace}' is outside incident '{incident_id}' scope.")
+        if not effective_trace:
             effective_trace = inc.trace_id
+    elif effective_trace and deps.state_store is not None and hasattr(deps.state_store, "list_incidents"):
+        tenant_traces = {i.trace_id for i in deps.state_store.list_incidents(tenant_id) if i.trace_id}
+        if tenant_traces and effective_trace not in tenant_traces and deps.sandbox_client is None:
+            raise PermissionError(f"Trace '{effective_trace}' is not authorized in tenant scope.")
+
     if deps.sandbox_client is not None:
-        logs = await deps.sandbox_client.query_logs(trace_id=effective_trace, limit=bounded_limit)
-        return {"trace_id": effective_trace, "logs": scrub_payload(logs[:bounded_limit])}
+        logs = await deps.sandbox_client.query_logs(
+            trace_id=effective_trace,
+            tenant_id=tenant_id,
+            limit=bounded_limit,
+        )
+        return scrub_payload({"trace_id": effective_trace, "tenant_id": tenant_id, "logs": logs[:bounded_limit]})
 
-    from engine.adapters.live_adapter import LiveLogAdapter
+    from engine.adapters.live_adapter import LiveLogAdapter, use_live_tenant_id
 
-    adapter = LiveLogAdapter()
-    entries = adapter.query_logs(trace_id=effective_trace) if effective_trace else adapter.query_logs()
-    return {"trace_id": effective_trace, "logs": scrub_payload(entries[:bounded_limit])}
+    with use_live_tenant_id(tenant_id):
+        adapter = LiveLogAdapter()
+        filters = {"trace_id": effective_trace} if effective_trace else None
+        entries = adapter.query_logs("CUSTOM", filters=filters, limit=bounded_limit)
+    return scrub_payload({"trace_id": effective_trace, "tenant_id": tenant_id, "logs": entries[:bounded_limit]})
 
 
 async def _default_inspect_commit(
@@ -774,24 +887,68 @@ async def _default_inspect_commit(
     path: Optional[str] = None,
     incident_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    safe_path = _validate_repo_path(path) if path else "app/transfers/cutoff.py"
-    effective_sha = sha
-    if not effective_sha and incident_id and deps.state_store is not None:
+    inc = None
+    if incident_id and deps.state_store is not None:
         inc = deps.state_store.get_incident(tenant_id, incident_id)
-        if inc is not None:
-            effective_sha = inc.bad_sha
+        if inc is None:
+            raise PermissionError(f"Incident {incident_id} not found in tenant scope.")
 
-    from engine.adapters.live_adapter import LiveCodeAdapter
+    default_path = "app/transfers/cutoff.py"
+    if inc is not None:
+        if inc.culprit_files:
+            default_path = inc.culprit_files[0]
+        elif isinstance(inc.last_transaction, dict) and inc.last_transaction.get("culprit_file"):
+            default_path = str(inc.last_transaction["culprit_file"])
+    safe_path = _validate_repo_path(path or default_path)
+    effective_sha = sha or (inc.bad_sha if inc is not None else None)
 
-    adapter = LiveCodeAdapter()
-    if effective_sha:
-        commit_info = adapter.get_commit(effective_sha)
-    else:
-        commits = adapter.list_recent_commits(limit=1)
+    if deps.sandbox_client is not None and hasattr(deps.sandbox_client, "get_revision"):
+        rev = await deps.sandbox_client.get_revision(
+            inc.active_artifact_id if inc is not None else None,
+            tenant_id=tenant_id,
+        )
+        if isinstance(rev, dict):
+            files_map = rev.get("files") if isinstance(rev.get("files"), dict) else {}
+            fmeta = files_map.get(safe_path)
+            if isinstance(fmeta, dict):
+                raw_code = str(fmeta.get("content") or "")
+                return scrub_payload({
+                    "sha": rev.get("runtime_sha") or effective_sha,
+                    "artifact_id": rev.get("active_artifact_id") or rev.get("artifact_id"),
+                    "staged_modules": rev.get("staged_modules") or [],
+                    "path": safe_path,
+                    "commit": {
+                        "sha": rev.get("runtime_sha"),
+                        "author": "sandbox-runtime",
+                        "message": f"Active sandbox artifact '{rev.get('active_artifact_id') or rev.get('artifact_id')}'",
+                    },
+                    "file": {
+                        "path": safe_path,
+                        "sha": fmeta.get("sha256") or rev.get("runtime_sha"),
+                        "lines": fmeta.get("lines"),
+                        "content": raw_code[:3000],
+                    },
+                })
+
+    from engine.adapters.live_adapter import LiveGitCodeAdapter, use_live_tenant_id
+
+    with use_live_tenant_id(tenant_id):
+        adapter = LiveGitCodeAdapter()
+        commits = adapter.git_log(safe_path, n=1)
         commit_info = commits[0] if commits else {}
-    file_data = adapter.read_file(safe_path, sha=effective_sha or "HEAD")
+        resolved_sha = (
+            effective_sha
+            if effective_sha and re.fullmatch(r"[0-9a-fA-F]{40}", str(effective_sha))
+            else (commit_info.get("sha") if isinstance(commit_info, dict) else None)
+        )
+        file_data: dict[str, Any] = {}
+        if resolved_sha and re.fullmatch(r"[0-9a-fA-F]{40}", str(resolved_sha)):
+            try:
+                file_data = adapter.read_lines(safe_path, 1, 80, sha=str(resolved_sha))
+            except Exception as exc:
+                file_data = {"path": safe_path, "error": _scrub_error(exc)}
     return scrub_payload({
-        "sha": effective_sha or (commit_info.get("sha") if isinstance(commit_info, dict) else None),
+        "sha": resolved_sha or effective_sha,
         "path": safe_path,
         "commit": commit_info,
         "file": file_data,
@@ -799,15 +956,43 @@ async def _default_inspect_commit(
 
 
 async def _default_search_runbooks(
+    deps: Optional[VoiceToolDeps] = None,
     *,
+    tenant_id: str = "default",
     query: str,
     incident_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    from engine.adapters.fixture_adapter import FixtureKnowledgeAdapter
+    results: list[dict[str, Any]] = []
+    if deps is not None and deps.state_store is not None:
+        try:
+            from causecall.knowledge import search_knowledge
 
-    adapter = FixtureKnowledgeAdapter()
-    docs = adapter.search_runbooks(query)
-    return scrub_payload({"query": query, "incident_id": incident_id, "results": docs[:5]})
+            kb = search_knowledge(
+                deps.state_store,
+                tenant_id=tenant_id,
+                query=query,
+                limit=4,
+            )
+            results.extend(kb.get("hits", []))
+        except Exception as exc:
+            logger.debug("Knowledge base search fallback skipped: %s", exc)
+
+    if not results:
+        from engine.adapters.fixture_adapter import FixtureKnowledgeAdapter
+
+        adapter = FixtureKnowledgeAdapter()
+        docs = adapter.search_docs(query, limit=3)
+        for doc in docs:
+            entry = dict(doc)
+            if hasattr(adapter, "get_doc_section") and doc.get("page_id"):
+                page = next((p for p in getattr(adapter, "_pages", []) if p.get("page_id") == doc["page_id"]), None)
+                sec_name = next(iter((page or {}).get("sections", {})), "")
+                sec = adapter.get_doc_section(doc["page_id"], sec_name)
+                if isinstance(sec, dict):
+                    entry["content"] = str(sec.get("content") or "")[:600]
+            results.append(entry)
+
+    return scrub_payload({"query": query, "incident_id": incident_id, "results": results[:5]})
 
 
 async def _default_investigate_incident(
@@ -816,48 +1001,109 @@ async def _default_investigate_incident(
     tenant_id: str,
     incident_id: str,
     question: str = "",
+    session_id: Optional[str] = None,
+    actor_id: Optional[str] = None,
+    role: str = "reviewer",
+    language_hint: Optional[str] = None,
 ) -> dict[str, Any]:
-    incident = None
-    if deps.state_store is not None:
-        incident = deps.state_store.get_incident(tenant_id, incident_id)
-        if incident is None:
-            return {"error": f"Incident {incident_id} not found in tenant scope."}
+    if deps.state_store is None:
+        from engine.orchestrator import get_manager
+        from engine.schemas import HumanContext, InvestigationCreateRequest
 
-    from engine.orchestrator import get_manager
-    from engine.schemas import HumanContext, InvestigationCreateRequest
+        mgr = get_manager()
+        prompt_text = question.strip() or f"Investigate incident {incident_id}"
+        req = InvestigationCreateRequest(
+            scenario_id="CUSTOM",
+            text=prompt_text[:1500],
+            mode="live",
+            human_context=(
+                HumanContext(source="DEV_STEER", message=question[:1000])
+                if question.strip()
+                else None
+            ),
+        )
+        inv_id = await mgr.start_investigation(req, wait=True)
+        report = mgr.get_report(inv_id)
+        if report is None:
+            return {"incident_id": incident_id, "investigation_id": inv_id, "status": "pending"}
+        return scrub_payload({
+            "incident_id": incident_id,
+            "investigation_id": inv_id,
+            "summary": report.summary,
+            "severity": report.severity.value,
+            "trust_score": report.trust.score,
+            "policy_action": report.trust.policy_action.value,
+            "probable_root_cause": report.probable_root_cause.model_dump(mode="json") if report.probable_root_cause else None,
+            "verified_claims_count": report.verified_claims_count,
+        })
 
-    mgr = get_manager()
-    prompt_text = question.strip()
-    if incident is not None:
-        prompt_text = (
-            f"Incident {incident.incident_id} ({incident.title}): {incident.description}. "
-            f"Trace: {incident.trace_id}. {prompt_text}"
-        ).strip()
-    elif not prompt_text:
-        prompt_text = f"Investigate incident {incident_id}"
+    incident = deps.state_store.get_incident(tenant_id, incident_id)
+    if incident is None:
+        return {"error": f"Incident {incident_id} not found in tenant scope."}
 
-    req = InvestigationCreateRequest(
-        text=prompt_text[:1500],
-        mode="live",
-        human_context=(
-            HumanContext(source="DEV_STEER", message=question[:1000])
-            if question.strip()
-            else None
-        ),
+    from causecall.action_service import ActionService
+    from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+
+    workflow = deps.workflow
+    if workflow is None:
+        publisher = _safe_sse_event_publisher()
+        action_svc = deps.action_service or ActionService(
+            store=deps.state_store,
+            sandbox_client=deps.sandbox_client,
+            event_publisher=publisher,
+        )
+        workflow = CauseCallWorkflow(
+            store=deps.state_store,
+            action_service=action_svc,
+            sandbox_client=deps.sandbox_client,
+            coordinator=get_turn_coordinator(),
+            event_publisher=publisher,
+        )
+
+    session = _resolve_voice_actor_session(
+        deps,
+        tenant_id=tenant_id,
+        actor_id=actor_id or incident.actor_id,
+        session_id=session_id,
+        default_role=role,
     )
-    inv_id = await mgr.start_investigation(req, wait=True)
-    report = mgr.get_report(inv_id)
-    if report is None:
-        return {"incident_id": incident_id, "investigation_id": inv_id, "status": "pending"}
+    read_only = _is_clarifying_followup_question(incident, question)
+    turn_msg = (question or "").strip() or (
+        f"Investigate incident {incident.incident_id}: {incident.title}. {incident.description}".strip()
+    )
+    turn_req = TurnRequest(
+        message=turn_msg[:1800],
+        selected_artifact_id=incident.active_artifact_id,
+        client_request_id=f"voice-{session.session_id}-{uuid.uuid4().hex[:8]}",
+        modality="voice",
+        language_hint=language_hint,
+        read_only=read_only,
+    )
+    turn_resp = await workflow.run_turn(
+        session=session,
+        incident_id=incident.incident_id,
+        req=turn_req,
+        auto_propose=False,
+        read_only=read_only,
+    )
+    updated_inc = deps.state_store.get_incident(tenant_id, incident.incident_id) or incident
+    latest_sess = deps.state_store.get_session(session.session_id) or session
     return scrub_payload({
-        "incident_id": incident_id,
-        "investigation_id": inv_id,
-        "summary": report.summary,
-        "severity": report.severity.value,
-        "trust_score": report.trust.score,
-        "policy_action": report.trust.policy_action.value,
-        "probable_root_cause": report.probable_root_cause.model_dump(mode="json") if report.probable_root_cause else None,
-        "verified_claims_count": report.verified_claims_count,
+        "incident_id": updated_inc.incident_id,
+        "incident_status": updated_inc.status.value,
+        "incident_revision": updated_inc.revision,
+        "verified_report_ref": updated_inc.verified_report_ref,
+        "culprit_files": list(updated_inc.culprit_files),
+        "turn_id": turn_resp.turn_id,
+        "report_id": turn_resp.report_id,
+        "proposal_id": turn_resp.proposal_id,
+        "read_only": read_only,
+        "abstained": bool(turn_resp.abstention_reason),
+        "abstention_reason": turn_resp.abstention_reason,
+        "summary": turn_resp.assistant_message,
+        "tool_calls_used": getattr(latest_sess, "tool_calls_used", None),
+        "tool_calls_limit": getattr(latest_sess, "tool_calls_limit", None),
+        "measurements": dict(turn_resp.measurements or {}),
     })
 
 
@@ -904,10 +1150,19 @@ async def _default_propose_action(
         if inc is None:
             raise ValueError(f"Incident {incident_id} not found in tenant scope.")
         session = deps.state_store.get_session(session_id)
-        if session is None or session.tenant_id != tenant_id or session.role != "reviewer":
-            raise PermissionError("Active reviewer session required to draft governed proposals.")
+        if session is None or session.tenant_id != tenant_id:
+            raise PermissionError("Active session required to draft governed proposals.")
+        is_sandbox_stage = action_kind == ActionKind.STAGE_FIXED_ARTIFACT
+        if session.role != "reviewer" and not (is_sandbox_stage and session.role == "visitor"):
+            raise PermissionError(
+                "Active reviewer session required for external proposals; visitors may draft sandbox stage_fixed_artifact proposals."
+            )
         req_rev = int(args.get("expected_incident_revision") or inc.revision)
-        action_svc = ActionService(store=deps.state_store, sandbox_client=deps.sandbox_client)
+        action_svc = deps.action_service or ActionService(
+            store=deps.state_store,
+            sandbox_client=deps.sandbox_client,
+            event_publisher=_safe_sse_event_publisher(),
+        )
         prop = action_svc.propose(
             session=session,
             incident_id=incident_id,
@@ -1029,13 +1284,36 @@ class GeminiLiveSessionBridge:
         )
         self.tool_deps = tool_deps or VoiceToolDeps()
         self.turn_generation: int = 1
+        self.stream_id: str = f"vstream-{uuid.uuid4().hex[:10]}"
         self.state: VoiceState = VoiceState.READY
         self.native_live: bool = False
         self.tool_calls_used: int = 0
+        self.tool_calls_limit: int = self.tool_deps.max_tool_calls
+        if self.tool_deps.state_store is not None:
+            with contextlib.suppress(Exception):
+                sess = self.tool_deps.state_store.get_session(self.session_id)
+                if sess is not None:
+                    self.tool_calls_used = int(getattr(sess, "tool_calls_used", 0) or 0)
+                    sess_lim = int(getattr(sess, "tool_calls_limit", 0) or 0)
+                    sess_res = int(getattr(sess, "verification_calls_reserved", 0) or 0)
+                    if sess_lim > 0:
+                        self.tool_calls_limit = max(1, sess_lim - sess_res)
         self.outbound_queue: asyncio.Queue[dict[str, Any] | OutboundAudioFrame | None] = asyncio.Queue(
             maxsize=queue_maxsize
         )
         self._active_tool_tasks: dict[asyncio.Task[Any], int] = {}
+        self._background_tool_tasks: set[asyncio.Task[Any]] = set()
+        self._utterance_seq: int = 0
+        self._utterance_buffers: dict[str, dict[str, Any]] = {}
+        self._assistant_turn_has_out_tx: bool = False
+        self._last_audio_in_end_mono: Optional[float] = None
+        self.latencies_ms: dict[str, Optional[int]] = {
+            "provider_connect_ms": None,
+            "first_response_ms": None,
+            "first_audio_ms": None,
+            "barge_in_stop_ms": None,
+            "last_tool_dispatch_ms": None,
+        }
         self._live_ctx: Any = None
         self._live_session: Any = None
         self._recv_task: Optional[asyncio.Task[None]] = None
@@ -1047,15 +1325,127 @@ class GeminiLiveSessionBridge:
         if self._closed and item is not None:
             return
         if self.outbound_queue.full():
-            # Bounded queue backpressure: drop oldest item (preferring audio frames) to prevent OOM
-            try:
-                self.outbound_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+            # Bounded queue backpressure: evict oldest OutboundAudioFrame (then stale partial)
+            # before ever dropping control, finalized transcript, or terminal events.
+            drained: list[dict[str, Any] | OutboundAudioFrame | None] = []
+            while True:
+                try:
+                    drained.append(self.outbound_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            drop_idx = next(
+                (i for i, q_item in enumerate(drained) if isinstance(q_item, OutboundAudioFrame)),
+                None,
+            )
+            if drop_idx is None:
+                drop_idx = next(
+                    (
+                        i
+                        for i, q_item in enumerate(drained)
+                        if isinstance(q_item, dict) and q_item.get("type") == "transcript_partial"
+                    ),
+                    None,
+                )
+            if drop_idx is None and drained:
+                drop_idx = 0
+            if drop_idx is not None:
+                drained.pop(drop_idx)
+            for kept in drained:
+                with contextlib.suppress(asyncio.QueueFull):
+                    self.outbound_queue.put_nowait(kept)
         try:
             self.outbound_queue.put_nowait(item)
         except asyncio.QueueFull:
             pass
+
+    def _open_or_update_utterance(
+        self,
+        role: str,
+        text_chunk: str,
+        *,
+        msg_gen: int,
+    ) -> Optional[dict[str, Any]]:
+        if role == "assistant" and "user" in self._utterance_buffers:
+            self._finalize_utterance("user", interrupted=False, msg_gen=msg_gen)
+        buf = self._utterance_buffers.get(role)
+        if buf is None or buf.get("turn_generation") != msg_gen:
+            if buf is not None:
+                self._finalize_utterance(role, interrupted=False, msg_gen=buf["turn_generation"])
+            self._utterance_seq += 1
+            buf = {
+                "utterance_id": f"{self.stream_id}:{role[:1]}:{self._utterance_seq}",
+                "turn_id": f"vturn-{msg_gen}-{self._utterance_seq}",
+                "role": role,
+                "seq": 0,
+                "raw_text": "",
+                "turn_generation": msg_gen,
+                "incident_id": self.incident_id,
+            }
+            self._utterance_buffers[role] = buf
+
+        merged = _merge_transcript_chunk(str(buf["raw_text"]), text_chunk)
+        if not merged.strip():
+            return None
+        buf["raw_text"] = merged
+        buf["seq"] += 1
+        clean_full, masked_count = scrub_text(merged, max_chars=2000)
+        if not clean_full:
+            return None
+        evt = {
+            "type": "transcript_partial",
+            "role": role,
+            "text": clean_full,
+            "pii_masked_count": masked_count,
+            "stream_id": self.stream_id,
+            "incident_id": buf["incident_id"],
+            "turn_id": buf["turn_id"],
+            "utterance_id": buf["utterance_id"],
+            "seq": buf["seq"],
+            "state": "partial",
+            "interrupted": False,
+            "turn_generation": msg_gen,
+        }
+        self._enqueue_nowait(evt)
+        return evt
+
+    def _finalize_utterance(
+        self,
+        role: str,
+        *,
+        interrupted: bool = False,
+        msg_gen: Optional[int] = None,
+    ) -> Optional[str]:
+        buf = self._utterance_buffers.pop(role, None)
+        if not buf or not str(buf.get("raw_text") or "").strip():
+            return None
+        clean_full, masked_count = scrub_text(str(buf["raw_text"]), max_chars=2000)
+        if not clean_full.strip():
+            return None
+        buf["seq"] += 1
+        eff_gen = int(buf.get("turn_generation") if msg_gen is None else msg_gen)
+        evt = {
+            "type": "transcript_final",
+            "role": role,
+            "text": clean_full,
+            "pii_masked_count": masked_count,
+            "stream_id": self.stream_id,
+            "incident_id": buf.get("incident_id", self.incident_id),
+            "turn_id": buf["turn_id"],
+            "utterance_id": buf["utterance_id"],
+            "seq": buf["seq"],
+            "state": "interrupted" if interrupted else "final",
+            "interrupted": interrupted,
+            "turn_generation": eff_gen,
+        }
+        self._enqueue_nowait(evt)
+        if (
+            role == "user"
+            and not interrupted
+            and self.pending_proposal
+            and self.state == VoiceState.AWAITING_APPROVAL
+        ):
+            self.evaluate_confirmation_speech(clean_full)
+        return clean_full
 
     def _emit_state(self, new_state: VoiceState) -> None:
         self.state = new_state
@@ -1098,6 +1488,7 @@ class GeminiLiveSessionBridge:
                 return False
 
         try:
+            connect_t0 = time.monotonic()
             config = build_live_connect_config(
                 model_name=self.provider_config.model,
                 incident_context=self.incident_context,
@@ -1108,6 +1499,7 @@ class GeminiLiveSessionBridge:
                 config=config,
             )
             self._live_session = await self._live_ctx.__aenter__()
+            self.latencies_ms["provider_connect_ms"] = int((time.monotonic() - connect_t0) * 1000)
             self.native_live = True
             next_state = (
                 VoiceState.AWAITING_APPROVAL
@@ -1135,11 +1527,17 @@ class GeminiLiveSessionBridge:
         """Close Live session cleanly; cancels ephemeral read tasks without rolling back committed ops."""
         if self._closed:
             return
+        self._finalize_utterance("user", interrupted=False)
+        self._finalize_utterance("assistant", interrupted=True)
         self._closed = True
         for task in list(self._active_tool_tasks):
             if not task.done():
                 task.cancel()
         self._active_tool_tasks.clear()
+        for task in list(self._background_tool_tasks):
+            if not task.done():
+                task.cancel()
+        self._background_tool_tasks.clear()
 
         if self._recv_task is not None and not self._recv_task.done():
             self._recv_task.cancel()
@@ -1176,10 +1574,56 @@ class GeminiLiveSessionBridge:
 
     async def send_audio_end(self) -> None:
         """Notify Live API that user speech turn paused/ended (Hybrid VAD)."""
+        self._last_audio_in_end_mono = time.monotonic()
         if self._closed or not self.native_live or self._live_session is None:
             return
         with contextlib.suppress(Exception):
             await self._live_session.send_realtime_input(audio_stream_end=True)
+
+    async def update_context(
+        self,
+        *,
+        incident_id: Optional[str],
+        incident_context: Optional[str],
+        language_hint: Optional[str] = None,
+        pending_proposal: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Synchronize active incident context inside the live Gemini session without reconnecting WS."""
+        if incident_id != self.incident_id:
+            self._finalize_utterance("user", interrupted=False)
+            self._finalize_utterance("assistant", interrupted=False)
+        self.incident_id = incident_id
+        self.incident_context = incident_context
+        if language_hint:
+            self.language_hint = scrub_text(language_hint, max_chars=32)[0] or self.language_hint
+        if pending_proposal is not None or self.pending_proposal is not None:
+            self.set_pending_proposal(pending_proposal)
+
+        if self._closed or not self.native_live or self._live_session is None:
+            return False
+        if not incident_context and not self.language_hint:
+            return True
+        if not hasattr(self._live_session, "send_client_content"):
+            return True
+        try:
+            from google.genai import types  # type: ignore[import]
+
+            sync_msg, _ = scrub_text(
+                (
+                    f"[CONTEXT SYNC] Active incident updated to {incident_id or 'none'} "
+                    f"(preferred language: {self.language_hint or 'auto'}).\n"
+                    f"{incident_context or ''}"
+                ),
+                max_chars=1500,
+            )
+            await self._live_session.send_client_content(
+                turns=[types.Content(role="user", parts=[types.Part(text=sync_msg)])],
+                turn_complete=False,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Gemini Live update_context skipped: %s", _scrub_error(exc))
+            return False
 
     async def send_text(self, text: str) -> None:
         """Send scrubbed text prompt into the active Live session."""
@@ -1188,13 +1632,23 @@ class GeminiLiveSessionBridge:
         clean_text, masked = scrub_text(text, max_chars=2000)
         if not clean_text.strip():
             return
+        self._finalize_utterance("user", interrupted=False)
         try:
             await self._live_session.send_realtime_input(text=clean_text)
+            self._utterance_seq += 1
+            utt_id = f"{self.stream_id}:u:{self._utterance_seq}"
             self._enqueue_nowait({
                 "type": "transcript_final",
                 "role": "user",
                 "text": clean_text,
                 "pii_masked_count": masked,
+                "stream_id": self.stream_id,
+                "incident_id": self.incident_id,
+                "turn_id": f"vturn-{self.turn_generation}-{self._utterance_seq}",
+                "utterance_id": utt_id,
+                "seq": 1,
+                "state": "final",
+                "interrupted": False,
                 "turn_generation": self.turn_generation,
             })
         except Exception as exc:
@@ -1208,6 +1662,8 @@ class GeminiLiveSessionBridge:
     ) -> int:
         """Interrupt active playback/read tasks, increment turn_generation, preserve committed ops."""
         async with self._state_lock:
+            self._finalize_utterance("assistant", interrupted=True, msg_gen=self.turn_generation)
+            self._assistant_turn_has_out_tx = False
             self.turn_generation += 1
             new_gen = self.turn_generation
 
@@ -1389,46 +1845,40 @@ class GeminiLiveSessionBridge:
 
             interim_in = getattr(content, "interim_input_transcription", None)
             if interim_in and getattr(interim_in, "text", None):
-                clean_in, _ = scrub_text(str(interim_in.text))
-                if clean_in:
-                    self._enqueue_nowait({
-                        "type": "transcript_partial",
-                        "role": "user",
-                        "text": clean_in,
-                        "turn_generation": self.turn_generation,
-                    })
+                self._open_or_update_utterance("user", str(interim_in.text), msg_gen=self.turn_generation)
 
             in_tx = getattr(content, "input_transcription", None)
-            if in_tx and getattr(in_tx, "text", None):
-                clean_in, masked_in = scrub_text(str(in_tx.text))
-                if clean_in:
-                    self._enqueue_nowait({
-                        "type": "transcript_final",
-                        "role": "user",
-                        "text": clean_in,
-                        "pii_masked_count": masked_in,
-                        "turn_generation": self.turn_generation,
-                    })
-                    if self.pending_proposal and self.state == VoiceState.AWAITING_APPROVAL:
-                        self.evaluate_confirmation_speech(clean_in)
+            if in_tx is not None:
+                in_text = str(getattr(in_tx, "text", None) or "")
+                if in_text.strip():
+                    self._open_or_update_utterance("user", in_text, msg_gen=self.turn_generation)
+                if getattr(in_tx, "finished", False) is True:
+                    self._finalize_utterance("user", interrupted=False, msg_gen=self.turn_generation)
 
             # Drop late model output chunks if turn_generation advanced since dispatch
             if msg_gen != self.turn_generation:
                 return
 
             out_tx = getattr(content, "output_transcription", None)
-            if out_tx and getattr(out_tx, "text", None):
-                clean_out, masked_out = scrub_text(str(out_tx.text))
-                if clean_out and msg_gen == self.turn_generation:
-                    self._enqueue_nowait({
-                        "type": "transcript_final",
-                        "role": "assistant",
-                        "text": clean_out,
-                        "pii_masked_count": masked_out,
-                        "turn_generation": msg_gen,
-                    })
-
             model_turn = getattr(content, "model_turn", None)
+            if out_tx is not None or model_turn is not None:
+                # Finalize any open user utterance once assistant begins responding
+                self._finalize_utterance("user", interrupted=False, msg_gen=msg_gen)
+
+            if out_tx is not None:
+                if self._last_audio_in_end_mono is not None:
+                    self.latencies_ms["first_response_ms"] = int(
+                        (time.monotonic() - self._last_audio_in_end_mono) * 1000
+                    )
+                    self._last_audio_in_end_mono = None
+                out_text = str(getattr(out_tx, "text", None) or "")
+                if out_text.strip():
+                    self._assistant_turn_has_out_tx = True
+                    self._open_or_update_utterance("assistant", out_text, msg_gen=msg_gen)
+                if getattr(out_tx, "finished", False) is True:
+                    self._finalize_utterance("assistant", interrupted=False, msg_gen=msg_gen)
+                    self._assistant_turn_has_out_tx = False
+
             if model_turn and getattr(model_turn, "parts", None):
                 for part in model_turn.parts:
                     if msg_gen != self.turn_generation:
@@ -1437,6 +1887,11 @@ class GeminiLiveSessionBridge:
                     if inline and getattr(inline, "data", None):
                         raw_audio = bytes(inline.data)
                         if raw_audio and msg_gen == self.turn_generation:
+                            if self._last_audio_in_end_mono is not None:
+                                ms = int((time.monotonic() - self._last_audio_in_end_mono) * 1000)
+                                self.latencies_ms["first_audio_ms"] = ms
+                                self.latencies_ms["first_response_ms"] = self.latencies_ms["first_response_ms"] or ms
+                                self._last_audio_in_end_mono = None
                             if self.state not in {VoiceState.SPEAKING, VoiceState.AWAITING_APPROVAL}:
                                 self._emit_state(VoiceState.SPEAKING)
                             self._enqueue_nowait(
@@ -1444,18 +1899,18 @@ class GeminiLiveSessionBridge:
                             )
                     part_text = getattr(part, "text", None)
                     if part_text and msg_gen == self.turn_generation:
-                        clean_pt, masked_pt = scrub_text(str(part_text))
-                        if clean_pt:
-                            self._enqueue_nowait({
-                                "type": "transcript_partial",
-                                "role": "assistant",
-                                "text": clean_pt,
-                                "pii_masked_count": masked_pt,
-                                "turn_generation": msg_gen,
-                            })
+                        raw_pt = str(part_text).strip()
+                        # Avoid duplicating output_transcription or internal model thinking headings
+                        if raw_pt and not self._assistant_turn_has_out_tx and not raw_pt.startswith("**"):
+                            self._open_or_update_utterance("assistant", raw_pt, msg_gen=msg_gen)
 
             turn_complete = getattr(content, "turn_complete", False) is True
+            gen_complete = getattr(content, "generation_complete", False) is True
             interaction_status = getattr(message, "interaction_status", None)
+            if (turn_complete or gen_complete) and msg_gen == self.turn_generation:
+                self._finalize_utterance("user", interrupted=False, msg_gen=msg_gen)
+                self._finalize_utterance("assistant", interrupted=False, msg_gen=msg_gen)
+                self._assistant_turn_has_out_tx = False
             if turn_complete and interaction_status != "IN_PROGRESS" and msg_gen == self.turn_generation:
                 next_st = (
                     VoiceState.AWAITING_APPROVAL
@@ -1467,6 +1922,7 @@ class GeminiLiveSessionBridge:
         # 3. Function calls (strictly read + draft proposal)
         tool_call = getattr(message, "tool_call", None)
         if tool_call and getattr(tool_call, "function_calls", None):
+            self._finalize_utterance("user", interrupted=False, msg_gen=msg_gen)
             started_gen = self.turn_generation
             self._emit_state(VoiceState.INVESTIGATING)
             task = asyncio.create_task(
@@ -1474,6 +1930,105 @@ class GeminiLiveSessionBridge:
             )
             self._active_tool_tasks[task] = started_gen
             task.add_done_callback(lambda t: self._active_tool_tasks.pop(t, None))
+
+    def _consume_tool_budget(self) -> tuple[bool, Optional[str]]:
+        store = self.tool_deps.state_store
+        if store is not None and hasattr(store, "consume_session_quota"):
+            with contextlib.suppress(TypeError):
+                sig = inspect.signature(store.consume_session_quota)
+                if "tool_calls" in sig.parameters:
+                    try:
+                        updated = store.consume_session_quota(
+                            self.session_id,
+                            tool_calls=1,
+                            for_verification=False,
+                        )
+                        self.tool_calls_used = int(getattr(updated, "tool_calls_used", self.tool_calls_used + 1))
+                        sess_lim = int(getattr(updated, "tool_calls_limit", 0) or 0)
+                        sess_res = int(getattr(updated, "verification_calls_reserved", 0) or 0)
+                        eff_lim = max(1, sess_lim - sess_res) if sess_lim > 0 else self.tool_deps.max_tool_calls
+                        self.tool_calls_limit = eff_lim
+                        self._enqueue_nowait({
+                            "type": "session_budget",
+                            "tool_calls_used": self.tool_calls_used,
+                            "tool_calls_limit": eff_lim,
+                            "reasoning_calls_used": getattr(updated, "reasoning_calls_used", None),
+                            "reasoning_calls_limit": getattr(updated, "reasoning_calls_limit", None),
+                            "argon_calls_used": getattr(updated, "argon_calls_used", None),
+                            "argon_calls_limit": getattr(updated, "argon_calls_limit", None),
+                        })
+                        return True, None
+                    except Exception as exc:
+                        return False, _scrub_error(exc) or "Tool call quota exhausted."
+
+        if self.tool_calls_used >= self.tool_deps.max_tool_calls:
+            return False, f"Tool call budget exhausted ({self.tool_deps.max_tool_calls} max)."
+        self.tool_calls_used += 1
+        self._enqueue_nowait({
+            "type": "session_budget",
+            "tool_calls_used": self.tool_calls_used,
+            "tool_calls_limit": self.tool_deps.max_tool_calls,
+        })
+        return True, None
+
+    def _emit_investigation_update(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            return
+        if not (result.get("incident_id") and ("incident_status" in result or "incident_revision" in result or "verified_report_ref" in result)):
+            return
+        inc_id = str(result["incident_id"])
+        evt = {
+            "type": "investigation_updated",
+            "incident_id": inc_id,
+            "incident_status": result.get("incident_status"),
+            "incident_revision": result.get("incident_revision"),
+            "verified_report_ref": result.get("verified_report_ref"),
+            "culprit_files": result.get("culprit_files") or [],
+            "tool_calls_used": result.get("tool_calls_used", self.tool_calls_used),
+            "tool_calls_limit": result.get("tool_calls_limit", self.tool_calls_limit),
+            "summary": scrub_text(str(result.get("summary") or ""), max_chars=400)[0],
+            "read_only": bool(result.get("read_only")),
+        }
+        self._enqueue_nowait(evt)
+
+    async def _on_background_investigation_done(self, task: asyncio.Task[Any], call_id: str, inc_id: str) -> None:
+        self._background_tool_tasks.discard(task)
+        if self._closed or task.cancelled():
+            return
+        try:
+            res = task.result()
+        except Exception as exc:
+            self._enqueue_nowait({
+                "type": "tool_failed",
+                "tool_name": "investigate_incident",
+                "call_id": call_id,
+                "error": _scrub_error(exc),
+                "turn_generation": self.turn_generation,
+            })
+            return
+        scrubbed_result = scrub_payload(res)
+        self._emit_investigation_update(scrubbed_result)
+        self._enqueue_nowait({
+            "type": "tool_completed",
+            "tool_name": "investigate_incident",
+            "call_id": call_id,
+            "turn_generation": self.turn_generation,
+            "summary": scrub_text(str(scrubbed_result.get("summary") or "Investigation complete") if isinstance(scrubbed_result, dict) else "Investigation complete", max_chars=240)[0],
+            "result": scrubbed_result,
+        })
+        if self._live_session is not None and hasattr(self._live_session, "send_client_content"):
+            with contextlib.suppress(Exception):
+                from google.genai import types  # type: ignore[import]
+
+                summary_txt = scrub_text(
+                    f"[INVESTIGATION COMPLETED for {inc_id}] Status={scrubbed_result.get('incident_status')} "
+                    f"Culprits={scrubbed_result.get('culprit_files')}. Summary: {scrubbed_result.get('summary')}",
+                    max_chars=900,
+                )[0]
+                await self._live_session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=summary_txt)])],
+                    turn_complete=True,
+                )
 
     async def _run_tool_calls(self, calls: list[Any], started_gen: int) -> None:
         from google.genai import types  # type: ignore[import]
@@ -1505,8 +2060,9 @@ class GeminiLiveSessionBridge:
                 )
                 continue
 
-            if self.tool_calls_used >= self.tool_deps.max_tool_calls:
-                err_msg = f"Tool call budget exhausted ({self.tool_deps.max_tool_calls} max)."
+            allowed_budget, budget_err = self._consume_tool_budget()
+            if not allowed_budget:
+                err_msg = budget_err or f"Tool call budget exhausted ({self.tool_calls_limit} max)."
                 self._enqueue_nowait({
                     "type": "tool_failed",
                     "tool_name": name,
@@ -1523,21 +2079,65 @@ class GeminiLiveSessionBridge:
                 )
                 continue
 
-            self.tool_calls_used += 1
+            tool_t0 = time.monotonic()
             self._enqueue_nowait({
                 "type": "tool_started",
                 "tool_name": name,
                 "call_id": call_id,
+                "incident_id": str(args.get("incident_id") or self.incident_id or ""),
                 "turn_generation": started_gen,
             })
 
+            exec_task = asyncio.create_task(self._execute_single_tool(name, args))
             try:
                 result = await asyncio.wait_for(
-                    self._execute_single_tool(name, args),
+                    asyncio.shield(exec_task),
                     timeout=self.tool_deps.tool_timeout_seconds,
                 )
             except asyncio.CancelledError:
+                exec_task.cancel()
                 return
+            except asyncio.TimeoutError:
+                if name == "investigate_incident" and self.tool_deps.state_store is not None and not self._closed:
+                    eff_inc = str(args.get("incident_id") or self.incident_id or "")
+                    self._background_tool_tasks.add(exec_task)
+                    exec_task.add_done_callback(
+                        lambda t, cid=call_id, iid=eff_inc: asyncio.create_task(
+                            self._on_background_investigation_done(t, cid, iid)
+                        )
+                    )
+                    bg_payload = {
+                        "incident_id": eff_inc,
+                        "status": "investigating",
+                        "message": "Full specialist verification running; summary will arrive shortly.",
+                    }
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call_id,
+                            name=name,
+                            response=bg_payload,
+                        )
+                    )
+                    continue
+                exec_task.cancel()
+                if started_gen != self.turn_generation or self._closed:
+                    return
+                err_msg = f"Tool '{name}' timed out after {self.tool_deps.tool_timeout_seconds:.1f}s."
+                self._enqueue_nowait({
+                    "type": "tool_failed",
+                    "tool_name": name,
+                    "call_id": call_id,
+                    "error": err_msg,
+                    "turn_generation": started_gen,
+                })
+                responses.append(
+                    types.FunctionResponse(
+                        id=call_id,
+                        name=name,
+                        response={"error": err_msg},
+                    )
+                )
+                continue
             except Exception as exc:
                 if started_gen != self.turn_generation or self._closed:
                     return
@@ -1558,11 +2158,15 @@ class GeminiLiveSessionBridge:
                 )
                 continue
 
+            self.latencies_ms["last_tool_dispatch_ms"] = int((time.monotonic() - tool_t0) * 1000)
+
             # Drop stale tool output if turn_generation advanced while waiting
             if self._closed or started_gen != self.turn_generation:
                 return
 
             scrubbed_result = scrub_payload(result)
+            if name == "investigate_incident":
+                self._emit_investigation_update(scrubbed_result)
             if name == "propose_action" and isinstance(scrubbed_result, dict) and not scrubbed_result.get("error"):
                 self.set_pending_proposal(scrubbed_result)
 
@@ -1571,6 +2175,7 @@ class GeminiLiveSessionBridge:
                 "tool_name": name,
                 "call_id": call_id,
                 "turn_generation": started_gen,
+                "latency_ms": self.latencies_ms["last_tool_dispatch_ms"],
                 "summary": scrub_text(str(scrubbed_result.get("summary") or f"{name} completed") if isinstance(scrubbed_result, dict) else f"{name} completed", max_chars=240)[0],
                 "result": scrubbed_result,
             })
@@ -1604,6 +2209,10 @@ class GeminiLiveSessionBridge:
                 tenant_id=self.tenant_id,
                 incident_id=eff_incident,
                 question=question,
+                session_id=self.session_id,
+                actor_id=self.actor_id,
+                role=self.role,
+                language_hint=self.language_hint,
             )
 
         if name == "query_logs":
@@ -1653,7 +2262,12 @@ class GeminiLiveSessionBridge:
                     incident_id=eff_incident or None,
                 )
                 return await res if inspect.isawaitable(res) else res
-            return await _default_search_runbooks(query=query, incident_id=eff_incident or None)
+            return await _default_search_runbooks(
+                deps,
+                tenant_id=self.tenant_id,
+                query=query,
+                incident_id=eff_incident or None,
+            )
 
         if name == "propose_action":
             merged_args = dict(args)

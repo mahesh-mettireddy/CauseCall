@@ -168,37 +168,63 @@ def resolve_clock(clock_case: str, clock_override_utc: Optional[str] = None) -> 
     return dt_utc, dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), dt_ist.isoformat()
 
 
-def _compute_artifact_hashes(bundle: ArtifactBundle) -> tuple[str, str, dict[str, dict[str, Any]]]:
-    """Compute deterministic 40-char runtime_sha, 64-char digest, and source metadata."""
+def _compute_effective_artifact_hashes(
+    artifact_id: str,
+    staged_modules: Optional[list[str]] = None,
+) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Compute deterministic 40-char runtime_sha, 64-char digest, and effective source metadata."""
+    bundle = _ARTIFACTS[artifact_id]
+    bad_bundle = _ARTIFACTS["bad"]
+    partial_stage = bool(
+        artifact_id == "fixed" and staged_modules is not None and len(staged_modules) > 0
+    )
+    allowed_fixed = set(staged_modules or []) if partial_stage else set()
+
     hasher = hashlib.sha256()
     files_meta: dict[str, dict[str, Any]] = {}
     for py_file in sorted(bundle.directory.glob("*.py"), key=lambda p: p.name):
         if py_file.name == "__init__.py":
             continue
-        raw_text = py_file.read_text(encoding="utf-8")
+        effective_bundle = (
+            bad_bundle if (partial_stage and py_file.name not in allowed_fixed) else bundle
+        )
+        source_file = effective_bundle.directory / py_file.name
+        if not source_file.exists():
+            effective_bundle = bundle
+            source_file = py_file
+        raw_text = source_file.read_text(encoding="utf-8")
         normalized = raw_text.replace("\r\n", "\n")
         file_sha = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-        logical_path = _LOGICAL_FILE_MAP.get(py_file.name, f"artifacts/{bundle.artifact_id}/{py_file.name}")
+        logical_path = _LOGICAL_FILE_MAP.get(
+            py_file.name, f"artifacts/{effective_bundle.artifact_id}/{py_file.name}"
+        )
         hasher.update(logical_path.encode("utf-8"))
         hasher.update(b"\n")
         hasher.update(normalized.encode("utf-8"))
         hasher.update(b"\n")
         files_meta[logical_path] = {
             "logical_path": logical_path,
-            "artifact_path": f"artifacts/{bundle.artifact_id}/{py_file.name}",
+            "artifact_path": f"artifacts/{effective_bundle.artifact_id}/{py_file.name}",
+            "effective_artifact": effective_bundle.artifact_id,
             "sha256": file_sha,
             "lines": len(normalized.splitlines()),
             "content": normalized,
         }
 
     artifact_digest = hasher.hexdigest()
+    all_modules_fixed = not partial_stage or allowed_fixed.issuperset(set(_LOGICAL_FILE_MAP.keys()))
     env_override_key = f"SANDBOX_{bundle.artifact_id.upper()}_SHA"
     env_sha = os.environ.get(env_override_key, "").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{40}", env_sha):
+    if all_modules_fixed and re.fullmatch(r"[0-9a-fA-F]{40}", env_sha):
         runtime_sha = env_sha.lower()
     else:
         runtime_sha = artifact_digest[:40]
     return runtime_sha, artifact_digest, files_meta
+
+
+def _compute_artifact_hashes(bundle: ArtifactBundle) -> tuple[str, str, dict[str, dict[str, Any]]]:
+    """Compute deterministic 40-char runtime_sha, 64-char digest, and source metadata."""
+    return _compute_effective_artifact_hashes(bundle.artifact_id, None)
 
 
 def _state_scope(tenant_id: Optional[str]) -> str:
@@ -269,10 +295,23 @@ def get_revision_info(
     target_id = (artifact_id or active_id).strip().lower()
     if target_id not in _ARTIFACTS:
         raise ValueError(f"Unknown artifact_id '{artifact_id}'; expected 'bad' or 'fixed'")
-    bundle = _ARTIFACTS[target_id]
-    runtime_sha, artifact_digest, files_meta = _compute_artifact_hashes(bundle)
     staged_op_id = get_last_staged_operation_id(db_path=db_path, tenant_id=tenant_id)
     staged_mods = get_staged_modules(db_path=db_path, tenant_id=tenant_id)
+    effective_staged = staged_mods if (target_id == "fixed" and active_id == "fixed") else None
+    runtime_sha, artifact_digest, files_meta = _compute_effective_artifact_hashes(target_id, effective_staged)
+    policy_summary = dict(_POLICY_SUMMARIES[target_id])
+    if effective_staged:
+        mod_policy_key = {
+            "cutoff.py": "cutoff",
+            "daily_limit.py": "daily_limit",
+            "calculator.py": "fees",
+            "idempotency.py": "idempotency",
+            "sms.py": "sms",
+        }
+        staged_set = set(effective_staged)
+        for mod_name, policy_k in mod_policy_key.items():
+            if mod_name not in staged_set:
+                policy_summary[policy_k] = _POLICY_SUMMARIES["bad"][policy_k]
     return {
         "artifact_id": target_id,
         "active_artifact_id": active_id,
@@ -286,7 +325,7 @@ def get_revision_info(
         "version": settings.version,
         "timezone_support": "Asia/Kolkata",
         "files": files_meta,
-        "policy_summary": _POLICY_SUMMARIES[target_id],
+        "policy_summary": policy_summary,
         "attested_at": _utc_now_iso(),
     }
 
@@ -827,7 +866,7 @@ def execute_sandbox_transaction(
             return getattr(bad_bundle, attr)
         return getattr(bundle, attr)
 
-    runtime_sha, _, _ = _compute_artifact_hashes(bundle)
+    runtime_sha, _, _ = _compute_effective_artifact_hashes(artifact_id, staged_mods)
     clock_dt, clock_utc_iso, clock_ist_iso = resolve_clock(req.clock_case, req.clock_override_utc)
 
     transfer_id = f"TXN-SBX-{uuid.uuid4().hex[:8].upper()}"

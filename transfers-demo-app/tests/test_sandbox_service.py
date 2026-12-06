@@ -14,6 +14,7 @@ _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 if str(_SERVICE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVICE_ROOT))
 
+from app import sandbox_store  # noqa: E402
 from app.main import app  # noqa: E402
 from artifacts.bad import calculator as bad_calc, idempotency as bad_idem, sms as bad_sms  # noqa: E402
 from artifacts.fixed import calculator as fixed_calc, idempotency as fixed_idem, sms as fixed_sms  # noqa: E402
@@ -518,3 +519,43 @@ def test_execute_and_regression_preserve_firestore_backend_when_db_path_none(
     assert reg.after_outcome["ok"] is True
     assert reg.same_input_verified is True
     assert reg.passed is True
+
+
+def test_partial_staged_modules_attenuation_and_runtime_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "partial.db"
+    logs_path = tmp_path / "partial_logs.jsonl"
+    monkeypatch.setenv("SANDBOX_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("SANDBOX_LOGS_PATH", str(logs_path))
+    monkeypatch.setenv("SANDBOX_DEFAULT_ARTIFACT", "bad")
+    monkeypatch.setenv("SANDBOX_FIXED_SHA", "a" * 40)
+
+    rev_bad = sandbox_store.get_revision_info("bad", tenant_id="t-partial", db_path=db_path)
+    sandbox_store.stage_artifact_in_store(
+        "fixed",
+        "op-partial-1",
+        staged_modules=["daily_limit.py"],
+        tenant_id="t-partial",
+        db_path=db_path,
+    )
+    rev_partial = sandbox_store.get_revision_info("fixed", tenant_id="t-partial", db_path=db_path)
+    assert rev_partial["staged_modules"] == ["daily_limit.py"]
+    assert rev_partial["runtime_sha"] != rev_bad["runtime_sha"]
+    assert rev_partial["runtime_sha"] != ("a" * 40)
+    assert rev_partial["artifact_digest"] != rev_bad["artifact_digest"]
+    assert rev_partial["files"]["app/limits/daily_limit.py"]["effective_artifact"] == "fixed"
+    assert rev_partial["files"]["app/transfers/cutoff.py"]["effective_artifact"] == "bad"
+
+    # Full stage restores all modules to fixed
+    sandbox_store.stage_artifact_in_store(
+        "fixed",
+        "op-full-1",
+        staged_modules=[],
+        tenant_id="t-partial",
+        db_path=db_path,
+    )
+    rev_full = sandbox_store.get_revision_info("fixed", tenant_id="t-partial", db_path=db_path)
+    assert rev_full["runtime_sha"] != rev_partial["runtime_sha"]
+    assert rev_full["files"]["app/transfers/cutoff.py"]["effective_artifact"] == "fixed"

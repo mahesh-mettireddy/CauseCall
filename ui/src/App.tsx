@@ -390,7 +390,7 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--cc-canvas)] text-[var(--cc-text)] overflow-x-clip">
+    <div className="h-[100dvh] flex flex-col bg-[var(--cc-canvas)] text-[var(--cc-text)] overflow-hidden">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--cc-accent)] focus:text-white focus:font-semibold"
@@ -519,7 +519,7 @@ export default function App() {
       )}
 
       {/* Main Three-View Body */}
-      <main id="main-content" className="flex-1 flex flex-col min-h-0">
+      <main id="main-content" className="flex-1 flex flex-col min-h-0 overflow-hidden">
         {activeView === 'workspace' && (
           <WorkspaceScreen
             session={session}
@@ -545,23 +545,27 @@ export default function App() {
         )}
 
         {activeView === 'incidents' && (
-          <IncidentsScreen
-            session={session}
-            sharedIncidents={incidents}
-            sharedLoading={incidentsLoading}
-            onRefreshIncidents={refreshIncidents}
-            onOpenIncident={openIncidentInWorkspace}
-            onNavigateSandbox={() => setActiveView('sandbox')}
-          />
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <IncidentsScreen
+              session={session}
+              sharedIncidents={incidents}
+              sharedLoading={incidentsLoading}
+              onRefreshIncidents={refreshIncidents}
+              onOpenIncident={openIncidentInWorkspace}
+              onNavigateSandbox={() => setActiveView('sandbox')}
+            />
+          </div>
         )}
 
         {activeView === 'sandbox' && (
-          <SandboxScreen
-            session={session}
-            onIncidentsChanged={refreshIncidents}
-            onInvestigateIncident={openIncidentInWorkspace}
-            onOpenSessionModal={() => setIsSessionModalOpen(true)}
-          />
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <SandboxScreen
+              session={session}
+              onIncidentsChanged={refreshIncidents}
+              onInvestigateIncident={openIncidentInWorkspace}
+              onOpenSessionModal={() => setIsSessionModalOpen(true)}
+            />
+          </div>
         )}
       </main>
 

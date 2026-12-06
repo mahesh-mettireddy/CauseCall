@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -75,6 +77,26 @@ _ALLOWLISTED_LIVE_FILES: dict[str, str] = {
     "app/fees/calculator.py": "Fee Calculator (Float vs Decimal Rounding)",
     "app/notifications/sms.py": "SMS Notification Dispatcher (Retry Loop)",
 }
+
+_ACTIVE_TENANT_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "causecall_live_adapter_tenant_id",
+    default=None,
+)
+
+
+def get_active_live_tenant_id() -> Optional[str]:
+    val = _ACTIVE_TENANT_ID.get()
+    return str(val).strip() if val and str(val).strip() else None
+
+
+@contextlib.contextmanager
+def use_live_tenant_id(tenant_id: Optional[str]):
+    clean = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() else None
+    token = _ACTIVE_TENANT_ID.set(clean)
+    try:
+        yield
+    finally:
+        _ACTIVE_TENANT_ID.reset(token)
 
 
 def _is_baseline_commit(sha: str) -> bool:
@@ -552,7 +574,8 @@ class LiveGitCodeAdapter(FixtureCodeAdapter):
         client = _build_sandbox_client()
         if client is None:
             return None
-        rev = _run_sandbox_call(lambda: client.get_revision(artifact_id))
+        tid = get_active_live_tenant_id()
+        rev = _run_sandbox_call(lambda: client.get_revision(artifact_id, tenant_id=tid))
         if isinstance(rev, dict) and rev.get("runtime_sha"):
             self._sandbox_revision_cache[str(rev["runtime_sha"])] = rev
             return rev
@@ -835,7 +858,8 @@ class LiveGitHistoryAdapter(FixtureHistoryAdapter):
 
         client = _build_sandbox_client()
         if client is not None:
-            rev = _run_sandbox_call(lambda: client.get_revision(None))
+            tid = get_active_live_tenant_id()
+            rev = _run_sandbox_call(lambda: client.get_revision(None, tenant_id=tid))
             if isinstance(rev, dict) and rev.get("runtime_sha"):
                 sha = str(rev["runtime_sha"])
                 active_id = str(rev.get("active_artifact_id") or rev.get("artifact_id") or "bad")
@@ -897,7 +921,8 @@ class LiveLogAdapter(FixtureLogAdapter):
         http_logs: list[dict[str, Any]] = []
         client = _build_sandbox_client()
         if client is not None:
-            fetched = _run_sandbox_call(lambda: client.query_logs(trace_id=trace_id, limit=limit))
+            tid = get_active_live_tenant_id()
+            fetched = _run_sandbox_call(lambda: client.query_logs(trace_id=trace_id, tenant_id=tid, limit=limit))
             if isinstance(fetched, list):
                 http_logs = fetched
 
@@ -992,7 +1017,8 @@ class LiveRecordAdapter(FixtureRecordAdapter):
         if not re.fullmatch(r"S\d{2}", scenario_id or ""):
             client = _build_sandbox_client()
             if client is not None:
-                remote = _run_sandbox_call(lambda: client.get_transaction(transfer_id))
+                tid = get_active_live_tenant_id()
+                remote = _run_sandbox_call(lambda: client.get_transaction(transfer_id, tenant_id=tid))
                 if isinstance(remote, dict) and remote.get("transfer_id"):
                     return {
                         **remote,

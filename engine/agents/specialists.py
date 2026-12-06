@@ -326,7 +326,7 @@ class LogsAgent:
         import re as _re
         counter: list[int] = [0]
         cards: list[EvidenceCard] = []
-        scenario_id = ticket.scenario_id or "S01"
+        scenario_id = ticket.scenario_id or "CUSTOM"
         entities = plan.extracted_entities
 
         await _emit(queue, _make_event(seq, "tool_started", {
@@ -658,7 +658,7 @@ class RecordAgent:
     ) -> list[EvidenceCard]:
         counter: list[int] = [0]
         cards: list[EvidenceCard] = []
-        scenario_id = ticket.scenario_id or "S01"
+        scenario_id = ticket.scenario_id or "CUSTOM"
         txn_ids = plan.extracted_entities.get("transaction_ids", [])
 
         # Also look for TXN IDs in ticket text + human_context
@@ -666,7 +666,10 @@ class RecordAgent:
         combined_text = ticket.masked_text or ticket.text
         if ticket.human_context and ticket.human_context.message:
             combined_text = f"{combined_text}\n{ticket.human_context.message}"
-        text_txns = re.findall(r"TXN-[A-Z0-9]+", combined_text, re.IGNORECASE)
+        text_txns = [
+            t.rstrip("-")
+            for t in re.findall(r"TXN-[A-Z0-9-]+", combined_text, re.IGNORECASE)
+        ]
         all_txn_ids = list(dict.fromkeys(txn_ids + text_txns))
 
         if not all_txn_ids:
