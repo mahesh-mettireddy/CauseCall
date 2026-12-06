@@ -99,10 +99,30 @@ export const ProofModal: React.FC<ProofModalProps> = ({ card, onClose }) => {
           </div>
 
           {(isVerified || isDropped || card.verification?.reason || card.verification?.evidence_level || card.verification?.provenance_key) && (
-            <div className={`p-3 rounded-lg border ${isVerified ? 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)] text-[var(--cc-text)]' : 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)] text-[var(--cc-text)]'}`}>
+            <div
+              className={`p-3 rounded-lg border ${
+                isVerified
+                  ? 'bg-[var(--cc-success-soft)] border-[var(--cc-success-border)] text-[var(--cc-text)]'
+                  : isDropped
+                    ? 'bg-[var(--cc-danger-soft)] border-[var(--cc-danger-border)] text-[var(--cc-text)]'
+                    : 'bg-[var(--cc-surface-alt)] border-[var(--cc-border)] text-[var(--cc-text)]'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                <span className={`font-semibold text-xs uppercase tracking-wide ${isVerified ? 'text-[var(--cc-success-fg)]' : 'text-[var(--cc-danger-fg)]'}`}>
-                  {isVerified ? 'Verifier Assertion & Evidentiary Tier' : 'Drop Reason'}
+                <span
+                  className={`font-semibold text-xs uppercase tracking-wide ${
+                    isVerified
+                      ? 'text-[var(--cc-success-fg)]'
+                      : isDropped
+                        ? 'text-[var(--cc-danger-fg)]'
+                        : 'text-[var(--cc-text-secondary)]'
+                  }`}
+                >
+                  {isVerified
+                    ? 'Verifier Assertion & Evidentiary Tier'
+                    : isDropped
+                      ? 'Drop Reason'
+                      : 'Verification Metadata'}
                 </span>
                 {card.verification?.evidence_level && (
                   <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-[var(--cc-surface)] text-[var(--cc-accent-fg)] border border-[var(--cc-border)]">
@@ -173,8 +193,16 @@ export const ProofModal: React.FC<ProofModalProps> = ({ card, onClose }) => {
                 <img
                   src={card.pointer?.image_url || `/api/bundles/S06/attachments/${card.pointer?.filename || 'screenshot.png'}`}
                   alt="Attached incident evidence preview"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                    const fallback = e.currentTarget.nextElementSibling as HTMLElement | null;
+                    if (fallback) fallback.style.display = 'block';
+                  }}
                   className="w-full max-h-64 object-contain rounded border border-[var(--cc-border)]"
                 />
+                <div style={{ display: 'none' }} className="text-xs text-[var(--cc-text-muted)] py-4 text-center">
+                  Preview image unavailable for {String(card.pointer?.filename || 'attachment')}.
+                </div>
               </div>
             </div>
           )}

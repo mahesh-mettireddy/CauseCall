@@ -497,13 +497,54 @@ async def get_incident_route(request: Request, incident_id: str) -> dict[str, An
     inc = store.get_incident(session.tenant_id, incident_id)
     if inc is None:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    events = [e.model_dump(mode="json") for e in store.list_events(session.tenant_id, incident_id)]
+    report_payload: Optional[dict[str, Any]] = None
+    if inc.verified_report_ref or inc.trust_score is not None:
+        ev_evt = next((e for e in reversed(events) if e.get("type") == "evidence_verified"), None)
+        rep_evt = next((e for e in reversed(events) if e.get("type") == "report_ready"), None)
+        score = float(
+            (rep_evt or {}).get("payload", {}).get("trust_score")
+            or (ev_evt or {}).get("payload", {}).get("trust_score")
+            or inc.trust_score
+            or 0.0
+        )
+        band = "HIGH" if score >= 0.7 else ("MEDIUM" if score >= 0.4 else "LOW")
+        pol = (
+            (rep_evt or {}).get("payload", {}).get("policy_action")
+            or (inc.policy_action.value if inc.policy_action else None)
+            or ("CONCLUDE" if score >= 0.7 else "ABSTAIN")
+        )
+        ver_cnt = int((ev_evt or {}).get("payload", {}).get("verified_count") or 0)
+        drop_cnt = int((ev_evt or {}).get("payload", {}).get("dropped_count") or 0)
+        report_payload = {
+            "investigation_id": inc.verified_report_ref or (rep_evt or {}).get("payload", {}).get("investigation_id") or "",
+            "summary": (rep_evt or {}).get("payload", {}).get("summary") or inc.description,
+            "trust": {
+                "score": score,
+                "band": band,
+                "policy_action": pol,
+                "components": {
+                    "claim_support": min(1.0, score),
+                    "source_integrity": 1.0 if ver_cnt > 0 and drop_cnt == 0 else (0.75 if ver_cnt > 0 else 0.3),
+                    "consistency": 1.0 if score >= 0.65 else 0.5,
+                    "timeliness": 0.9 if ver_cnt > 0 else 0.5,
+                    "human_grounding": 1.0 if inc.culprit_files else 0.5,
+                },
+                "rationale": (
+                    f"Trust {score:.2f} ({band}) across {ver_cnt} verified proof cards"
+                    if ver_cnt
+                    else f"Trust score {score:.2f} ({band})"
+                ),
+            },
+        }
     return {
         "incident": inc.model_dump(mode="json"),
-        "events": [e.model_dump(mode="json") for e in store.list_events(session.tenant_id, incident_id)],
+        "events": events,
         "artifacts": [a.model_dump(mode="json") for a in store.list_artifacts(session.tenant_id, incident_id)],
         "proposals": [p.model_dump(mode="json") for p in store.list_proposals(session.tenant_id, incident_id)],
         "operations": [o.model_dump(mode="json") for o in store.list_operations(session.tenant_id, incident_id)],
         "verifications": [v.model_dump(mode="json") for v in store.list_verifications(session.tenant_id, incident_id)],
+        "report": report_payload,
     }
 
 

@@ -90,7 +90,13 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [resetModalOpen]);
 
-  const isGuest = session?.role !== 'reviewer' && session?.role !== 'visitor';
+  const isGuest = session !== null && session.role === 'guest_readonly';
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleExecute = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,26 +104,45 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
       setError('Guest read-only sessions cannot execute sandbox transfers. Start a Visitor or Reviewer session.');
       return;
     }
+    if (!Number.isFinite(amountMinor) || amountMinor < 1) {
+      setError('Enter a valid positive transfer amount in minor units.');
+      return;
+    }
+    if (clockCase === 'custom') {
+      const trimmedClock = clockOverrideUtc.trim();
+      if (!trimmedClock || Number.isNaN(Date.parse(trimmedClock))) {
+        setError('Enter a valid ISO-8601 UTC timestamp for the custom clock override.');
+        return;
+      }
+    }
     setExecuting(true);
     setError(null);
     setResetNotice(null);
-    abortRef.current = new AbortController();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
       const req: SandboxTransferRequest = {
-        amount_minor: Math.max(1, Math.round(amountMinor)),
+        amount_minor: Math.round(amountMinor),
         transfer_type: transferType,
         tier,
         clock_case: clockCase,
         clock_override_utc: clockCase === 'custom' ? clockOverrideUtc.trim() || undefined : undefined,
         idempotency_key: idempotencyKey.trim() || undefined,
       };
-      const tx = await executeSandboxTransaction(req, abortRef.current.signal);
+      const tx = await executeSandboxTransaction(req, ctrl.signal);
       setResult(tx);
       await loadRevision();
       await onIncidentsChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sandbox request failed');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setError('Sandbox transfer cancelled by operator.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Sandbox request failed');
+      }
     } finally {
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+      }
       setExecuting(false);
     }
   };
@@ -290,40 +315,11 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
             <FlaskConical className="w-4 h-4 text-[var(--cc-accent-fg)]" aria-hidden="true" />
             <span>Synthetic Transfer Parameters</span>
           </h2>
-          <div className="flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setAmountMinor(4500000);
-                setTransferType('same_day');
-                setTier('standard');
-                setClockCase('early_morning_ist');
-              }}
-              className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
-                activePreset === 'A'
-                  ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)] text-[var(--cc-accent-fg)] font-semibold'
-                  : 'bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border-[var(--cc-border)] text-[var(--cc-text-secondary)]'
-              }`}
-            >
-              Scenario A: ₹45,000 @ 00:30 IST
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAmountMinor(10000000);
-                setTransferType('same_day');
-                setTier('standard');
-                setClockCase('midday_ist');
-              }}
-              className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-mono transition-colors ${
-                activePreset === 'B'
-                  ? 'bg-[var(--cc-accent-soft)] border-[var(--cc-accent)] text-[var(--cc-accent-fg)] font-semibold'
-                  : 'bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border-[var(--cc-border)] text-[var(--cc-text-secondary)]'
-              }`}
-            >
-              Scenario B: ₹1,00,000 @ 12:00 IST
-            </button>
-          </div>
+          {activePreset && (
+            <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-md bg-[var(--cc-accent-soft)] border border-[var(--cc-accent-border)] text-[var(--cc-accent-fg)] font-semibold">
+              Preset: Scenario {activePreset}
+            </span>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -414,8 +410,10 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               />
               <button
                 type="button"
+                disabled={executing || isGuest}
+                aria-label="Generate new idempotency key"
                 onClick={() => setIdempotencyKey(`idem-${Date.now().toString(36)}`)}
-                className="min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)] font-medium"
+                className="min-h-[42px] px-3 py-2 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)] font-medium disabled:opacity-40"
               >
                 New
               </button>
@@ -423,7 +421,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
           </div>
 
           {clockCase === 'custom' && (
-            <div className="sm:col-span-3">
+            <div className="sm:col-span-2 lg:col-span-3">
               <label htmlFor="sb-clock-override" className="block text-xs font-medium text-[var(--cc-text-secondary)] mb-1">
                 Custom Clock Override (ISO-8601 UTC)
               </label>
@@ -549,7 +547,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
               <div className="font-mono font-semibold text-[var(--cc-danger-fg)]">
                 {result.error_code || 'EXECUTION_ERROR'}: {result.error_message}
               </div>
-              {(result.culprit_file || result.log_ids.length > 0) && (
+              {(result.culprit_file || (result.log_ids?.length ?? 0) > 0) && (
                 <div className="font-mono text-[var(--cc-text-secondary)] flex flex-wrap gap-4">
                   {result.culprit_file && (
                     <span>
@@ -557,7 +555,7 @@ export const SandboxScreen: React.FC<SandboxScreenProps> = ({
                       {result.culprit_line ? `:${result.culprit_line}` : ''}
                     </span>
                   )}
-                  {result.log_ids.length > 0 && <span>Logs: {result.log_ids.join(', ')}</span>}
+                  {(result.log_ids?.length ?? 0) > 0 && <span>Logs: {result.log_ids!.join(', ')}</span>}
                 </div>
               )}
             </div>

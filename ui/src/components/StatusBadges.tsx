@@ -124,8 +124,11 @@ export const IncidentStatusBadge: React.FC<{ status: IncidentStatus | string }> 
 };
 
 export const VerificationBadge: React.FC<{ level?: string | null }> = ({ level }) => {
-  const norm = (level || 'abstain').toLowerCase();
-  if (norm.includes('verified') || norm === 'conclude' || norm === 'cause_reproduced') {
+  const norm = (level || 'unverified').toLowerCase();
+  if (
+    !norm.includes('unverified') &&
+    (norm.includes('verified') || norm === 'conclude' || norm === 'cause_reproduced')
+  ) {
     return (
       <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border border-[var(--cc-success-border)]">
         <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -141,10 +144,11 @@ export const VerificationBadge: React.FC<{ level?: string | null }> = ({ level }
       </span>
     );
   }
+  const fallbackLabel = norm.includes('unverified') || norm === 'pending' ? 'Unverified' : 'Abstain';
   return (
     <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md bg-[var(--cc-danger-soft)] text-[var(--cc-danger-fg)] border border-[var(--cc-danger-border)]">
       <ShieldAlert className="w-3 h-3 shrink-0" aria-hidden="true" />
-      <span>Abstain</span>
+      <span>{fallbackLabel}</span>
     </span>
   );
 };

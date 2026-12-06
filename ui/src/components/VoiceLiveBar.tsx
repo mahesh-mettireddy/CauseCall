@@ -49,6 +49,7 @@ export interface VoiceLiveBarProps {
   onInvestigationUpdated?: (evt: Record<string, any>) => void;
   onFallbackToText?: (correctedText: string) => void;
   onMicDenied?: () => void;
+  onAuthRequired?: () => void;
 }
 
 const VOICE_LANG_STORAGE_KEY = 'causecall_voice_lang';
@@ -107,6 +108,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   onInvestigationUpdated,
   onFallbackToText,
   onMicDenied,
+  onAuthRequired,
 }) => {
   const [voiceState, setVoiceState] = useState<VoiceState>(
     voiceStatusInfo && !voiceStatusInfo.native_live_configured ? 'unavailable' : 'ready'
@@ -174,6 +176,12 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const wsConnectStartRef = useRef<number | null>(null);
   const firstAudioRecordedRef = useRef(false);
   const lastSyncedIncidentRef = useRef<string | null | undefined>(incidentId);
+  const onVoiceStateChangeRef = useRef(onVoiceStateChange);
+  const connectVoiceRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    onVoiceStateChangeRef.current = onVoiceStateChange;
+  }, [onVoiceStateChange]);
 
   useEffect(() => {
     if (lastSyncedIncidentRef.current === incidentId) return;
@@ -217,9 +225,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   useEffect(() => {
     voiceStateRef.current = voiceState;
-    onVoiceStateChange?.(voiceState, nativeLive);
+    onVoiceStateChangeRef.current?.(voiceState, nativeLive);
     setLiveStatusAnnouncement(`Voice status: ${displayStatus}`);
-  }, [voiceState, nativeLive, displayStatus, onVoiceStateChange]);
+  }, [voiceState, nativeLive, displayStatus]);
 
   useEffect(() => {
     if (voiceStatusInfo && !voiceStatusInfo.native_live_configured && voiceState === 'ready') {
@@ -415,6 +423,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           // Fall back to ScriptProcessorNode below
         }
       }
+      if (connGenRef.current !== gen || ctx.state === 'closed') {
+        return;
+      }
 
       const proc = ctx.createScriptProcessor(2048, 1, 1);
       proc.onaudioprocess = (e) => {
@@ -559,8 +570,17 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           setInterrupted(false);
           setNativeLive(Boolean(msg.native_live));
           setVoiceState((msg.state as VoiceState) || (msg.native_live ? 'listening' : 'unavailable'));
+        } else if (t === 'session_recovered') {
+          sessionReadyRef.current = true;
+          reconnectCountRef.current = 0;
+          setStatusReason(null);
+          setInterrupted(false);
+          setNativeLive(Boolean(msg.native_live));
+          setVoiceState((msg.state as VoiceState) || 'listening');
         } else if (t === 'fallback_notice') {
           sessionReadyRef.current = false;
+          manualStopRef.current = true;
+          voiceStateRef.current = 'unavailable';
           setNativeLive(false);
           setVoiceState('unavailable');
           setStatusReason(String(msg.reason || 'Native Gemini Live unavailable.'));
@@ -677,6 +697,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         manualStopRef.current = true;
         setStatusReason(CLOSE_REASON_MESSAGES[reasonCode] || `Voice closed (${reasonCode}).`);
         setVoiceState(reasonCode === 'quota_exceeded' ? 'quota_exhausted' : 'error');
+        if (reasonCode === 'auth_required' || reasonCode === 'session_expired') {
+          onAuthRequired?.();
+        }
         return;
       }
       if (manualStopRef.current || voiceStateRef.current === 'unavailable' || voiceStateRef.current === 'quota_exhausted') {
@@ -688,7 +711,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         reconnectTimerRef.current = window.setTimeout(() => {
           reconnectTimerRef.current = null;
           if (!manualStopRef.current && connGenRef.current === gen) {
-            connectVoice();
+            void connectVoiceRef.current();
           }
         }, 1200);
       } else {
@@ -708,6 +731,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     incidentId,
     markInterrupted,
     onAssistantTranscriptFinal,
+    onAuthRequired,
     onConfirmationFeedback,
     onInvestigationUpdated,
     onMicDenied,
@@ -721,6 +745,10 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     stopAudioCapture,
     stopPlaybackImmediately,
   ]);
+
+  useEffect(() => {
+    connectVoiceRef.current = connectVoice;
+  }, [connectVoice]);
 
   const sendConfirmTranscript = () => {
     if (!editableCaption.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -811,7 +839,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                   reconnectCountRef.current = 0;
                   connectVoice();
                 }}
-                disabled={!canUseVoice || voiceState === 'quota_exhausted'}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'}
                 className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
               >
                 <Mic className="w-3.5 h-3.5" aria-hidden="true" />
@@ -881,7 +909,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
               rmsLevel={rmsLevel}
               muted={muted}
               size="sm"
-              disabled={!isActive && !canUseVoice}
+              disabled={(!isActive && (!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'))}
               onClick={() => (isActive ? stopSession('stopped') : connectVoice())}
               ariaLabel={isActive ? 'Stop voice session' : 'Start voice session'}
             />
@@ -900,7 +928,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
                   reconnectCountRef.current = 0;
                   connectVoice();
                 }}
-                disabled={!canUseVoice || voiceState === 'quota_exhausted'}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'}
                 className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
               >
                 <Mic className="w-3.5 h-3.5" aria-hidden="true" />
@@ -984,7 +1012,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         </div>
       )}
 
-      {(variant === 'hero' ? userCaption || assistantCaption : Boolean(editableCaption && (pendingProposal || !nativeLive))) && (
+      {(variant === 'hero' ? Boolean(userCaption || assistantCaption || editableCaption) : Boolean(editableCaption && !nativeLive && onFallbackToText)) && (
         <div className="w-full space-y-2 text-xs bg-[var(--cc-surface)] p-2.5 rounded-xl border border-[var(--cc-border)]">
           {variant === 'hero' && userCaption && (
             <div>
@@ -998,7 +1026,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
               <span className="text-[var(--cc-text)]">{assistantCaption}</span>
             </div>
           )}
-          {editableCaption && (pendingProposal || variant === 'hero' || !nativeLive) && (
+          {editableCaption && (variant === 'hero' || !nativeLive) && (
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor={`voice-caption-correct-${variant}`} className="text-[11px] text-[var(--cc-text-muted)]">
                 Transcript:

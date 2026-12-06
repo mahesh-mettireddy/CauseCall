@@ -28,12 +28,15 @@ import {
   exportIncidentReport,
   getIncidentDetail,
   pauseIncident,
+  reconcileOperation,
   resumeIncident,
   SessionLifecycleState,
   stopIncident,
   submitIncidentTurn,
+  submitProposalDecision,
   subscribeIncidentEvents,
   uploadIngestFile,
+  verifyIncidentClose,
   VoiceLiveStatusInfo,
 } from '../api';
 import { ArtifactCard } from '../components/ArtifactCatalogue';
@@ -353,6 +356,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     transcript: string;
   } | null>(null);
   const [handoverCopied, setHandoverCopied] = useState(false);
+  const [draftingProposal, setDraftingProposal] = useState(false);
+  const [dockActionBusy, setDockActionBusy] = useState(false);
+  const [dockActionError, setDockActionError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [languageHint, setLanguageHint] = useState(() => {
     try {
       return window.sessionStorage.getItem('causecall_voice_lang') || '';
@@ -370,9 +377,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   }, []);
 
   const turnAbortRef = useRef<AbortController | null>(null);
+  const supersededAbortRef = useRef(false);
   const userStoppedRef = useRef(false);
   const latestIncidentRevRef = useRef<{ id: string; rev: number }>({ id: '', rev: 0 });
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const approvalSectionRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const [hasNewBelow, setHasNewBelow] = useState(false);
   const [activeVoiceTool, setActiveVoiceTool] = useState<{
@@ -441,7 +450,21 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       const seenKeys = new Set<string>();
 
       for (const evt of detail.events || []) {
-        if (evt.type === 'transcript_final' && evt.payload?.text) {
+        if (evt.type === 'turn_started' && evt.payload?.message) {
+          const text = String(evt.payload.message).trim();
+          const turnKey = `user:${String(evt.payload.turn_id || evt.event_id)}`;
+          if (text && !seenKeys.has(turnKey)) {
+            seenKeys.add(turnKey);
+            rebuiltThread.push({
+              id: `turn-user-${evt.event_id}`,
+              role: 'user',
+              text,
+              ts: evt.ts,
+              turnId: evt.payload.turn_id ? String(evt.payload.turn_id) : undefined,
+              modality: evt.payload.modality === 'voice' ? 'voice' : 'text',
+            });
+          }
+        } else if (evt.type === 'transcript_final' && evt.payload?.text) {
           const role = evt.payload.role === 'user' ? 'user' : 'assistant';
           const text = String(evt.payload.text);
           const uttId = evt.payload.utterance_id ? String(evt.payload.utterance_id) : undefined;
@@ -482,17 +505,16 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       if (latestIndep) setIndependentVerification(latestIndep);
       if (latestRoute) setRoutingDecision(latestRoute);
       setThread((prev) => {
-        const unpersistedVoice = prev.filter((entry) => {
-          if (entry.modality !== 'voice') return false;
+        const unpersisted = prev.filter((entry) => {
           if (entry.utteranceId && seenKeys.has(`utt:${entry.utteranceId}`)) return false;
           if (entry.turnId && seenKeys.has(`${entry.role}:${entry.turnId}`)) return false;
           return !rebuiltThread.some(
             (r) =>
               (entry.utteranceId && r.utteranceId === entry.utteranceId) ||
-              (r.role === entry.role && r.text === entry.text)
+              (r.role === entry.role && r.text.trim() === entry.text.trim())
           );
         });
-        return [...rebuiltThread, ...unpersistedVoice];
+        return [...rebuiltThread, ...unpersisted];
       });
       if (detail.incident.verified_report_ref || (detail.artifacts || []).length > 0) {
         setSteeringMode((prev) => (prev === 'redirect' ? 'redirect' : 'ask'));
@@ -528,7 +550,33 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setThread([]);
       setSteeringMode('guide');
       setPaused(false);
+      setVoiceFeedback(null);
+      setTurnError(null);
+      setDockActionError(null);
+      setSelectedContextArtifactId('');
+      setActiveVoiceTool(null);
       return;
+    }
+    if (latestIncidentRevRef.current.id !== selectedIncidentId) {
+      latestIncidentRevRef.current = { id: selectedIncidentId, rev: 0 };
+      setIncident(null);
+      setArtifacts([]);
+      setEvents([]);
+      setProposals([]);
+      setOperations([]);
+      setVerifications([]);
+      setRawEvidence([]);
+      setReportTrust(undefined);
+      setRoutingDecision(null);
+      setIndependentVerification(null);
+      setLatestMeasurements(null);
+      setThread([]);
+      setPaused(false);
+      setVoiceFeedback(null);
+      setTurnError(null);
+      setDockActionError(null);
+      setSelectedContextArtifactId('');
+      setActiveVoiceTool(null);
     }
     loadIncidentBundle(selectedIncidentId);
 
@@ -588,7 +636,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
 
   // Continuous bounded status reconciliation while server reports a non-terminal active turn
   useEffect(() => {
-    if (!incident || (incident.status !== 'INVESTIGATING' && incident.status !== 'VERIFYING')) {
+    if (!incident || paused || (incident.status !== 'INVESTIGATING' && incident.status !== 'VERIFYING')) {
       return;
     }
     let cancelled = false;
@@ -622,7 +670,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
     };
-  }, [incident?.incident_id, incident?.status, loadIncidentBundle, loadRecentIncidents, onRefreshSession]);
+  }, [incident?.incident_id, incident?.status, paused, loadIncidentBundle, loadRecentIncidents, onRefreshSession]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -764,12 +812,12 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       const uploaded: UploadedAttachment[] = [];
       for (const file of incoming) {
         const res = await uploadIngestFile(file);
-        uploaded.push(res);
+        uploaded.push({ ...res, file });
       }
       const next = [...attachments, ...uploaded];
       setAttachments(next);
       if (incident) {
-        await attachFilesToIncident(incident.incident_id, uploaded).catch(() => {});
+        await attachFilesToIncident(incident.incident_id, uploaded);
       }
       await onRefreshSession?.();
     } catch (err) {
@@ -806,18 +854,23 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     };
     setThread((prev) => [...prev, optimisticUser]);
 
-    turnAbortRef.current?.abort();
+    if (turnAbortRef.current) {
+      supersededAbortRef.current = true;
+      turnAbortRef.current.abort();
+    } else {
+      supersededAbortRef.current = false;
+    }
     const abortCtrl = new AbortController();
     turnAbortRef.current = abortCtrl;
     const isAsk = steeringAction === 'ask';
 
     try {
-      if (attachedList.length > 0) {
+      if (attachedList.some((a) => Boolean(a.file))) {
         await attachFilesToIncident(
           targetIncident.incident_id,
           attachedList,
           abortCtrl.signal
-        ).catch(() => {});
+        );
       }
       const resp = await submitIncidentTurn(
         targetIncident.incident_id,
@@ -870,9 +923,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       await loadRecentIncidents();
       await onRefreshSession?.();
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      const isTimeoutOrAbort =
+        (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+        (err instanceof CauseCallApiError && err.status === 408);
+      if (isTimeoutOrAbort) {
         if (userStoppedRef.current) {
           setTurnError('Investigation stopped by operator.');
+        } else if (supersededAbortRef.current && turnAbortRef.current !== abortCtrl) {
+          supersededAbortRef.current = false;
+          return;
         } else {
           // Request timed out on client while backend may still be completing fallback/verification
           setReconcilingTurn(true);
@@ -925,17 +984,24 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     }
 
     // No active incident yet -> create sanitized custom incident from Workspace prompt
+    if (rawText.length < 3) {
+      setTurnError('Please describe the outage symptom in at least 3 characters.');
+      return;
+    }
     setTurnError(null);
     setLaunchingScenario('C');
     try {
+      const rawDesc =
+        attachments.length > 0
+          ? `${rawText}\n\nAttached evidence files: ${attachments.map((a) => a.filename).join(', ')}`
+          : rawText;
       const created = await createIncident({
         title: rawText.slice(0, 120),
-        description:
-          attachments.length > 0
-            ? `${rawText}\n\nAttached evidence files: ${attachments.map((a) => a.filename).join(', ')}`
-            : rawText,
+        description: rawDesc.slice(0, 2000),
         severity: 'P2',
       });
+      latestIncidentRevRef.current = { id: created.incident_id, rev: created.revision };
+      setIncident(created);
       onSelectIncident(created.incident_id);
       await executeTurnOnIncident(created, rawText, 'guide', attachments);
     } catch (err) {
@@ -972,9 +1038,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         setTurnError('Scenario executed without generating an incident.');
         return;
       }
-      onSelectIncident(tx.incident_id);
       const detail = await getIncidentDetail(tx.incident_id);
+      latestIncidentRevRef.current = { id: detail.incident.incident_id, rev: detail.incident.revision };
       setIncident(detail.incident);
+      onSelectIncident(tx.incident_id);
       const neutralPrompt =
         scenario === 'A'
           ? 'Why was this ₹45,000 same-day transfer at 00:30 IST rejected? Inspect logs, telemetry, and policy docs.'
@@ -1012,6 +1079,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setCustomTitle('');
       setCustomDescription('');
       setCustomTraceId('');
+      latestIncidentRevRef.current = { id: created.incident_id, rev: created.revision };
+      setIncident(created);
       onSelectIncident(created.incident_id);
       await executeTurnOnIncident(
         created,
@@ -1076,8 +1145,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
   };
 
   const handleDraftProposal = async () => {
-    if (!incident) return;
+    if (!incident || draftingProposal) return;
+    setDraftingProposal(true);
     setTurnError(null);
+    setDockActionError(null);
     try {
       const targetRev = latestIncidentRevRef.current.id === incident.incident_id
         ? latestIncidentRevRef.current.rev
@@ -1098,6 +1169,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       });
       await loadIncidentBundle(incident.incident_id, { force: true });
       await loadRecentIncidents();
+      await onRefreshSession?.();
     } catch (err) {
       if (err instanceof CauseCallApiError && err.status === 409) {
         await loadIncidentBundle(incident.incident_id, { force: true });
@@ -1105,6 +1177,109 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         return;
       }
       setTurnError(err instanceof Error ? err.message : 'Unable to draft proposal');
+    } finally {
+      setDraftingProposal(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeProposal?.status !== 'pending') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, [activeProposal?.proposal_id, activeProposal?.status]);
+
+  const isPendingProposal = Boolean(
+    activeProposal && activeProposal.status === 'pending' && Date.parse(activeProposal.expires_at) > nowMs
+  );
+  const hasOpenProposalOrOp = Boolean(
+    isPendingProposal ||
+      activeProposal?.status === 'approved' ||
+      (activeOperation &&
+        ['PENDING', 'EXECUTING', 'COMPLETED', 'PARTIAL', 'UNKNOWN'].includes(activeOperation.status))
+  );
+  const canDraftProposal = Boolean(
+    incident &&
+      !sendingTurn &&
+      launchingScenario === null &&
+      incident.verified_report_ref &&
+      !['DETECTED', 'INVESTIGATING', 'NEEDS_EVIDENCE', 'RESOLVED'].includes(incident.status) &&
+      !hasOpenProposalOrOp &&
+      canMutate
+  );
+
+  const openInspectorTab = useCallback((tab: 'evidence' | 'trace' | 'receipts') => {
+    setInspectorTab(tab);
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      setDesktopInspectorOpen(true);
+    } else {
+      setMobileInspectorOpen(true);
+    }
+  }, []);
+
+  const handleDockQuickApprove = async () => {
+    if (!incident || !activeProposal || dockActionBusy || !canMutate) return;
+    setDockActionBusy(true);
+    setDockActionError(null);
+    try {
+      await submitProposalDecision(activeProposal.proposal_id, {
+        decision: 'approve',
+        challenge_id: activeProposal.challenge_id,
+        expected_incident_revision: activeProposal.incident_revision,
+        expected_action_revision: activeProposal.action_revision,
+        expected_hash: activeProposal.canonical_hash,
+        client_request_id:
+          typeof crypto !== 'undefined' && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `dec-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        confirmation_phrase: `Confirm challenge ${activeProposal.challenge_id}`,
+      });
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
+      await onRefreshSession?.();
+    } catch (err) {
+      setDockActionError(err instanceof Error ? err.message : 'Approval request failed');
+    } finally {
+      setDockActionBusy(false);
+    }
+  };
+
+  const handleDockQuickReconcile = async () => {
+    if (!incident || !activeOperation || dockActionBusy || !canMutate) return;
+    setDockActionBusy(true);
+    setDockActionError(null);
+    try {
+      await reconcileOperation(activeOperation.operation_id);
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
+      await onRefreshSession?.();
+    } catch (err) {
+      setDockActionError(err instanceof Error ? err.message : 'Reconciliation failed');
+    } finally {
+      setDockActionBusy(false);
+    }
+  };
+
+  const handleDockQuickVerify = async () => {
+    if (!incident || !activeOperation || dockActionBusy || !canMutate) return;
+    setDockActionBusy(true);
+    setDockActionError(null);
+    try {
+      await verifyIncidentClose(incident.incident_id, {
+        operation_id: activeOperation.operation_id,
+        artifact_id: 'fixed',
+        expected_incident_revision:
+          latestIncidentRevRef.current.id === incident.incident_id
+            ? latestIncidentRevRef.current.rev
+            : incident.revision,
+      });
+      await loadIncidentBundle(incident.incident_id, { force: true });
+      await loadRecentIncidents();
+      await onRefreshSession?.();
+    } catch (err) {
+      setDockActionError(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setDockActionBusy(false);
     }
   };
 
@@ -1152,24 +1327,33 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     }
   };
 
+  const receiptCount = useMemo(
+    () => operations.reduce((sum, op) => sum + (op.receipts?.length || 0), 0),
+    [operations]
+  );
+
   const inspectorContent = (
     <div className="flex flex-col h-full bg-[var(--cc-surface)] text-[var(--cc-text)]">
       <div className="p-3 border-b border-[var(--cc-border)] flex items-center justify-between gap-2">
         <div role="tablist" aria-label="Inspector views" className="flex items-center gap-1">
-          {(['evidence', 'trace', 'receipts'] as const).map((tab) => (
+          {([
+            { id: 'evidence', label: `Evidence (${evidenceCards.length})` },
+            { id: 'trace', label: `Trace (${events.length})` },
+            { id: 'receipts', label: `Receipts (${receiptCount})` },
+          ] as const).map((tab) => (
             <button
-              key={tab}
+              key={tab.id}
               role="tab"
               type="button"
-              aria-selected={inspectorTab === tab}
-              onClick={() => setInspectorTab(tab)}
-              className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium capitalize transition-colors ${
-                inspectorTab === tab
+              aria-selected={inspectorTab === tab.id}
+              onClick={() => setInspectorTab(tab.id)}
+              className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
+                inspectorTab === tab.id
                   ? 'bg-[var(--cc-accent)] text-white font-semibold'
                   : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-surface-alt)]'
               }`}
             >
-              {tab}
+              {tab.label}
             </button>
           ))}
         </div>
@@ -1323,11 +1507,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     if (sendingTurn || launchingScenario !== null || incident?.status === 'INVESTIGATING' || incident?.status === 'VERIFYING') {
       return 'in_progress';
     }
+    if (isPendingProposal || (activeProposal && incident?.status !== 'RESOLVED' && verifications.length === 0)) {
+      return 'proposed';
+    }
     if (incident?.status === 'RESOLVED' || incident?.status === 'ROOT_CAUSE_VERIFIED' || reportTrust?.policy_action === 'CONCLUDE') {
       return 'verified_finding';
-    }
-    if (activeProposal) {
-      return 'proposed';
     }
     if (incident?.status === 'NEEDS_EVIDENCE' || reportTrust?.policy_action === 'ABSTAIN') {
       return 'insufficient';
@@ -1338,8 +1522,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     if (evidenceCards.length > 0 || artifacts.length > 0) {
       return 'evidence_discovered';
     }
+    if (incident?.status === 'DETECTED') {
+      return 'detected';
+    }
     return 'in_progress';
-  }, [sendingTurn, launchingScenario, incident?.status, reportTrust, activeProposal, independentVerification?.status, evidenceCards.length, artifacts.length]);
+  }, [sendingTurn, launchingScenario, incident?.status, reportTrust, isPendingProposal, activeProposal, verifications, independentVerification?.status, evidenceCards.length, artifacts.length]);
 
   const composerBlock = (
     <div className="w-full space-y-2.5">
@@ -1530,7 +1717,10 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       {/* Center Conversational Workspace */}
       <section aria-label="Incident workspace" className="flex-1 min-w-0 flex flex-col bg-[var(--cc-canvas)]">
         {/* Clean Sub-header */}
-        <div className="px-3 sm:px-5 py-2 border-b border-[var(--cc-border)] bg-[var(--cc-surface)]/75 flex flex-wrap items-center justify-between gap-2">
+        <div
+          className="px-3 sm:px-5 py-2 border-b border-[var(--cc-border)] flex flex-wrap items-center justify-between gap-2"
+          style={{ backgroundColor: 'var(--cc-surface-glass)' }}
+        >
           <div className="flex items-center gap-2 flex-wrap min-w-0">
             <button
               type="button"
@@ -1581,19 +1771,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             {incident && (
               <>
-                {!activeProposal &&
-                  !sendingTurn &&
-                  launchingScenario === null &&
-                  Boolean(incident.verified_report_ref) &&
-                  !['DETECTED', 'INVESTIGATING', 'NEEDS_EVIDENCE', 'RESOLVED'].includes(incident.status) &&
-                  canMutate && (
+                {canDraftProposal && (
                   <button
                     type="button"
+                    disabled={draftingProposal}
                     onClick={handleDraftProposal}
-                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold"
+                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold disabled:opacity-50"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Draft Proposal</span>
+                    <span>{draftingProposal ? 'Drafting…' : 'Draft Proposal'}</span>
                   </button>
                 )}
                 <button
@@ -1661,8 +1847,48 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   investigatingExternal={sendingTurn || launchingScenario !== null}
                   onLanguageHintChange={handleLanguageHintChange}
                   onVoiceStateChange={onVoiceStateChange}
+                  onTranscriptEvent={handleVoiceTranscriptEvent}
+                  onProposalReadback={() => {
+                    loadRecentIncidents();
+                  }}
+                  onConfirmationFeedback={(fb) => {
+                    setVoiceFeedback(fb);
+                  }}
+                  onSessionBudget={() => {
+                    onRefreshSession?.();
+                  }}
+                  onInvestigationUpdated={(msg) => {
+                    const updatedId = msg?.incident_id ? String(msg.incident_id) : null;
+                    if (updatedId) {
+                      onSelectIncident(updatedId);
+                      loadIncidentBundle(updatedId, { force: true });
+                    }
+                    loadRecentIncidents();
+                    onRefreshSession?.();
+                  }}
+                  onToolEvent={(evt) => {
+                    const evType = String(evt.type || '');
+                    const toolName = String(evt.tool_name || 'tool');
+                    if (evType === 'tool_started') {
+                      setActiveVoiceTool({
+                        name: toolName,
+                        callId: evt.call_id ? String(evt.call_id) : undefined,
+                        status: 'running',
+                      });
+                    } else {
+                      setActiveVoiceTool(null);
+                      const updatedId = evt?.incident_id ? String(evt.incident_id) : null;
+                      if (updatedId) {
+                        onSelectIncident(updatedId);
+                        loadIncidentBundle(updatedId, { force: true });
+                      }
+                      loadRecentIncidents();
+                      onRefreshSession?.();
+                    }
+                  }}
                   onFallbackToText={(corrected) => setComposerText(corrected)}
                   onMicDenied={() => composerInputRef.current?.focus()}
+                  onAuthRequired={onOpenSessionModal}
                 />
 
                 <div className="space-y-2 max-w-xl">
@@ -1984,10 +2210,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setInspectorTab('trace');
-                        setDesktopInspectorOpen(true);
-                      }}
+                      onClick={() => openInspectorTab('trace')}
                       className="text-[11px] font-medium text-[var(--cc-accent-fg)] hover:underline"
                     >
                       Inspect Full Trace ({events.length})
@@ -2090,21 +2313,6 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   </div>
                 )}
 
-              {/* Governed Remediation Proposal & Verification Card */}
-              <ApprovalCard
-                incident={incident}
-                proposal={activeProposal}
-                operation={activeOperation}
-                verifications={verifications}
-                session={session}
-                voiceFeedback={voiceFeedback}
-                onUpdated={async () => {
-                  await loadIncidentBundle(incident.incident_id);
-                }}
-                onOpenSessionModal={onOpenSessionModal}
-                onOpenAuditDrawer={() => onOpenAuditDrawer(incident.incident_id)}
-              />
-
               {/* Grounded Artifacts */}
               {artifacts.length > 0 && (
                 <div className="space-y-3">
@@ -2117,10 +2325,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                         key={art.artifact_id}
                         artifact={art}
                         onInspectEvidence={setInspectedCard}
-                        onJumpToInspector={(tab) => {
-                          setInspectorTab(tab);
-                          setDesktopInspectorOpen(true);
-                        }}
+                        onJumpToInspector={(tab) => openInspectorTab(tab)}
                       />
                     ))}
                   </div>
@@ -2187,14 +2392,33 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                   ))}
                 </div>
               )}
+
+              {/* Governed Remediation Proposal & Verification Card (placed right below thread for natural top-down review) */}
+              <div ref={approvalSectionRef}>
+                <ApprovalCard
+                  incident={incident}
+                  proposal={activeProposal}
+                  operation={activeOperation}
+                  verifications={verifications}
+                  session={session}
+                  voiceFeedback={voiceFeedback}
+                  onUpdated={async () => {
+                    await loadIncidentBundle(incident.incident_id, { force: true });
+                    await loadRecentIncidents();
+                    await onRefreshSession?.();
+                  }}
+                  onOpenSessionModal={onOpenSessionModal}
+                  onOpenAuditDrawer={() => onOpenAuditDrawer(incident.incident_id)}
+                />
+              </div>
               <div ref={threadEndRef} />
             </div>
           )}
         </div>
 
-        {/* Floating Jump to Latest control when reading upward */}
+        {/* Floating Jump to Latest control (right-aligned so it never covers timeline chips) */}
         {incident && hasNewBelow && (
-          <div className="relative h-0 flex justify-center pointer-events-none z-30">
+          <div className="relative h-0 flex justify-end px-5 pointer-events-none z-30">
             <button
               type="button"
               onClick={jumpToLatest}
@@ -2205,10 +2429,125 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
           </div>
         )}
 
-        {/* Docked Voice + Composer ONLY when an active incident is selected (non-overlapping flex-none footer) */}
+        {/* Docked Sticky Action Strip + Voice + Composer ONLY when an active incident is selected */}
         {incident && (
-          <div className="shrink-0 z-20 border-t border-[var(--cc-border)] bg-[var(--cc-canvas)]/95 backdrop-blur-md px-3 sm:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+          <div
+            className="shrink-0 z-20 border-t border-[var(--cc-border)] backdrop-blur-md px-3 sm:px-5 py-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))]"
+            style={{ backgroundColor: 'var(--cc-canvas-glass)' }}
+          >
             <div className="max-w-4xl mx-auto w-full space-y-2">
+              {dockActionError && (
+                <div
+                  role="alert"
+                  className="px-3 py-1.5 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)] flex items-center justify-between gap-2"
+                >
+                  <span>{dockActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDockActionError(null)}
+                    className="text-[11px] font-medium underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {isPendingProposal && activeProposal && (
+                <div className="rounded-xl border border-[#15803D]/40 bg-[var(--cc-success-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <ShieldCheck className="w-4 h-4 text-[var(--cc-success-fg)] shrink-0" aria-hidden="true" />
+                      <span className="font-semibold text-[var(--cc-text)]">
+                        Approval Required:
+                      </span>
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[var(--cc-text)]">
+                        {activeProposal.challenge_id}
+                      </span>
+                      <span className="text-[var(--cc-text-secondary)] truncate">
+                        {activeProposal.canonical_payload?.title || activeProposal.action_kind}
+                      </span>
+                    </div>
+                    {voiceFeedback && (
+                      <div className="text-[11px] text-[var(--cc-text-secondary)] truncate">
+                        Voice ({voiceFeedback.intent}): {voiceFeedback.reason || voiceFeedback.transcript}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => approvalSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                      className="min-h-[36px] px-3 py-1 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] font-medium"
+                    >
+                      Inspect Diff &amp; Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dockActionBusy || !canMutate}
+                      onClick={handleDockQuickApprove}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white font-semibold disabled:opacity-40 shadow-[var(--cc-shadow-sm)]"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{dockActionBusy ? 'Executing…' : 'Approve & Execute'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!isPendingProposal && (activeOperation?.status === 'UNKNOWN' || activeOperation?.status === 'PARTIAL') && (
+                <div className="rounded-xl border border-[var(--cc-warning-border)] bg-[var(--cc-warning-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--cc-warning-fg)] font-medium">
+                    Execution outcome pending verification ({activeOperation.status}). Reconcile before retrying.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={dockActionBusy || !canMutate}
+                    onClick={handleDockQuickReconcile}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-warning)] text-slate-950 font-semibold disabled:opacity-40"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${dockActionBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{dockActionBusy ? 'Reconciling…' : 'Reconcile Status'}</span>
+                  </button>
+                </div>
+              )}
+
+              {!isPendingProposal &&
+                incident.status !== 'RESOLVED' &&
+                activeOperation?.status === 'COMPLETED' &&
+                activeOperation.effects?.sandbox_stage === 'VERIFIED' && (
+                  <div className="rounded-xl border border-[var(--cc-accent-border)] bg-[var(--cc-accent-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-[var(--cc-text)] font-medium">
+                      Fixed artifact staged. Replay same failing transaction to verify resolution &amp; close:
+                    </span>
+                    <button
+                      type="button"
+                      disabled={dockActionBusy || !canMutate}
+                      onClick={handleDockQuickVerify}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold disabled:opacity-40"
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{dockActionBusy ? 'Verifying…' : 'Verify Fixed Artifact & Close'}</span>
+                    </button>
+                  </div>
+                )}
+
+              {!isPendingProposal && canDraftProposal && (
+                <div className="rounded-xl border border-[var(--cc-accent-border)] bg-[var(--cc-accent-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--cc-text)] font-medium">
+                    Root cause verified — draft the governed remediation proposal for review:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={draftingProposal}
+                    onClick={handleDraftProposal}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{draftingProposal ? 'Drafting…' : 'Draft Proposal'}</span>
+                  </button>
+                </div>
+              )}
+
               {activeVoiceTool && activeVoiceTool.status === 'running' && (
                 <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[11px] text-[var(--cc-text-secondary)] w-fit shadow-[var(--cc-shadow-sm)]">
                   <span className="w-2 h-2 rounded-full bg-[var(--cc-accent-fg)] animate-pulse" aria-hidden="true" />
@@ -2224,7 +2563,8 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 languageHint={languageHint}
                 variant="dock"
                 investigatingExternal={sendingTurn}
-                onLanguageHintChange={setLanguageHint}
+                onLanguageHintChange={handleLanguageHintChange}
+                onAuthRequired={onOpenSessionModal}
                 onVoiceStateChange={onVoiceStateChange}
                 onTranscriptEvent={handleVoiceTranscriptEvent}
                 onProposalReadback={() => {

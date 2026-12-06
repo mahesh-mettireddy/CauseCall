@@ -98,15 +98,17 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
             Trace: <span className="text-[var(--cc-accent-fg)]">{String(data.trace_id)}</span>
           </div>
         )}
-        <details className="group rounded-lg border border-[var(--cc-border)] bg-[var(--cc-surface-alt)] px-3 py-2 text-xs">
-          <summary className="cursor-pointer select-none inline-flex items-center gap-1.5 font-medium text-[var(--cc-text-secondary)] hover:text-[var(--cc-text)]">
-            <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
-            <span>Inspect log lines</span>
-          </summary>
-          <pre className="mt-2 p-2.5 rounded-lg bg-[var(--cc-code-bg)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text-secondary)] overflow-x-auto max-h-52">
-            <code>{snippet}</code>
-          </pre>
-        </details>
+        {snippet ? (
+          <details className="group rounded-lg border border-[var(--cc-border)] bg-[var(--cc-surface-alt)] px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none inline-flex items-center gap-1.5 font-medium text-[var(--cc-text-secondary)] hover:text-[var(--cc-text)]">
+              <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+              <span>Inspect log lines</span>
+            </summary>
+            <pre className="mt-2 p-2.5 rounded-lg bg-[var(--cc-code-bg)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text-secondary)] overflow-x-auto max-h-52">
+              <code>{snippet}</code>
+            </pre>
+          </details>
+        ) : null}
       </article>
     );
   }
@@ -140,7 +142,7 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
             </span>
           )}
         </div>
-        <details className="group rounded-lg border border-[var(--cc-border)] bg-[var(--cc-surface-alt)] px-3 py-2 text-xs" open>
+        <details className="group rounded-lg border border-[var(--cc-border)] bg-[var(--cc-surface-alt)] px-3 py-2 text-xs">
           <summary className="cursor-pointer select-none inline-flex items-center gap-1.5 font-medium text-[var(--cc-text-secondary)] hover:text-[var(--cc-text)]">
             <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
             <span>Code evidence excerpt</span>

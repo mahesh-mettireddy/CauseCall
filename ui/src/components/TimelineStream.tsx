@@ -77,7 +77,9 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
           'contradiction_found',
           'contradiction_detected',
           'evidence_dropped',
+          'evidence_rejected',
           'tool_budget_rejected',
+          'tool_failed',
           'abstain',
           'policy_halted',
           'writeback_blocked',
@@ -275,8 +277,9 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
           <Filter className="w-3 h-3 text-[var(--cc-text-muted)] ml-1.5 mr-0.5" aria-hidden="true" />
           <button
             type="button"
+            aria-pressed={filterMode === 'all'}
             onClick={() => setFilterMode('all')}
-            className={`px-2 py-1 rounded transition-colors ${
+            className={`min-h-[28px] px-2.5 py-1 rounded transition-colors ${
               filterMode === 'all' ? 'bg-[var(--cc-accent)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
@@ -284,8 +287,9 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
           </button>
           <button
             type="button"
+            aria-pressed={filterMode === 'milestones'}
             onClick={() => setFilterMode('milestones')}
-            className={`px-2 py-1 rounded transition-colors ${
+            className={`min-h-[28px] px-2.5 py-1 rounded transition-colors ${
               filterMode === 'milestones' ? 'bg-[var(--cc-accent)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
@@ -293,9 +297,10 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
           </button>
           <button
             type="button"
+            aria-pressed={filterMode === 'alerts'}
             onClick={() => setFilterMode('alerts')}
-            className={`px-2 py-1 rounded transition-colors ${
-              filterMode === 'alerts' ? 'bg-[var(--cc-warning)] text-white font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
+            className={`min-h-[28px] px-2.5 py-1 rounded transition-colors ${
+              filterMode === 'alerts' ? 'bg-[var(--cc-warning)] text-slate-950 font-semibold' : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)]'
             }`}
           >
             Alerts
@@ -331,7 +336,7 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
       )}
 
       {/* Events Log */}
-      <div ref={containerRef} className="overflow-y-auto space-y-2 pr-1 max-h-[380px]">
+      <div ref={containerRef} className="space-y-2 pr-1">
         {filteredEvents.length === 0 ? (
           <div className="text-center py-8 text-[var(--cc-text-muted)] text-xs bg-[var(--cc-surface-alt)] rounded-lg border border-[var(--cc-border)]">
             {sortedEvents.length === 0
@@ -339,13 +344,13 @@ export const TimelineStream: React.FC<TimelineStreamProps> = ({
               : 'No events match the active filter.'}
           </div>
         ) : (
-          filteredEvents.map((e) => {
+          filteredEvents.map((e, idx) => {
             const meta = getEventMeta(e.type);
             const Icon = meta.icon;
 
             return (
               <div
-                key={`${e.seq}-${e.type}`}
+                key={`${e.seq ?? idx}-${e.type}-${idx}`}
                 className={`p-2.5 rounded-lg border text-xs ${meta.bg}`}
               >
                 <div className="flex items-center justify-between gap-2 mb-1">

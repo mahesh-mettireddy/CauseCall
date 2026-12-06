@@ -54,10 +54,15 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         if (reqId !== fetchReqIdRef.current) return;
         setEntries(bundle.entries);
         if (bundle.chain_verification) {
+          const isValid = Boolean(bundle.chain_verification.valid);
           setVerifyStatus({
-            valid: Boolean(bundle.chain_verification.valid),
+            valid: isValid,
             entries_checked: Number(bundle.chain_verification.entries_checked || bundle.entries.length),
-            message: bundle.chain_verification.message || 'Tenant audit hash chain verified',
+            message:
+              bundle.chain_verification.message ||
+              (isValid
+                ? 'Tenant audit hash chain verified'
+                : `Hash chain mismatch at entry #${(bundle.chain_verification as Record<string, any>).first_broken_seq ?? '?'}`),
           });
         } else {
           const res = await verifyAudit();
@@ -91,36 +96,50 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   }, [incidentId, investigationId]);
 
   const handleVerify = useCallback(async () => {
+    const reqId = ++fetchReqIdRef.current;
     setVerifying(true);
     setError(null);
     try {
       if (incidentId) {
         const bundle = await getIncidentAuditBundle(incidentId);
+        if (reqId !== fetchReqIdRef.current) return;
         setEntries(bundle.entries);
         if (bundle.chain_verification) {
+          const isValid = Boolean(bundle.chain_verification.valid);
           setVerifyStatus({
-            valid: Boolean(bundle.chain_verification.valid),
+            valid: isValid,
             entries_checked: Number(bundle.chain_verification.entries_checked || bundle.entries.length),
-            message: bundle.chain_verification.message || 'Tenant audit hash chain verified',
+            message:
+              bundle.chain_verification.message ||
+              (isValid
+                ? 'Tenant audit hash chain verified'
+                : `Hash chain mismatch at entry #${(bundle.chain_verification as Record<string, any>).first_broken_seq ?? '?'}`),
           });
           return;
         }
+      } else if (investigationId) {
+        const data = await getAuditChain(investigationId);
+        if (reqId !== fetchReqIdRef.current) return;
+        setEntries(data);
       }
       const res = await verifyAudit();
+      if (reqId !== fetchReqIdRef.current) return;
       setVerifyStatus(res);
     } catch (err: any) {
+      if (reqId !== fetchReqIdRef.current) return;
       setVerifyStatus(null);
       setError(err?.message || 'Unable to reach audit verification endpoint');
     } finally {
-      setVerifying(false);
+      if (reqId === fetchReqIdRef.current) {
+        setVerifying(false);
+      }
     }
-  }, [incidentId]);
+  }, [incidentId, investigationId]);
 
   useEffect(() => {
     if (!isOpen) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     closeBtnRef.current?.focus();
-    fetchEntries();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCloseRef.current();
     };
@@ -131,6 +150,12 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       window.removeEventListener('keydown', onKey);
       previousFocusRef.current?.focus?.();
     };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      fetchEntries();
+    }
   }, [isOpen, fetchEntries]);
 
   if (!isOpen) return null;
@@ -204,7 +229,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
           <button
             type="button"
             onClick={handleVerify}
-            disabled={verifying}
+            disabled={verifying || loading}
             className="min-h-[40px] flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] border border-[var(--cc-border)] text-[var(--cc-text)] transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${verifying ? 'animate-spin text-[var(--cc-accent-fg)]' : ''}`} aria-hidden="true" />
@@ -238,7 +263,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <button
                     type="button"
                     aria-expanded={isExpanded}
-                    className="w-full flex items-center justify-between text-left"
+                    className="w-full min-h-[44px] flex items-center justify-between text-left rounded-lg hover:bg-[var(--cc-surface)]/50 px-1 transition-colors"
                     onClick={() => setExpandedSeq(isExpanded ? null : entry.seq)}
                   >
                     <div className="flex items-center gap-2">

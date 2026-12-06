@@ -323,6 +323,7 @@ export interface UploadedAttachment {
   preview: string;
   scrubbed_content?: string;
   size_bytes: number;
+  file?: File;
 }
 
 export interface ReadinessStatus {

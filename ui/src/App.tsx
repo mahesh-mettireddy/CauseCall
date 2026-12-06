@@ -113,10 +113,13 @@ export default function App() {
     if (!getStoredSession()) return;
     setIncidentsLoading(true);
     try {
-      const items = await listIncidents({ limit: 50 });
+      const items = await listIncidents({ limit: 100 });
       setIncidents(items);
-    } catch {
-      // Auth expiry handled globally by onAuthExpired
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 401) {
+        return;
+      }
+      throw err;
     } finally {
       setIncidentsLoading(false);
     }
@@ -152,7 +155,7 @@ export default function App() {
       setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
       setSelectedIncidentId(null);
       setIncidents([]);
-      await refreshIncidents();
+      await refreshIncidents().catch(() => {});
     } catch (err) {
       if (err instanceof CauseCallApiError && err.status === 429) {
         setSessionState('quota_exhausted');
@@ -195,10 +198,12 @@ export default function App() {
     if (bootstrappedRef.current) return;
     bootstrappedRef.current = true;
     let cancelled = false;
+    let completed = false;
     (async () => {
       if (getStoredSession()) {
         try {
           const existing = await getDemoSession();
+          completed = true;
           if (!cancelled) {
             setSession(existing);
             setSessionState(existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
@@ -215,6 +220,7 @@ export default function App() {
           mode: 'visitor',
           reviewer_label: 'visitor',
         });
+        completed = true;
         if (!cancelled) {
           setSession(visitorSession);
           setSessionState(visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
@@ -222,6 +228,7 @@ export default function App() {
         }
         return;
       } catch (err) {
+        completed = true;
         if (!cancelled) {
           if (err instanceof CauseCallApiError && err.status === 429) {
             setSessionState('quota_exhausted');
@@ -235,13 +242,16 @@ export default function App() {
     })();
     return () => {
       cancelled = true;
+      if (!completed) {
+        bootstrappedRef.current = false;
+      }
     };
   }, []);
 
   // Load shared incident list whenever authenticated session ID changes
   useEffect(() => {
     if (session?.session_id && sessionState === 'active') {
-      refreshIncidents();
+      refreshIncidents().catch(() => {});
     }
   }, [session?.session_id, sessionState, refreshIncidents]);
 
@@ -272,6 +282,7 @@ export default function App() {
 
   // Live 5s countdown ticker + bounded authenticated idle renewal while active
   useEffect(() => {
+    let lastRenewAttempt = 0;
     const timer = window.setInterval(() => {
       const now = Date.now();
       setNowMs(now);
@@ -289,15 +300,24 @@ export default function App() {
       }
       if (remaining <= 90_000) {
         const recentlyActive = now - lastActivityAtRef.current < 120_000 || liveNativeActive;
-        if (recentlyActive && absRemaining > 15_000 && sessionState !== 'renewing') {
+        const canExtendWindow = effMs < Date.parse(session.expires_at);
+        if (
+          recentlyActive &&
+          canExtendWindow &&
+          absRemaining > 15_000 &&
+          sessionState !== 'renewing' &&
+          sessionState !== 'quota_exhausted' &&
+          now - lastRenewAttempt >= 30_000
+        ) {
+          lastRenewAttempt = now;
           setSessionState('renewing');
           renewDemoSession()
             .then((renewed) => {
               setSession(renewed);
-              setSessionState('active');
+              setSessionState(renewed.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
             })
             .catch(() => {
-              setSessionState('expiring');
+              setSessionState((prev) => (prev === 'quota_exhausted' ? 'quota_exhausted' : 'expiring'));
             });
         } else if (sessionState === 'active') {
           setSessionState('expiring');
@@ -399,7 +419,10 @@ export default function App() {
       </a>
 
       {/* Precision Navigation Header */}
-      <header className="sticky top-0 z-40 border-b border-[var(--cc-border)] bg-[var(--cc-canvas)]/92 backdrop-blur-md">
+      <header
+        className="sticky top-0 z-40 border-b border-[var(--cc-border)] backdrop-blur-md"
+        style={{ backgroundColor: 'var(--cc-canvas-glass)' }}
+      >
         <div className="max-w-[1600px] mx-auto px-3 sm:px-5 lg:px-6 h-14 flex items-center justify-between gap-2 lg:gap-3">
           {/* Brand + Mobile Menu Button */}
           <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
@@ -520,7 +543,7 @@ export default function App() {
 
       {/* Main Three-View Body */}
       <main id="main-content" className="flex-1 flex flex-col min-h-0 overflow-hidden">
-        {activeView === 'workspace' && (
+        <div className={activeView === 'workspace' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
           <WorkspaceScreen
             session={session}
             sessionState={sessionState}
@@ -542,7 +565,7 @@ export default function App() {
               setLiveNativeActive(native);
             }}
           />
-        )}
+        </div>
 
         {activeView === 'incidents' && (
           <div className="flex-1 min-h-0 overflow-y-auto">
@@ -649,10 +672,16 @@ export default function App() {
         onOpenAudit={() => openAudit()}
         onClose={() => setIsSessionModalOpen(false)}
         onSessionUpdated={(next) => {
+          const tenantChanged =
+            next.tenant_id !== session?.tenant_id || next.session_id !== session?.session_id;
           setSession(next);
           setSessionState(next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
           setSessionNotice(null);
           setSessionModalErr(null);
+          if (tenantChanged) {
+            setSelectedIncidentId(null);
+            setIncidents([]);
+          }
         }}
       />
     </div>

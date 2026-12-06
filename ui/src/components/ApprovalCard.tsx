@@ -64,7 +64,7 @@ const ACTION_KIND_LABELS: Record<string, { title: string; effect: string }> = {
     title: 'Create GitHub Tracking Issue',
     effect: 'Opens a redacted GitHub issue linked to the verified root-cause evidence.',
   },
-  open_jira_ticket: {
+  create_jira_ticket: {
     title: 'Open Jira Incident Ticket',
     effect: 'Creates a redacted Jira ticket assigned to the owning engineering team.',
   },
@@ -123,6 +123,8 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   const [proposalDiff, setProposalDiff] = useState<ProposalDiffResponse | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffRetryTick, setDiffRetryTick] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const payload = proposal?.canonical_payload || {};
   useEffect(() => {
@@ -137,6 +139,21 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     setConfirmationPhrase('');
     setError(null);
   }, [proposal?.proposal_id, proposal?.action_revision]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (proposal?.status !== 'pending') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, [proposal?.proposal_id, proposal?.status]);
 
   useEffect(() => {
     if (!proposal?.proposal_id) {
@@ -160,10 +177,10 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [proposal?.proposal_id, proposal?.action_revision]);
+  }, [proposal?.proposal_id, proposal?.action_revision, diffRetryTick]);
 
-  const isGuest = session?.role !== 'reviewer' && session?.role !== 'visitor';
-  const isExpired = proposal ? Date.parse(proposal.expires_at) <= Date.now() : false;
+  const isGuest = session !== null && session.role === 'guest_readonly';
+  const isExpired = proposal ? Date.parse(proposal.expires_at) <= nowMs : false;
   const isPending = proposal?.status === 'pending' && !isExpired;
   const latestVerification = verifications.length > 0 ? verifications[verifications.length - 1] : null;
   const actionMeta = proposal ? ACTION_KIND_LABELS[proposal.action_kind] : undefined;
@@ -268,7 +285,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       a.href = url;
       a.download = `${incident.incident_id}-verified-report.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setExportNotice(
         exported.gcs_export?.exported && exported.gcs_export.uri
           ? `Redacted report exported & archived to ${exported.gcs_export.uri}`
@@ -297,6 +314,22 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       aria-label="Governed Remediation and Verification"
       className="rounded-2xl border border-[var(--cc-border-strong)] bg-[var(--cc-surface)] p-4 sm:p-5 space-y-5 shadow-[var(--cc-shadow-sm)]"
     >
+      {error && (
+        <div
+          role="alert"
+          className="p-3 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)] flex items-center justify-between gap-2"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="shrink-0 px-2 py-0.5 rounded bg-[var(--cc-surface)] border border-[var(--cc-danger-border)] text-[11px] font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Structured Approval Proposal Presentation */}
       {proposal && (
         <div className="space-y-4">
@@ -406,23 +439,25 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--cc-accent-fg)]">
                 Canonical Readback Summary
               </span>
-              <button
-                type="button"
-                onClick={toggleReadbackSpeech}
-                className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
-              >
-                {speakingReadback ? (
-                  <>
-                    <VolumeX className="w-3.5 h-3.5 text-[var(--cc-danger-fg)]" aria-hidden="true" />
-                    Stop Readback
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
-                    Speak Readback
-                  </>
-                )}
-              </button>
+              {typeof window !== 'undefined' && 'speechSynthesis' in window && (
+                <button
+                  type="button"
+                  onClick={toggleReadbackSpeech}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
+                >
+                  {speakingReadback ? (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5 text-[var(--cc-danger-fg)]" aria-hidden="true" />
+                      Stop Readback
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
+                      Speak Readback
+                    </>
+                  )}
+                </button>
+              )}
             </div>
             <p className="text-xs font-mono text-[var(--cc-text-secondary)] leading-relaxed">
               {proposal.readback_text}
@@ -444,11 +479,20 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
             {diffLoading ? (
               <div className="text-xs text-[var(--cc-text-muted)]">Loading reviewed patch diff…</div>
             ) : diffError ? (
-              <div className="text-xs text-[var(--cc-warning-fg)]">{diffError}</div>
+              <div className="text-xs text-[var(--cc-warning-fg)] flex items-center justify-between gap-2">
+                <span>{diffError}</span>
+                <button
+                  type="button"
+                  onClick={() => setDiffRetryTick((t) => t + 1)}
+                  className="px-2 py-1 rounded bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[var(--cc-text)] text-[11px] font-medium"
+                >
+                  Retry
+                </button>
+              </div>
             ) : proposalDiff?.available && proposalDiff.files.length > 0 ? (
               <div className="space-y-2">
                 {proposalDiff.files.map((f) => (
-                  <details key={f.path} open className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-code-bg)] overflow-hidden">
+                  <details key={f.path} className="rounded-lg border border-[var(--cc-border)] bg-[var(--cc-code-bg)] overflow-hidden">
                     <summary className="px-3 py-1.5 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2 cursor-pointer bg-[var(--cc-surface)] text-[var(--cc-text)]">
                       <span>{f.path}</span>
                       <span className="text-[var(--cc-text-muted)]">
@@ -596,7 +640,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
                   type="button"
                   disabled={busy || isGuest}
                   onClick={() => handleDecision('edit')}
-                  className="min-h-[40px] px-4 py-1.5 rounded-lg bg-[var(--cc-warning)] hover:opacity-95 text-white font-semibold text-xs disabled:opacity-50"
+                  className="min-h-[40px] px-4 py-1.5 rounded-lg bg-[var(--cc-warning)] hover:opacity-95 text-slate-950 font-semibold text-xs disabled:opacity-50"
                 >
                   Save Edit &amp; Invalidate Prior Proposal
                 </button>
@@ -639,25 +683,30 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
           {/* Visually Distinct Approval Actions */}
           {isPending && !editMode && !showRejectInput && (
             <div className="space-y-3 pt-1">
-              <div>
-                <label htmlFor="confirm-phrase-input" className="block text-xs text-[var(--cc-text-muted)] mb-1">
-                  Confirmation Phrase (optional — defaults cleanly to exact challenge match on click)
-                </label>
-                <input
-                  id="confirm-phrase-input"
-                  value={confirmationPhrase}
-                  onChange={(e) => setConfirmationPhrase(e.target.value)}
-                  placeholder={`Confirm challenge ${proposal.challenge_id}`}
-                  className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text)]"
-                />
-              </div>
+              <details className="rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] px-3 py-2">
+                <summary className="cursor-pointer text-xs text-[var(--cc-text-muted)] select-none">
+                  Optional Confirmation Phrase override
+                </summary>
+                <div className="pt-2">
+                  <label htmlFor="confirm-phrase-input" className="block text-xs text-[var(--cc-text-muted)] mb-1">
+                    Confirmation Phrase (defaults cleanly to exact challenge match on click)
+                  </label>
+                  <input
+                    id="confirm-phrase-input"
+                    value={confirmationPhrase}
+                    onChange={(e) => setConfirmationPhrase(e.target.value)}
+                    placeholder={`Confirm challenge ${proposal.challenge_id}`}
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-border)] text-xs font-mono text-[var(--cc-text)]"
+                  />
+                </div>
+              </details>
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   disabled={busy || isGuest}
                   onClick={() => handleDecision('approve')}
-                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#16A34A] hover:bg-emerald-700 text-white font-semibold text-xs transition-colors disabled:opacity-40 shadow-[var(--cc-shadow-sm)]"
+                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white font-semibold text-xs transition-colors disabled:opacity-40 shadow-[var(--cc-shadow-sm)]"
                 >
                   <CheckCheck className="w-4 h-4" aria-hidden="true" />
                   <span>{busy ? 'Executing…' : 'Approve & Execute Action'}</span>
@@ -675,7 +724,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
                   type="button"
                   disabled={busy || isGuest}
                   onClick={() => setShowRejectInput(true)}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--cc-danger-soft)] hover:bg-[var(--cc-danger)]/20 text-[var(--cc-danger-fg)] border border-[var(--cc-danger-border)] text-xs font-semibold disabled:opacity-40"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--cc-danger-soft)] hover:opacity-90 text-[var(--cc-danger-fg)] border border-[var(--cc-danger-border)] text-xs font-semibold disabled:opacity-40"
                 >
                   <XOctagon className="w-4 h-4" aria-hidden="true" />
                   <span>Reject</span>
@@ -761,9 +810,9 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               <span>External outcome uncertain. Reconcile via readback before retrying.</span>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || isGuest}
                 onClick={handleReconcile}
-                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--cc-warning)] text-white font-semibold"
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--cc-warning)] text-slate-950 font-semibold disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
                 Reconcile Status
@@ -771,7 +820,9 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
             </div>
           )}
 
-          {incident.status !== 'RESOLVED' && (operation.status === 'COMPLETED' || operation.status === 'PARTIAL') && (
+          {incident.status !== 'RESOLVED' &&
+            operation.status === 'COMPLETED' &&
+            operation.effects?.sandbox_stage === 'VERIFIED' && (
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--cc-accent-soft)] border border-[var(--cc-accent-border)] p-3">
               <span className="text-xs text-[var(--cc-text-secondary)]">
                 Replay the identical failing transaction on the reviewed <code className="text-[var(--cc-accent-fg)]">fixed</code>{' '}
@@ -875,7 +926,13 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
                 </div>
                 <div>
                   <dt className="text-[var(--cc-text-muted)]">Same-Input Replay</dt>
-                  <dd className="font-mono text-[var(--cc-success-fg)] mt-0.5">
+                  <dd
+                    className={`font-mono mt-0.5 ${
+                      latestVerification.same_input_verified
+                        ? 'text-[var(--cc-success-fg)]'
+                        : 'text-[var(--cc-danger-fg)]'
+                    }`}
+                  >
                     {latestVerification.same_input_verified ? 'Verified identical input passed' : 'Replay mismatch'}
                   </dd>
                 </div>
@@ -900,13 +957,23 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               </div>
               <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
                 <div className="text-[11px] text-[var(--cc-text-muted)]">Regression Suite</div>
-                <div className="font-mono font-semibold text-[var(--cc-success-fg)] mt-0.5">
+                <div
+                  className={`font-mono font-semibold mt-0.5 ${
+                    latestVerification.pytest_passed ? 'text-[var(--cc-success-fg)]' : 'text-[var(--cc-danger-fg)]'
+                  }`}
+                >
                   {latestVerification.pytest_passed ? 'Passed' : 'Failed'}
                 </div>
               </div>
               <div className="p-2.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
                 <div className="text-[11px] text-[var(--cc-text-muted)]">Same-Input Replay</div>
-                <div className="font-mono font-semibold text-[var(--cc-success-fg)] mt-0.5">
+                <div
+                  className={`font-mono font-semibold mt-0.5 ${
+                    latestVerification.same_input_verified
+                      ? 'text-[var(--cc-success-fg)]'
+                      : 'text-[var(--cc-danger-fg)]'
+                  }`}
+                >
                   {latestVerification.same_input_verified ? 'Verified' : 'Mismatch'}
                 </div>
               </div>
@@ -978,12 +1045,6 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               )}
             </pre>
           </details>
-        </div>
-      )}
-
-      {error && (
-        <div role="alert" className="p-3 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)]">
-          {error}
         </div>
       )}
     </section>

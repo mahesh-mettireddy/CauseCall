@@ -6,6 +6,7 @@ export type VoiceDisplayStatus =
   | 'Requesting Mic'
   | 'Connecting'
   | 'Listening'
+  | 'Muted'
   | 'Investigating'
   | 'Speaking'
   | 'Interrupted'
@@ -25,13 +26,12 @@ export function resolveVoiceDisplayStatus(
     case 'reconnecting':
       return 'Connecting';
     case 'listening':
-      return 'Listening';
+    case 'awaiting_approval':
+      return opts?.muted ? 'Muted' : 'Listening';
     case 'investigating':
       return 'Investigating';
     case 'speaking':
       return 'Speaking';
-    case 'awaiting_approval':
-      return 'Listening';
     case 'quota_exhausted':
       return 'Quota Exhausted';
     case 'error':
@@ -91,8 +91,8 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
         ? 'bg-[var(--cc-warning)]'
         : status === 'Error' || status === 'Quota Exhausted'
           ? 'bg-[var(--cc-danger)]'
-          : status === 'Disconnected'
-            ? 'bg-[var(--cc-text-muted)]/50'
+          : status === 'Disconnected' || status === 'Muted'
+            ? 'bg-[var(--cc-text-muted)]'
             : 'bg-[var(--cc-accent)]';
 
   const scaleFactor =
@@ -170,7 +170,7 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
         onClick={onClick}
         disabled={disabled}
         aria-label={ariaLabel || `Voice assistant status: ${status}`}
-        className="group rounded-full focus-visible:outline-none disabled:opacity-50"
+        className="group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cc-accent-fg)] focus-visible:ring-offset-2 disabled:opacity-50"
       >
         {orbCore}
       </button>

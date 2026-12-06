@@ -135,12 +135,17 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const externalSignal = init.signal;
   if (externalSignal?.aborted) {
-    controller.abort();
+    controller.abort(externalSignal.reason ?? new DOMException('Request aborted', 'AbortError'));
   }
-  const onExternalAbort = () => controller.abort();
+  const onExternalAbort = () =>
+    controller.abort(externalSignal?.reason ?? new DOMException('Request aborted', 'AbortError'));
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
   try {
     const session = getStoredSession();
     const headers = new Headers(init.headers || {});
@@ -156,6 +161,21 @@ async function fetchWithTimeout(
       credentials: 'include',
       signal: controller.signal,
     });
+  } catch (err) {
+    if (timedOut) {
+      throw new CauseCallApiError('Request timed out — please retry.', {
+        status: 408,
+        code: 'REQUEST_TIMEOUT',
+        retryable: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (typeof err === 'string') {
+      throw new CauseCallApiError(err, { status: 0, code: 'NETWORK_ERROR', retryable: true });
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -452,6 +472,7 @@ export async function uploadIngestFile(
     preview: String(raw.preview || ''),
     scrubbed_content: typeof raw.scrubbed_content === 'string' ? raw.scrubbed_content : undefined,
     size_bytes: file.size,
+    file,
   };
 }
 
@@ -460,35 +481,32 @@ export async function attachFilesToIncident(
   attachments: UploadedAttachment[],
   signal?: AbortSignal
 ): Promise<{ attached: number; attachment_ids: string[] }> {
-  const attachmentIds = attachments.map((a) => a.attachment_id);
-  const res = await fetchWithTimeout(
-    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/attachments`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify({
-        attachment_ids: attachmentIds,
-        attachments: attachments.map((a) => ({
-          attachment_id: a.attachment_id,
-          filename: a.filename,
-          format: a.format,
-          char_count: a.char_count,
-          pii_masked_count: a.pii_masked_count,
-          preview: a.preview,
-          scrubbed_content: a.scrubbed_content,
-        })),
-      }),
-    },
-    15000
-  );
-  if (res.status === 404 || res.status === 405) {
-    return { attached: 0, attachment_ids: attachmentIds };
+  const serverIds: string[] = [];
+  for (const att of attachments) {
+    if (!att.file) {
+      serverIds.push(att.attachment_id);
+      continue;
+    }
+    const form = new FormData();
+    form.append('file', att.file);
+    const res = await fetchWithTimeout(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/attachments`,
+      {
+        method: 'POST',
+        body: form,
+        signal,
+      },
+      20000
+    );
+    const raw = await parseJsonOrThrow<Record<string, any>>(
+      res,
+      `Failed to attach ${att.filename} to incident`
+    );
+    serverIds.push(String(raw.attachment_id || att.attachment_id));
   }
-  const raw = await parseJsonOrThrow<Record<string, any>>(res, 'Failed to attach files to incident');
   return {
-    attached: Number(raw.attached ?? attachments.length),
-    attachment_ids: Array.isArray(raw.attachment_ids) ? raw.attachment_ids : attachmentIds,
+    attached: serverIds.length,
+    attachment_ids: serverIds,
   };
 }
 
@@ -558,7 +576,7 @@ export async function getIncidentDetail(
   const res = await fetchWithTimeout(
     `${API_BASE}/incidents/${encodeURIComponent(incidentId)}`,
     { signal },
-    10000
+    18000
   );
   const raw = await parseJsonOrThrow<Record<string, any>>(res, 'Failed to load incident details');
   if (raw.incident) {
@@ -631,8 +649,10 @@ export function subscribeIncidentEvents(
 
   const source = new EventSource(url, { withCredentials: true });
   let highestSeq = lastSeq;
+  let errorStreak = 0;
 
   const handleRaw = (e: MessageEvent) => {
+    errorStreak = 0;
     try {
       const parsed = JSON.parse(e.data) as CanonicalEventEnvelope;
       if (typeof parsed.seq === 'number') {
@@ -679,7 +699,20 @@ export function subscribeIncidentEvents(
   ];
   eventNames.forEach((name) => source.addEventListener(name, handleRaw));
   source.onmessage = handleRaw;
-  source.onerror = (err) => {
+  source.onerror = async (err) => {
+    errorStreak += 1;
+    if (errorStreak >= 3 || source.readyState === EventSource.CLOSED) {
+      source.close();
+      try {
+        const probe = await fetchWithTimeout(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {}, 6000);
+        if (probe.status === 401) {
+          setStoredSession(null);
+          notifyAuthExpired('Session expired');
+        }
+      } catch {
+        // ignore probe failure after close
+      }
+    }
     if (onError) onError(err);
   };
 
@@ -913,8 +946,7 @@ export async function runEvaluationSuite(
 
 export async function verifyAudit(): Promise<{ valid: boolean; entries_checked: number; message: string }> {
   const res = await fetchWithTimeout(`${API_BASE}/audit/verify`);
-  if (!res.ok) throw new Error('Failed to verify audit chain');
-  return res.json();
+  return parseJsonOrThrow(res, 'Failed to verify audit chain');
 }
 
 export async function getAuditChain(investigationId?: string): Promise<AuditChainEntry[]> {
@@ -922,8 +954,7 @@ export async function getAuditChain(investigationId?: string): Promise<AuditChai
     ? `${API_BASE}/audit/chain?investigation_id=${encodeURIComponent(investigationId)}`
     : `${API_BASE}/audit/chain`;
   const res = await fetchWithTimeout(url);
-  if (!res.ok) throw new Error('Failed to fetch audit chain');
-  return res.json();
+  return parseJsonOrThrow(res, 'Failed to fetch audit chain');
 }
 
 export async function startInvestigation(req: InvestigationCreateRequest): Promise<string> {

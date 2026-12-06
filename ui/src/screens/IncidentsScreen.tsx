@@ -132,8 +132,9 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            disabled={loading}
             onClick={fetchIncidents}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             <span>Refresh</span>
@@ -220,20 +221,49 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
       </div>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)]">
-          {error}
+        <div role="alert" className="p-3 rounded-xl bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-xs text-[var(--cc-danger-fg)] flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={fetchIncidents}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] font-semibold hover:opacity-90 disabled:opacity-50"
+          >
+            Retry
+          </button>
         </div>
       )}
 
-      {filtered.length === 0 ? (
+      {loading && filtered.length === 0 ? (
+        <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-8 text-center space-y-2 shadow-[var(--cc-shadow-sm)]">
+          <RefreshCw className="w-5 h-5 animate-spin text-[var(--cc-accent-fg)] mx-auto" aria-hidden="true" />
+          <p className="text-xs sm:text-sm text-[var(--cc-text-muted)]">Loading tenant incidents…</p>
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="rounded-2xl border border-[var(--cc-border)] bg-[var(--cc-surface)] p-8 text-center space-y-3 shadow-[var(--cc-shadow-sm)]">
           <h2 className="text-base font-semibold text-[var(--cc-text)]">
             {incidents.length === 0 ? 'No incidents recorded in this session' : 'No incidents match active filters'}
           </h2>
           <p className="text-xs sm:text-sm text-[var(--cc-text-muted)] max-w-lg mx-auto">
-            Trigger a synthetic transfer in the Sandbox or ask CauseCall in the Workspace to create a real trace-linked incident.
+            {incidents.length === 0
+              ? 'Trigger a synthetic transfer in the Sandbox or ask CauseCall in the Workspace to create a real trace-linked incident.'
+              : 'Adjust or clear your active status, severity, owner, or search filters to view recorded incidents.'}
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+            {incidents.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('ALL');
+                  setSeverityFilter('ALL');
+                  setOwnerFilter('');
+                  setSearchQuery('');
+                }}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)] text-sm font-medium"
+              >
+                Clear Filters
+              </button>
+            )}
             <button
               type="button"
               onClick={onNavigateSandbox}
@@ -247,7 +277,8 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
       ) : (
         <div className="space-y-3">
           {filtered.map((inc) => {
-            const isPriorVerified = inc.status === 'RESOLVED' || Boolean(inc.verified_report_ref);
+            const isResolved = inc.status === 'RESOLVED';
+            const hasVerifiedRootCause = !isResolved && Boolean(inc.verified_report_ref);
             return (
               <article
                 key={inc.incident_id}
@@ -258,10 +289,15 @@ export const IncidentsScreen: React.FC<IncidentsScreenProps> = ({
                     <span className="font-mono text-xs font-bold text-[var(--cc-accent-fg)]">{inc.incident_id}</span>
                     <IncidentStatusBadge status={inc.status} />
                     <SeverityBadge severity={inc.severity} />
-                    {isPriorVerified && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border border-[var(--cc-warning-border)]">
+                    {isResolved && inc.verified_report_ref && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border border-[var(--cc-success-border)]">
                         <AlertTriangle className="w-3 h-3" aria-hidden="true" />
                         <span>Verified Resolution Recorded</span>
+                      </span>
+                    )}
+                    {hasVerifiedRootCause && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border border-[var(--cc-accent-border)]">
+                        <span>Root Cause Verified</span>
                       </span>
                     )}
                   </div>

@@ -118,15 +118,22 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
             {currentPolicy.label}
           </span>
           <span className={`text-xl font-mono font-bold ${bandConfig.color}`}>
-            {trust.score.toFixed(2)}
+            {(typeof trust.score === 'number' && Number.isFinite(trust.score) ? trust.score : 0).toFixed(2)}
           </span>
         </div>
       </div>
 
-      <div className="w-full h-2 bg-[var(--cc-surface)] rounded-full overflow-hidden border border-[var(--cc-border)] my-2">
+      <div
+        role="progressbar"
+        aria-label="Trust confidence score"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(scorePct)}
+        className="w-full h-2 bg-[var(--cc-surface)] rounded-full overflow-hidden border border-[var(--cc-border)] my-2"
+      >
         <div
           className={`h-full ${bandConfig.bar} transition-all duration-500`}
-          style={{ width: `${Math.min(100, Math.max(5, scorePct))}%` }}
+          style={{ width: `${scorePct <= 0 ? 0 : Math.min(100, Math.max(4, scorePct))}%` }}
         />
       </div>
 
@@ -148,8 +155,9 @@ export const TrustMeter: React.FC<TrustMeterProps> = ({ trust }) => {
       <div className="mt-3 pt-2 border-t border-[var(--cc-border)]">
         <button
           type="button"
+          aria-expanded={showBreakdown}
           onClick={() => setShowBreakdown(!showBreakdown)}
-          className="flex items-center justify-between w-full text-[11px] font-medium text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] transition-colors"
+          className="min-h-[36px] flex items-center justify-between w-full text-[11px] font-medium text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] transition-colors"
         >
           <span className="flex items-center gap-1.5">
             <Info className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
