@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "timestamp_utc": "2026-12-05T06:33:48.487147+00:00",
+  "timestamp_utc": "2026-12-05T11:36:42.576923+00:00",
   "offline": false,
   "repo_root": "C:\\Users\\Admin\\Dev\\causecall",
   "summary": {
-    "pass": 6,
-    "blocked": 7,
+    "pass": 7,
+    "blocked": 6,
     "skipped": 0,
     "overall": "BLOCKED"
   },
@@ -40,8 +40,8 @@
     "git": {
       "status": "PASS",
       "version": "git version 2.51.0.windows.1",
-      "branch": "integration/causecall",
-      "head_sha": "fcce84e60ef5fb64a9c2155bea445b1d321802fe"
+      "branch": "feat/causecall-release",
+      "head_sha": "ff66c60a7e6d6cd5a9c0a87815c8ba7065ae7d04"
     },
     "docker": {
       "status": "BLOCKED",
@@ -52,9 +52,12 @@
       "notes": "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
     },
     "gcloud": {
-      "status": "BLOCKED",
-      "installed": false,
-      "notes": "gcloud CLI not found in PATH"
+      "status": "PASS",
+      "installed": true,
+      "version": "Google Cloud SDK 594.0.1",
+      "active_account": "maheshmettireddy55@gmail.com",
+      "configured_project": "causecall",
+      "offline": false
     },
     "github_cli": {
       "status": "PASS",
@@ -73,9 +76,12 @@
       "api_key_present": false,
       "use_vertexai": false,
       "project_configured": false,
-      "location": "us-central1",
-      "text_model": "gemini-2.5-flash",
-      "live_model": "gemini-live-2.5-flash-native-audio",
+      "location": "global",
+      "live_location": "asia-south1",
+      "text_model": "gemini-4-hydrogen",
+      "pro_model": "gemini-4-argon",
+      "live_model": "gemini-3.8-live",
+      "evidence_bucket": "causecall-evidence-artifacts",
       "status": "BLOCKED",
       "notes": "Missing configuration: GEMINI_API_KEY (or Vertex AI config)"
     },

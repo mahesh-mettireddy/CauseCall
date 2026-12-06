@@ -2,8 +2,10 @@ import {
   CanonicalEventEnvelope,
   DemoSessionInfo,
   IncidentRecord,
+  IndependentVerificationSummary,
   OperationRecord,
   ProposalRecord,
+  RoutingDecision,
   SandboxRegressionResult,
   SandboxTransactionResult,
   SandboxTransferRequest,
@@ -17,6 +19,9 @@ import {
   ReportOutput,
   ScenarioMeta,
   SSEEvent,
+  SteeringAction,
+  TurnMeasurements,
+  UploadedAttachment,
 } from './types';
 
 const API_BASE = '/api';
@@ -26,16 +31,59 @@ const SESSION_STORAGE_KEY = 'causecall_demo_session';
 // Session & CSRF state (never persisted in localStorage)
 // ---------------------------------------------------------------------------
 
+export type SessionLifecycleState =
+  | 'initializing'
+  | 'active'
+  | 'expiring'
+  | 'renewing'
+  | 'expired'
+  | 'unavailable'
+  | 'quota_exhausted';
+
 let activeSession: DemoSessionInfo | null = null;
+let inFlightBootstrap: Promise<DemoSessionInfo> | null = null;
+let inFlightRenew: Promise<DemoSessionInfo> | null = null;
+const authExpiredListeners = new Set<(reason: string) => void>();
+
+export function onAuthExpired(listener: (reason: string) => void): () => void {
+  authExpiredListeners.add(listener);
+  return () => authExpiredListeners.delete(listener);
+}
+
+function notifyAuthExpired(reason: string): void {
+  authExpiredListeners.forEach((fn) => {
+    try {
+      fn(reason);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function getEffectiveSessionExpiryMs(session: DemoSessionInfo | null): number | null {
+  if (!session) return null;
+  const absMs = Date.parse(session.expires_at);
+  const idleMs = session.idle_expires_at ? Date.parse(session.idle_expires_at) : absMs;
+  const candidates = [absMs, idleMs].filter((n) => !Number.isNaN(n));
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
 
 export function getStoredSession(): DemoSessionInfo | null {
-  if (activeSession) return activeSession;
+  if (activeSession) {
+    const eff = getEffectiveSessionExpiryMs(activeSession);
+    if (eff !== null && eff > Date.now()) {
+      return activeSession;
+    }
+    activeSession = null;
+  }
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as DemoSessionInfo;
     if (parsed && parsed.session_id && parsed.expires_at) {
-      if (Date.parse(parsed.expires_at) > Date.now()) {
+      const eff = getEffectiveSessionExpiryMs(parsed);
+      if (eff !== null && eff > Date.now()) {
         activeSession = parsed;
         return parsed;
       }
@@ -87,12 +135,17 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const externalSignal = init.signal;
   if (externalSignal?.aborted) {
-    controller.abort();
+    controller.abort(externalSignal.reason ?? new DOMException('Request aborted', 'AbortError'));
   }
-  const onExternalAbort = () => controller.abort();
+  const onExternalAbort = () =>
+    controller.abort(externalSignal?.reason ?? new DOMException('Request aborted', 'AbortError'));
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
   try {
     const session = getStoredSession();
     const headers = new Headers(init.headers || {});
@@ -108,6 +161,21 @@ async function fetchWithTimeout(
       credentials: 'include',
       signal: controller.signal,
     });
+  } catch (err) {
+    if (timedOut) {
+      throw new CauseCallApiError('Request timed out — please retry.', {
+        status: 408,
+        code: 'REQUEST_TIMEOUT',
+        retryable: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (typeof err === 'string') {
+      throw new CauseCallApiError(err, { status: 0, code: 'NETWORK_ERROR', retryable: true });
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
     externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -130,6 +198,10 @@ async function parseJsonOrThrow<T>(res: Response, fallbackMessage: string): Prom
       : typeof body.message === 'string'
         ? body.message
         : fallbackMessage;
+  if (res.status === 401) {
+    setStoredSession(null);
+    notifyAuthExpired(detail || 'Session expired');
+  }
   throw new CauseCallApiError(detail || fallbackMessage, {
     status: res.status,
     code: typeof body.code === 'string' ? body.code : undefined,
@@ -174,6 +246,7 @@ export interface VoiceLiveStatusInfo {
   audio_output_sample_rate: number;
   max_frame_bytes: number;
   default_voice_quota_seconds: number;
+  supported_languages?: string[];
   synthetic_only: boolean;
   disclosure: string;
 }
@@ -204,26 +277,69 @@ export async function getVoiceLiveStatus(signal?: AbortSignal): Promise<VoiceLiv
 }
 
 export async function createDemoSession(payload: {
-  mode: 'reviewer' | 'guest';
+  mode: 'visitor' | 'reviewer' | 'guest';
   access_code?: string;
   reviewer_label?: string;
 }): Promise<DemoSessionInfo> {
-  const res = await fetchWithTimeout(
-    `${API_BASE}/demo/session`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: payload.mode,
-        access_code: payload.access_code || undefined,
-        reviewer_label: payload.reviewer_label || 'reviewer',
-      }),
-    },
-    10000
-  );
-  const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Session initialization failed');
+  if (inFlightBootstrap && payload.mode === 'visitor' && !payload.access_code) {
+    return inFlightBootstrap;
+  }
+  const run = (async () => {
+    const defaultLabel =
+      payload.mode === 'visitor' ? 'visitor' : payload.mode === 'guest' ? 'guest' : 'reviewer';
+    const res = await fetchWithTimeout(
+      `${API_BASE}/demo/session`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: payload.mode,
+          access_code: payload.access_code || undefined,
+          reviewer_label: payload.reviewer_label || defaultLabel,
+        }),
+      },
+      10000
+    );
+    const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Session initialization failed');
+    setStoredSession(info);
+    return info;
+  })();
+  if (payload.mode === 'visitor' && !payload.access_code) {
+    inFlightBootstrap = run;
+    try {
+      return await run;
+    } finally {
+      if (inFlightBootstrap === run) inFlightBootstrap = null;
+    }
+  }
+  return run;
+}
+
+export async function getDemoSession(signal?: AbortSignal): Promise<DemoSessionInfo> {
+  const res = await fetchWithTimeout(`${API_BASE}/demo/session`, { signal }, 8000);
+  const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Failed to refresh session');
   setStoredSession(info);
   return info;
+}
+
+export async function renewDemoSession(): Promise<DemoSessionInfo> {
+  if (inFlightRenew) return inFlightRenew;
+  const run = (async () => {
+    const res = await fetchWithTimeout(
+      `${API_BASE}/demo/session/renew`,
+      { method: 'POST' },
+      8000
+    );
+    const info = await parseJsonOrThrow<DemoSessionInfo>(res, 'Failed to renew session');
+    setStoredSession(info);
+    return info;
+  })();
+  inFlightRenew = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightRenew === run) inFlightRenew = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +411,142 @@ export interface TurnResponsePayload {
   proposal_id?: string | null;
   artifacts: TypedArtifact[];
   abstention_reason?: string | null;
+  routing?: RoutingDecision | null;
+  independent_verification?: IndependentVerificationSummary | null;
+  measurements?: TurnMeasurements;
+}
+
+export async function createIncident(
+  payload: {
+    title: string;
+    description: string;
+    severity?: 'P1' | 'P2' | 'P3' | 'P4';
+    trace_id?: string;
+    bad_sha?: string;
+    owner_team?: string;
+  },
+  signal?: AbortSignal
+): Promise<IncidentRecord> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        severity: 'P2',
+        owner_team: 'team-payments',
+        ...payload,
+      }),
+    },
+    15000
+  );
+  return parseJsonOrThrow<IncidentRecord>(res, 'Failed to create incident');
+}
+
+export async function uploadIngestFile(
+  file: File,
+  signal?: AbortSignal
+): Promise<UploadedAttachment> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetchWithTimeout(
+    `${API_BASE}/ingest/upload`,
+    {
+      method: 'POST',
+      body: form,
+      signal,
+    },
+    20000
+  );
+  const raw = await parseJsonOrThrow<Record<string, any>>(res, `Failed to upload ${file.name}`);
+  return {
+    attachment_id: String(
+      raw.attachment_id ||
+        `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+    ),
+    filename: String(raw.filename || file.name),
+    format: String(raw.format || 'text'),
+    char_count: Number(raw.char_count || 0),
+    pii_masked_count: Number(raw.pii_masked_count || 0),
+    preview: String(raw.preview || ''),
+    scrubbed_content: typeof raw.scrubbed_content === 'string' ? raw.scrubbed_content : undefined,
+    size_bytes: file.size,
+    file,
+  };
+}
+
+export async function attachFilesToIncident(
+  incidentId: string,
+  attachments: UploadedAttachment[],
+  signal?: AbortSignal
+): Promise<{ attached: number; attachment_ids: string[] }> {
+  const serverIds: string[] = [];
+  for (const att of attachments) {
+    if (!att.file) {
+      serverIds.push(att.attachment_id);
+      continue;
+    }
+    const form = new FormData();
+    form.append('file', att.file);
+    const res = await fetchWithTimeout(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/attachments`,
+      {
+        method: 'POST',
+        body: form,
+        signal,
+      },
+      20000
+    );
+    const raw = await parseJsonOrThrow<Record<string, any>>(
+      res,
+      `Failed to attach ${att.filename} to incident`
+    );
+    const assignedId = String(raw.attachment_id || att.attachment_id);
+    att.attachment_id = assignedId;
+    att.file = undefined;
+    serverIds.push(assignedId);
+  }
+  return {
+    attached: serverIds.length,
+    attachment_ids: serverIds,
+  };
+}
+
+export async function pauseIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/pause`,
+    { method: 'POST', signal },
+    10000
+  );
+  return parseJsonOrThrow(res, 'Failed to pause investigation');
+}
+
+export async function resumeIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/resume`,
+    { method: 'POST', signal },
+    90000
+  );
+  return parseJsonOrThrow(res, 'Failed to resume investigation');
+}
+
+export async function stopIncident(
+  incidentId: string,
+  signal?: AbortSignal
+): Promise<{ status: string; incident_id: string }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/stop`,
+    { method: 'POST', signal },
+    10000
+  );
+  return parseJsonOrThrow(res, 'Failed to stop investigation');
 }
 
 export async function listIncidents(params?: {
@@ -327,7 +579,7 @@ export async function getIncidentDetail(
   const res = await fetchWithTimeout(
     `${API_BASE}/incidents/${encodeURIComponent(incidentId)}`,
     { signal },
-    10000
+    18000
   );
   const raw = await parseJsonOrThrow<Record<string, any>>(res, 'Failed to load incident details');
   if (raw.incident) {
@@ -363,6 +615,9 @@ export async function submitIncidentTurn(
     client_request_id: string;
     modality?: 'text' | 'voice' | 'a2a';
     language_hint?: string;
+    steering_action?: SteeringAction;
+    read_only?: boolean;
+    attachment_ids?: string[];
   },
   signal?: AbortSignal
 ): Promise<TurnResponsePayload> {
@@ -377,7 +632,7 @@ export async function submitIncidentTurn(
         ...payload,
       }),
     },
-    30000
+    90000
   );
   return parseJsonOrThrow<TurnResponsePayload>(res, 'Failed to process conversation turn');
 }
@@ -397,8 +652,11 @@ export function subscribeIncidentEvents(
 
   const source = new EventSource(url, { withCredentials: true });
   let highestSeq = lastSeq;
+  let rapidErrorStreak = 0;
+  let lastErrorAt = 0;
 
   const handleRaw = (e: MessageEvent) => {
+    rapidErrorStreak = 0;
     try {
       const parsed = JSON.parse(e.data) as CanonicalEventEnvelope;
       if (typeof parsed.seq === 'number') {
@@ -413,6 +671,13 @@ export function subscribeIncidentEvents(
 
   const eventNames = [
     'turn_started',
+    'turn_paused',
+    'turn_resumed',
+    'turn_cancelled',
+    'route_selected',
+    'specialist_started',
+    'independent_verification',
+    'investigation_redirected',
     'transcript_partial',
     'transcript_final',
     'tool_started',
@@ -425,6 +690,7 @@ export function subscribeIncidentEvents(
     'proposal_invalidated',
     'decision_recorded',
     'operation_reserved',
+    'action_executing',
     'effect_pending',
     'effect_verified',
     'effect_unknown',
@@ -433,16 +699,71 @@ export function subscribeIncidentEvents(
     'regression_completed',
     'incident_resolved',
     'incident_reopened',
-    'turn_cancelled',
     'error',
   ];
   eventNames.forEach((name) => source.addEventListener(name, handleRaw));
   source.onmessage = handleRaw;
-  source.onerror = (err) => {
+  source.onerror = async (err) => {
+    const now = Date.now();
+    // Server cleanly closes SSE stream after ~25s idle heartbeats; only count rapid consecutive failures
+    if (lastErrorAt > 0 && now - lastErrorAt < 8000) {
+      rapidErrorStreak += 1;
+    } else {
+      rapidErrorStreak = 1;
+    }
+    lastErrorAt = now;
+    try {
+      const probe = await fetchWithTimeout(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, {}, 6000);
+      if (probe.status === 401) {
+        source.close();
+        setStoredSession(null);
+        notifyAuthExpired('Session expired');
+        return;
+      }
+    } catch {
+      // keep error streak logic below
+    }
+    if (rapidErrorStreak >= 3 || source.readyState === EventSource.CLOSED) {
+      source.close();
+    }
     if (onError) onError(err);
   };
 
   return () => source.close();
+}
+
+export interface ProposalDiffFile {
+  path: string;
+  source_version: string;
+  target_version: string;
+  digest?: string | null;
+  available: boolean;
+  unified_diff: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface ProposalDiffResponse {
+  proposal_id: string;
+  incident_id: string;
+  incident_revision: number;
+  action_revision: number;
+  artifact_digest?: string | null;
+  available: boolean;
+  reason?: string;
+  files: ProposalDiffFile[];
+}
+
+export async function getProposalDiff(
+  proposalId: string,
+  signal?: AbortSignal
+): Promise<ProposalDiffResponse> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/proposals/${encodeURIComponent(proposalId)}/diff`,
+    { signal },
+    10000
+  );
+  return parseJsonOrThrow<ProposalDiffResponse>(res, 'Failed to load remediation diff');
 }
 
 export async function createProposal(
@@ -542,9 +863,31 @@ export async function verifyIncidentClose(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ artifact_id: 'fixed', ...payload }),
     },
-    30000
+    45000
   );
   return parseJsonOrThrow(res, 'Verification and close failed');
+}
+
+export interface IncidentReportExportResponse {
+  report?: Record<string, any>;
+  gcs_export?: {
+    configured?: boolean;
+    bucket?: string;
+    uri?: string;
+    exported?: boolean;
+  } | null;
+}
+
+export async function exportIncidentReport(
+  incidentId: string,
+  exportGcs = true
+): Promise<IncidentReportExportResponse> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/report?export_gcs=${exportGcs ? 'true' : 'false'}`,
+    {},
+    20000
+  );
+  return parseJsonOrThrow(res, 'Failed to export redacted incident report');
 }
 
 export interface ScopedAuditBundle {
@@ -581,7 +924,7 @@ export async function getIncidentAudit(incidentId: string): Promise<AuditChainEn
 }
 
 // ---------------------------------------------------------------------------
-// Legacy TriagePilot exports (preserved so existing screens continue compiling)
+// Investigation & Connector Compatibility Exports
 // ---------------------------------------------------------------------------
 
 export async function getScenarios(): Promise<ScenarioMeta[]> {
@@ -616,8 +959,7 @@ export async function runEvaluationSuite(
 
 export async function verifyAudit(): Promise<{ valid: boolean; entries_checked: number; message: string }> {
   const res = await fetchWithTimeout(`${API_BASE}/audit/verify`);
-  if (!res.ok) throw new Error('Failed to verify audit chain');
-  return res.json();
+  return parseJsonOrThrow(res, 'Failed to verify audit chain');
 }
 
 export async function getAuditChain(investigationId?: string): Promise<AuditChainEntry[]> {
@@ -625,8 +967,7 @@ export async function getAuditChain(investigationId?: string): Promise<AuditChai
     ? `${API_BASE}/audit/chain?investigation_id=${encodeURIComponent(investigationId)}`
     : `${API_BASE}/audit/chain`;
   const res = await fetchWithTimeout(url);
-  if (!res.ok) throw new Error('Failed to fetch audit chain');
-  return res.json();
+  return parseJsonOrThrow(res, 'Failed to fetch audit chain');
 }
 
 export async function startInvestigation(req: InvestigationCreateRequest): Promise<string> {

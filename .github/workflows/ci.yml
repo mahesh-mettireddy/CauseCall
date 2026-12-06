@@ -25,12 +25,12 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.lock
 
       - name: Compile-check QA and release scripts
         run: |
@@ -72,3 +72,51 @@ jobs:
         working-directory: ui
         continue-on-error: true
         run: npm audit --omit=dev
+
+  container-vuln-scan:
+    name: Container Build & Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build CauseCall main image for scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: causecall-ci:main
+          build-args: |
+            CAUSECALL_GIT_SHA=${{ github.sha }}
+
+      - name: Build CauseCall sandbox image for scan
+        uses: docker/build-push-action@v6
+        with:
+          context: transfers-demo-app
+          file: transfers-demo-app/Dockerfile
+          load: true
+          tags: causecall-ci:sandbox
+          build-args: |
+            SANDBOX_GIT_SHA=${{ github.sha }}
+
+      - name: Scan main image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: causecall-ci:main
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Scan sandbox image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: causecall-ci:sandbox
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL

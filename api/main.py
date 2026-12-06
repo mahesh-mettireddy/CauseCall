@@ -1,8 +1,8 @@
 """
 api/main.py
 -----------
-FastAPI application for TriagePilot.
-Exposes the complete REST & SSE API for the React Cockpit and evaluation suite.
+FastAPI application for CauseCall.
+Exposes REST, SSE, WebSocket voice, MCP, and A2A interfaces for incident investigation and governed remediation.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ from engine.adapters.live_adapter import (
     sync_live_workspace,
     update_and_commit_live_file,
 )
-from engine.adk_orchestration import ADK_AVAILABLE, describe_adk_swarm
+from engine.agents.specialists import describe_langgraph_swarm
 from engine.orchestrator import InvestigationManager, get_manager
 from engine.ai_runtime import get_ai_runtime
 from engine.persistence import get_investigation_store
@@ -64,14 +64,15 @@ from engine.schemas import (
     InvestigationCreateRequest,
     ReportOutput,
 )
-from eval.ablations import get_ablation_benchmarks
-from eval.runner import GOLDEN_SCENARIOS_TRUTH, run_all_evals
 
-logger = logging.getLogger("triagepilot.api")
+logger = logging.getLogger("causecall.api")
 configure_structured_logging()
 
 def _wire_causecall_app_state(target_app: FastAPI) -> None:
-    """Bind shared CauseCall store, sandbox client, voice deps, and voice approval callback."""
+    """Bind shared CauseCall store, sandbox client, workflow, and voice read/propose tool deps."""
+    from causecall.action_service import ActionService
+    from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+
     store = getattr(target_app.state, "causecall_store", None) or getattr(target_app.state, "state_store", None)
     if store is None:
         store = get_state_store()
@@ -80,50 +81,29 @@ def _wire_causecall_app_state(target_app: FastAPI) -> None:
 
     sandbox = getattr(target_app.state, "sandbox_client", None) or resolve_default_sandbox_client()
     target_app.state.sandbox_client = sandbox
-    target_app.state.voice_tool_deps = VoiceToolDeps(state_store=store, sandbox_client=sandbox)
 
-    async def _voice_approval_executor(
-        *,
-        session: DemoSessionInfo,
-        proposal: Dict[str, Any],
-        confirmation_phrase: str,
-    ) -> Dict[str, Any]:
-        proposal_id = str(proposal.get("proposal_id") or "").strip()
-        if not proposal_id:
-            raise ValueError("Missing proposal_id for voice confirmation")
-        prop = store.get_proposal(session.tenant_id, proposal_id)
-        if prop is None:
-            raise ValueError(f"Proposal {proposal_id} not found for tenant")
-        cur_sandbox = getattr(target_app.state, "sandbox_client", None) or resolve_default_sandbox_client()
-        action_svc = ActionService(
-            store=store,
-            sandbox_client=cur_sandbox,
-            github_provider=getattr(target_app.state, "github_provider", None) or GitHubProvider(),
-            jira_provider=getattr(target_app.state, "jira_provider", None) or JiraProvider(),
-            event_publisher=_EVENT_BUS.publish,
-        )
-        decision_req = ProposalDecisionRequest(
-            decision="approve",
-            challenge_id=str(proposal.get("challenge_id") or prop.challenge_id),
-            expected_incident_revision=int(proposal.get("incident_revision") or prop.incident_revision),
-            expected_action_revision=int(proposal.get("action_revision") or prop.action_revision),
-            expected_hash=str(proposal.get("canonical_hash") or prop.canonical_hash),
-            client_request_id=f"voice-{uuid.uuid4().hex[:10]}",
-            confirmation_phrase=confirmation_phrase,
-        )
-        prop_out, op = action_svc.decide(
-            session=session,
-            proposal_id=proposal_id,
-            decision=decision_req,
-        )
-        if op is not None:
-            op = await action_svc.execute_operation(session.tenant_id, op.operation_id)
-        return {
-            "proposal": prop_out.model_dump(mode="json"),
-            "operation": op.model_dump(mode="json") if op is not None else None,
-        }
+    action_service = getattr(target_app.state, "action_service", None) or ActionService(
+        store=store,
+        sandbox_client=sandbox,
+        event_publisher=_EVENT_BUS.publish,
+    )
+    target_app.state.action_service = action_service
 
-    target_app.state.voice_approval_executor = _voice_approval_executor
+    workflow = getattr(target_app.state, "workflow", None) or CauseCallWorkflow(
+        store=store,
+        action_service=action_service,
+        sandbox_client=sandbox,
+        coordinator=get_turn_coordinator(),
+        event_publisher=_EVENT_BUS.publish,
+    )
+    target_app.state.workflow = workflow
+
+    target_app.state.voice_tool_deps = VoiceToolDeps(
+        state_store=store,
+        sandbox_client=sandbox,
+        workflow=workflow,
+        action_service=action_service,
+    )
 
 
 @asynccontextmanager
@@ -134,11 +114,22 @@ async def _lifespan(target_app: FastAPI) -> AsyncIterator[None]:
         yield
 
 
+def _api_docs_enabled() -> bool:
+    mode = os.getenv("CAUSECALL_MODE", "local").strip().lower()
+    raw_flag = os.getenv("CAUSECALL_ENABLE_API_DOCS", "").strip().lower()
+    if mode == "local":
+        return raw_flag not in {"0", "false", "no", "off"}
+    return raw_flag in {"1", "true", "yes", "on"}
+
+
 app = FastAPI(
     title="CauseCall API",
     description="Voice-First Root-Cause Triage & Governed Remediation Platform",
     version="2.0.0",
     lifespan=_lifespan,
+    docs_url="/docs" if _api_docs_enabled() else None,
+    redoc_url="/redoc" if _api_docs_enabled() else None,
+    openapi_url="/openapi.json" if _api_docs_enabled() else None,
 )
 
 app.include_router(causecall_router)
@@ -173,6 +164,10 @@ class RequestSizeLimitMiddleware:
             return
 
         path = str(scope.get("path") or "")
+        if not _api_docs_enabled() and path in {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}:
+            resp = JSONResponse(status_code=404, content={"detail": "Not Found"})
+            await resp(scope, receive, send)
+            return
         default_max = int(
             os.getenv("CAUSECALL_MAX_REQUEST_BYTES")
             or os.getenv("TRIAGEPILOT_MAX_REQUEST_BYTES")
@@ -395,6 +390,18 @@ async def health_check() -> Dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/health")
+async def detailed_health_check() -> Dict[str, Any]:
+    """Health check with native LangGraph swarm metadata."""
+    swarm = describe_langgraph_swarm()
+    return {
+        "status": "ok",
+        "orchestrator": "LangGraph",
+        "langgraph": swarm,
+        "adk": swarm,
+    }
+
+
 @app.get("/readyz")
 async def readiness_check(request: Request) -> Dict[str, Any]:
     """Report dependency configuration without exposing credentials."""
@@ -410,7 +417,7 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
     ai_ready = not live_required or runtime.status.mode in {"vertex_ai", "api_key"}
 
     voice_injected = getattr(request.app.state, "voice_live_client", None) is not None
-    voice_cfg = resolve_live_provider_config(has_injected_client=voice_injected)
+    voice_cfg = resolve_live_provider_config(has_injected_client=voice_injected, store=cc_store)
     sandbox = getattr(request.app.state, "sandbox_client", None) or resolve_default_sandbox_client()
     sandbox_ready = False
     sandbox_error: Optional[str] = None
@@ -428,23 +435,32 @@ async def readiness_check(request: Request) -> Dict[str, Any]:
 
     cc_store_ready = bool(getattr(cc_store, "ready", True))
     state_backend_name = getattr(cc_store, "backend_name", None) or store.mode
-    ready = ai_ready and store.ready and cc_store_ready
+    runtime_cfg = cc_store.get_runtime_quota_config() if hasattr(cc_store, "get_runtime_quota_config") else None
+    daily_usage = cc_store.get_daily_usage() if hasattr(cc_store, "get_daily_usage") else {}
+    emergency_paused = bool(getattr(runtime_cfg, "emergency_shutdown", False))
+    ready = ai_ready and store.ready and cc_store_ready and not emergency_paused
     default_repo = (os.getenv("GITHUB_SANDBOX_REPO") or os.getenv("GITHUB_REPO") or "mahesh-mettireddy/causecall").strip()
     default_jira = (os.getenv("JIRA_PROJECT") or "CAUSE").strip().upper()
     payload = {
-        "status": "ok" if ready else "not_ready",
+        "status": "paused" if emergency_paused else ("ok" if ready else "not_ready"),
         "git_sha": os.getenv("CAUSECALL_GIT_SHA", "dev"),
         "ai_mode": runtime.status.mode,
         "ai_configured": runtime.status.configured,
         "execution_mode": requested_execution,
         "ai_ready": ai_ready,
-        "live_ready": bool(voice_cfg.configured or runtime.status.configured),
+        "live_ready": bool(voice_cfg.configured or (runtime.status.configured and not emergency_paused)),
         "voice_live": {
             "configured": voice_cfg.configured,
             "mode": voice_cfg.mode,
             "model": voice_cfg.model,
             "location": voice_cfg.location,
             "reason": voice_cfg.reason,
+        },
+        "runtime_quotas": {
+            **(runtime_cfg.model_dump(mode="json") if runtime_cfg is not None else {}),
+            "daily_session_count": daily_usage.get("session_count", 0),
+            "daily_voice_seconds_used": daily_usage.get("voice_seconds_used", 0),
+            "active_voice_leases": cc_store.count_active_voice_leases() if hasattr(cc_store, "count_active_voice_leases") else 0,
         },
         "sandbox_ready": sandbox_ready,
         "sandbox_error": sandbox_error,
@@ -574,8 +590,9 @@ async def record_decision(
 
 
 @app.get("/api/scenarios")
-async def list_scenarios() -> List[Dict[str, Any]]:
+async def list_scenarios(request: Request) -> List[Dict[str, Any]]:
     """List the 8 Golden Scenarios with tags, metadata, and authentic customer ticket text."""
+    _require_legacy_route_access(request, mutate=False)
     import json
     enriched: List[Dict[str, Any]] = []
     for item in SCENARIOS_METADATA:
@@ -601,8 +618,9 @@ async def list_scenarios() -> List[Dict[str, Any]]:
 
 
 @app.get("/api/bundles/{scenario_id}/attachments/{filename}")
-async def get_bundle_attachment(scenario_id: str, filename: str) -> Response:
+async def get_bundle_attachment(request: Request, scenario_id: str, filename: str) -> Response:
     """Serve visual evidence attachments (e.g. S06 screenshot.png) with strict path validation."""
+    _require_legacy_route_access(request, mutate=False)
     import re as _re
     from fastapi.responses import FileResponse
 
@@ -619,8 +637,9 @@ async def get_bundle_attachment(scenario_id: str, filename: str) -> Response:
 
 
 @app.get("/api/profile")
-async def get_system_profile() -> Dict[str, Any]:
+async def get_system_profile(request: Request) -> Dict[str, Any]:
     """Return the active system profile configuration."""
+    _require_legacy_route_access(request, mutate=False)
     if _PROFILE_PATH.exists():
         try:
             return yaml.safe_load(_PROFILE_PATH.read_text(encoding="utf-8"))
@@ -630,8 +649,17 @@ async def get_system_profile() -> Dict[str, Any]:
 
 
 @app.get("/api/eval/results")
-async def get_eval_results() -> Dict[str, Any]:
-    """Return comparative A/B/C ablation benchmarks."""
+async def get_eval_results(request: Request) -> Dict[str, Any]:
+    """Return comparative A/B/C ablation benchmarks (disabled outside local/unsafe-dev mode)."""
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        _assert_unsafe_dev_routes_enabled()
+    try:
+        from eval.ablations import get_ablation_benchmarks
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation modules are excluded from production runtime images.",
+        ) from exc
     return get_ablation_benchmarks()
 
 
@@ -643,6 +671,13 @@ async def run_evaluation_suite(
 ) -> Dict[str, Any]:
     """Execute a freshly identified live or replay evaluation run."""
     _require_legacy_route_access(request, mutate=True, unsafe_dev=True)
+    try:
+        from eval.runner import run_all_evals
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Evaluation modules are excluded from production runtime images.",
+        ) from exc
     results = await run_all_evals(execution_mode=execution_mode)
     return results
 
@@ -665,10 +700,13 @@ async def get_audit_chain(
 
 
 @app.get("/api/connectors/status")
-async def connectors_status() -> Dict[str, Any]:
-    """Return live health of all 6 Hexagonal Ports, Git workspace SHA, ADK swarm, and A2A protocol."""
+async def connectors_status(request: Request) -> Dict[str, Any]:
+    """Return live health of all 6 Hexagonal Ports, Git workspace SHA, LangGraph swarm, and A2A protocol."""
+    _require_legacy_route_access(request, mutate=False)
     health = get_connectors_health()
-    health["adk"] = describe_adk_swarm()
+    swarm_meta = describe_langgraph_swarm()
+    health["langgraph"] = swarm_meta
+    health["adk"] = swarm_meta
     health["a2a"] = {
         "enabled": True,
         "protocol_version": "0.2.1",

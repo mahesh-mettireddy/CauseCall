@@ -11,7 +11,7 @@ from typing import Any, Literal, Optional
 import hashlib
 import json
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from engine.schemas import PolicyAction, Severity, TicketClass
 
@@ -91,6 +91,13 @@ class EventType(str, Enum):
     INCIDENT_RESOLVED = "incident_resolved"
     INCIDENT_REOPENED = "incident_reopened"
     TURN_CANCELLED = "turn_cancelled"
+    TURN_PAUSED = "turn_paused"
+    TURN_RESUMED = "turn_resumed"
+    ROUTE_SELECTED = "route_selected"
+    SPECIALIST_STARTED = "specialist_started"
+    INDEPENDENT_VERIFICATION = "independent_verification"
+    INVESTIGATION_REDIRECTED = "investigation_redirected"
+    ACTION_EXECUTING = "action_executing"
     ERROR = "error"
 
 
@@ -111,22 +118,106 @@ class VoiceState(str, Enum):
 # Identity / Demo Session
 # ---------------------------------------------------------------------------
 
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    import os as _os
+
+    raw = (_os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    import os as _os
+
+    raw = (_os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
+
+
+class RuntimeQuotaConfig(BaseModel):
+    """Durable, runtime-editable admission & usage limits (stored in Firestore config/runtime_quotas)."""
+
+    daily_visitor_sessions_limit: int = Field(default=30, ge=0, le=10000)
+    concurrent_sessions_limit: int = Field(default=6, ge=0, le=500)
+    concurrent_voice_sessions_limit: int = Field(default=2, ge=0, le=100)
+    voice_seconds_per_session_limit: int = Field(default=300, ge=0, le=3600)
+    daily_voice_seconds_limit: int = Field(default=3600, ge=0, le=86400)
+    turns_per_session_limit: int = Field(default=40, ge=0, le=1000)
+    reasoning_attempts_per_session_limit: int = Field(default=5, ge=0, le=200)
+    complex_escalations_per_session_limit: int = Field(default=1, ge=0, le=50)
+    voice_enabled: bool = True
+    emergency_shutdown: bool = False
+    updated_at: Optional[str] = None
+    updated_by: Optional[str] = None
+    note: Optional[str] = Field(default=None, max_length=240)
+
+    @classmethod
+    def from_env(cls) -> "RuntimeQuotaConfig":
+        return cls(
+            daily_visitor_sessions_limit=_env_int("CAUSECALL_MAX_DAILY_SESSIONS", 30),
+            concurrent_sessions_limit=_env_int("CAUSECALL_MAX_CONCURRENT_SESSIONS", 6),
+            concurrent_voice_sessions_limit=_env_int("CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS", 2),
+            voice_seconds_per_session_limit=_env_int("DEMO_QUOTA_VOICE_SECONDS", 300),
+            daily_voice_seconds_limit=_env_int("CAUSECALL_DAILY_VOICE_SECONDS", 3600),
+            turns_per_session_limit=_env_int("DEMO_QUOTA_TURNS", 40),
+            reasoning_attempts_per_session_limit=_env_int("CAUSECALL_MAX_REASONING_ATTEMPTS", 5),
+            complex_escalations_per_session_limit=_env_int("CAUSECALL_MAX_ARGON_CALLS", 1),
+            voice_enabled=_env_bool("VOICE_ENABLED", True),
+            emergency_shutdown=_env_bool("CAUSECALL_EMERGENCY_SHUTDOWN", False),
+        )
+
+
+class RuntimeQuotaUpdateRequest(BaseModel):
+    """Validated partial administrator update to runtime quota limits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daily_visitor_sessions_limit: Optional[int] = Field(default=None, ge=0, le=10000)
+    concurrent_sessions_limit: Optional[int] = Field(default=None, ge=0, le=500)
+    concurrent_voice_sessions_limit: Optional[int] = Field(default=None, ge=0, le=100)
+    voice_seconds_per_session_limit: Optional[int] = Field(default=None, ge=0, le=3600)
+    daily_voice_seconds_limit: Optional[int] = Field(default=None, ge=0, le=86400)
+    turns_per_session_limit: Optional[int] = Field(default=None, ge=0, le=1000)
+    reasoning_attempts_per_session_limit: Optional[int] = Field(default=None, ge=0, le=200)
+    complex_escalations_per_session_limit: Optional[int] = Field(default=None, ge=0, le=50)
+    voice_enabled: Optional[bool] = None
+    emergency_shutdown: Optional[bool] = None
+    note: Optional[str] = Field(default=None, max_length=240)
+
+
 class DemoSessionCreateRequest(BaseModel):
     access_code: Optional[str] = Field(default=None, max_length=128)
-    reviewer_label: str = Field(default="reviewer", max_length=64)
-    mode: Literal["reviewer", "guest"] = "reviewer"
+    reviewer_label: str = Field(default="visitor", max_length=64)
+    mode: Literal["reviewer", "guest", "visitor"] = "reviewer"
 
 
 class DemoSessionInfo(BaseModel):
     session_id: str
     tenant_id: str
     actor_id: str
-    role: Literal["reviewer", "guest_readonly"]
+    role: Literal["visitor", "reviewer", "guest_readonly"]
     scopes: list[str]
     csrf_token: str
     expires_at: str
+    idle_expires_at: Optional[str] = None
     quota_turns_remaining: int
     quota_voice_seconds_remaining: int
+    turns_used: int = 0
+    voice_seconds_used: int = 0
+    tool_calls_used: int = 0
+    tool_calls_limit: int = 30
+    verification_calls_reserved: int = 5
+    reasoning_calls_used: int = 0
+    reasoning_calls_limit: int = 5
+    argon_calls_used: int = 0
+    argon_calls_limit: int = 1
+    attachments_count: int = 0
+    attachments_total_bytes: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +327,29 @@ class IncidentRecord(BaseModel):
     resolved_at: Optional[str] = None
 
 
+class RoutingDecision(BaseModel):
+    route: Literal["direct", "routine", "complex"] = "routine"
+    technical_complexity: Literal["low", "medium", "high"] = "medium"
+    evidence_uncertainty: Literal["low", "medium", "high"] = "medium"
+    action_risk: Literal["none", "low", "high"] = "none"
+    model: str = "gemini-4-hydrogen"
+    specialists: list[str] = Field(default_factory=list)
+    trigger_goldfish: bool = False
+    rationale: str = ""
+
+
+class IndependentVerificationSummary(BaseModel):
+    invoked: bool = False
+    status: Literal["skipped", "agreed", "disputed", "blocked_budget", "unavailable", "clarification_needed"] = "skipped"
+    model: Optional[str] = None
+    agreed: Optional[bool] = None
+    findings: list[str] = Field(default_factory=list)
+    disagreements: list[str] = Field(default_factory=list)
+    clarification_question: Optional[str] = None
+    argon_calls_used: int = 0
+    latency_ms: Optional[int] = None
+
+
 class TurnRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     selected_artifact_id: Optional[str] = Field(default=None, max_length=128)
@@ -243,6 +357,9 @@ class TurnRequest(BaseModel):
     client_request_id: str = Field(..., min_length=4, max_length=128)
     modality: Literal["text", "voice", "a2a"] = "text"
     language_hint: Optional[str] = Field(default=None, max_length=32)
+    steering_action: Optional[Literal["ask", "guide", "pause", "redirect", "resume", "stop"]] = None
+    read_only: bool = False
+    attachment_ids: list[str] = Field(default_factory=list)
 
 
 class TurnResponse(BaseModel):
@@ -255,6 +372,9 @@ class TurnResponse(BaseModel):
     proposal_id: Optional[str] = None
     artifacts: list[TypedArtifact] = Field(default_factory=list)
     abstention_reason: Optional[str] = None
+    routing: Optional[RoutingDecision] = None
+    independent_verification: Optional[IndependentVerificationSummary] = None
+    measurements: dict[str, Any] = Field(default_factory=dict)
 
 
 class CanonicalEventEnvelope(BaseModel):
@@ -316,6 +436,8 @@ class ProposalCreateRequest(BaseModel):
     target_repo: str = Field(..., min_length=3, max_length=128)
     target_jira_project: str = Field(..., min_length=1, max_length=32)
     fixed_artifact_id: Literal["fixed"] = "fixed"
+    reviewed_patch_files: dict[str, str] = Field(default_factory=dict)
+    artifact_digest: Optional[str] = Field(default=None, max_length=128)
     expected_incident_revision: int
 
 

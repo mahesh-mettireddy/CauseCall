@@ -39,19 +39,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r causecall && useradd -r -g causecall -m -d /home/causecall -s /sbin/nologin causecall
+RUN groupadd -r -g 10001 causecall && useradd -r -u 10001 -g causecall -m -d /home/causecall -s /sbin/nologin causecall
 
 WORKDIR /app
 
 COPY requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY api/ /app/api/
 COPY causecall/ /app/causecall/
 COPY engine/ /app/engine/
-COPY eval/ /app/eval/
 COPY profiles/ /app/profiles/
-COPY data/ /app/data/
+COPY data/clientrepo/ /app/data/clientrepo/
+COPY data/clientrepo.bundle /app/data/clientrepo.bundle
 COPY scripts/ /app/scripts/
 COPY transfers-demo-app/artifacts/ /app/transfers-demo-app/artifacts/
 COPY LICENSE NOTICE /app/

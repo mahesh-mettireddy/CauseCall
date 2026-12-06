@@ -6,37 +6,61 @@
 .vscode
 
 # Node & Frontend
-ui/node_modules
-ui/dist
-ui/.vite
+/ui/node_modules
+/ui/dist
+/ui/.vite
 
 # Python & Caching
-__pycache__
+__pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
-env/
-venv/
-.venv/
+/env/
+/venv/
+/.venv/
 
-# Testing & Coverage
-.pytest_cache
+# Root Testing, Evals & Coverage (preserve transfers-demo-app/tests/ for sandbox pytest!)
+.pytest_cache/
 .coverage
 htmlcov/
+/eval/
+/evals/
+/tests/
+!/transfers-demo-app/tests/
 
-# Logs, Runtime Audit & Brain
-*.log
-brain/
-data/live/
+# Replays, Logs, Credentials, Runtime Databases & Scratch
+/data/replays/
+/data/bundles/
+/data/history/
+/data/fixtures/
+/data/causecall/
+/data/live/
+/evidence/
+/docs/
+/output/
+/scratch/
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+application_default_credentials.json
+pytest-*.xml
 audit_chain.json
+*.log
+*.jsonl
 *.pptx
 *.pdf
 *.mp4
 *.mov
 *.mkv
 *.zip
-scratch/
-Presenter_Kit/
+/brain/
+/Presenter_Kit/
 DEMO_WALKTHROUGH.md
 READINESS.md

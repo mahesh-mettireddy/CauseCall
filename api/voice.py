@@ -24,9 +24,10 @@ from slowapi.util import get_remote_address
 from api.ratelimit import limiter
 from causecall.auth import authenticate_request
 from causecall.store import get_state_store
+from engine.ai_runtime import bind_session_provider_budget, reset_session_provider_budget
 from engine.voice import VoiceTranscriber, VoiceSpeaker
 
-logger = logging.getLogger("triagepilot.api.voice")
+logger = logging.getLogger("causecall.api.voice")
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -107,7 +108,7 @@ class TranscribeResponse(BaseModel):
 @router.post(
     "/transcribe",
     response_model=TranscribeResponse,
-    summary="Transcribe base64-encoded audio via Gemini 2.5 Flash.",
+    summary="Transcribe base64-encoded audio via Gemini multimodal.",
     response_description="Transcribed text with confidence and source provenance.",
 )
 @limiter.limit("10/minute")
@@ -117,7 +118,7 @@ async def transcribe_audio(
 ) -> TranscribeResponse:
     """Transcribe a base64-encoded audio clip.
 
-    The audio is decoded and forwarded to Gemini 2.5 Flash multimodal.
+    The audio is decoded and forwarded to Gemini multimodal.
     If the ``audio_b64`` field is empty the endpoint returns an empty
     transcript rather than raising an error.
 
@@ -143,10 +144,13 @@ async def transcribe_audio(
         body.mime_type,
         len(body.audio_b64),
     )
+    session = None
+    store = None
     if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
         store = getattr(request.app.state, "causecall_store", None) or get_state_store()
-        authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+        session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
 
+    tok = bind_session_provider_budget(store, session.session_id) if (store is not None and session is not None) else None
     try:
         transcriber = VoiceTranscriber()
         result = await transcriber.transcribe(
@@ -157,6 +161,9 @@ async def transcribe_audio(
     except Exception as exc:
         logger.exception("Unexpected error in transcribe_audio: %s", exc)
         raise HTTPException(status_code=500, detail="Audio transcription failed.") from exc
+    finally:
+        if tok is not None:
+            reset_session_provider_budget(tok)
 
     return TranscribeResponse(
         text=result.text,

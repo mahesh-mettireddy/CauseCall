@@ -41,6 +41,20 @@ from engine.schemas import (
 logger = logging.getLogger(__name__)
 
 
+_GIT_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHA256_HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def is_git_commit_sha(value: Any) -> bool:
+    """Return True iff *value* is a 40-character hexadecimal Git commit SHA (not a 64-char SHA-256)."""
+    return isinstance(value, str) and bool(_GIT_COMMIT_SHA_RE.fullmatch(value.strip()))
+
+
+def is_sha256_hash(value: Any) -> bool:
+    """Return True iff *value* is a 64-character hexadecimal SHA-256 content digest."""
+    return isinstance(value, str) and bool(_SHA256_HASH_RE.fullmatch(value.strip()))
+
+
 def compute_provenance_key(card: EvidenceCard) -> str:
     """
     Return a canonical provenance identifier including source revision/SHA and
@@ -55,13 +69,17 @@ def compute_provenance_key(card: EvidenceCard) -> str:
         return f"log:{log_id}@{ts}" if ts else f"log:{log_id}"
     if st == SourceType.CODE:
         path = str(p.get("path") or p.get("file") or card.card_id).replace("\\", "/")
-        sha = str(p.get("commit_sha") or p.get("sha") or "")
+        raw_sha = str(p.get("commit_sha") or p.get("sha") or "").strip()
+        sha = raw_sha if is_git_commit_sha(raw_sha) else ""
+        content_hash = str(p.get("content_sha256") or "").strip()
         ls = p.get("line_start")
         le = p.get("line_end")
         if sha and ls is not None and le is not None:
             return f"code:{path}@{sha}:{ls}-{le}"
         if sha:
             return f"code:{path}@{sha}"
+        if is_sha256_hash(content_hash):
+            return f"code:{path}#sha256:{content_hash[:16]}"
         return f"code:{path}"
     if st == SourceType.DOC:
         page_id = p.get("page_id", card.card_id)
@@ -197,10 +215,31 @@ def _verify_code(card: EvidenceCard, code_adapter: CodePort) -> VerificationResu
             reason="Code card has no file path in pointer",
         )
 
-    if not sha or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+    if is_sha256_hash(sha):
+        return VerificationResult(
+            status=VerificationStatus.DROPPED,
+            reason="Code card 'sha' is a 64-character SHA-256 content hash; a 40-character Git commit SHA is required",
+        )
+
+    if not is_git_commit_sha(sha):
         return VerificationResult(
             status=VerificationStatus.DROPPED,
             reason="Code card must include a valid 40-character commit SHA",
+        )
+
+    commit_sha = pointer.get("commit_sha")
+    if commit_sha is not None:
+        if is_sha256_hash(commit_sha) or not is_git_commit_sha(commit_sha):
+            return VerificationResult(
+                status=VerificationStatus.DROPPED,
+                reason="Code card 'commit_sha' must be a 40-character Git commit SHA (not a SHA-256 content hash)",
+            )
+
+    content_sha256 = pointer.get("content_sha256")
+    if content_sha256 is not None and not is_sha256_hash(content_sha256):
+        return VerificationResult(
+            status=VerificationStatus.DROPPED,
+            reason="Code card 'content_sha256' must be a 64-character SHA-256 content hash",
         )
 
     line_start = pointer.get("line_start")
@@ -450,12 +489,14 @@ def _verify_visual(
         for c in all_cards
     )
     if corroborated:
+        prior_lim = (card.verification.limitations or "").strip() if card.verification else ""
+        lim_text = prior_lim or "Visual screenshot corroborated by non-visual telemetry"
         return VerificationResult(
             status=VerificationStatus.VERIFIED,
             reason="Verified visual screenshot attachment corroborated by non-visual telemetry.",
             evidence_level=EvidenceLevel.CLAIM_SUPPORTED,
             provenance_key=compute_provenance_key(card),
-            limitations="Visual screenshot corroborated by non-visual telemetry",
+            limitations=lim_text,
         )
     return VerificationResult(
         status=VerificationStatus.DROPPED,
@@ -463,21 +504,57 @@ def _verify_visual(
     )
 
 
+def _has_verified_reproduction_evidence(
+    card: EvidenceCard,
+    verified_cards: list[EvidenceCard],
+) -> bool:
+    """
+    Return True ONLY when explicit causal reproduction evidence (not merely a domain
+    keyword + log + record) is verified in this card or a corroborating verified card.
+    """
+    def _card_reproduced(c: EvidenceCard) -> bool:
+        p = c.pointer or {}
+        return bool(
+            p.get("reproduced") is True
+            or p.get("same_input_verified") is True
+            or p.get("regression_passed") is True
+            or (isinstance(p.get("reproduction_trace_id"), str) and bool(p["reproduction_trace_id"].strip()))
+        )
+
+    if _card_reproduced(card):
+        return True
+    if card.source_type in {SourceType.CODE, SourceType.LOG, SourceType.RECORD}:
+        return any(
+            c.source_type in {SourceType.CODE, SourceType.LOG, SourceType.RECORD}
+            and _card_reproduced(c)
+            for c in verified_cards
+        )
+    return False
+
+
 def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
     """
     Upgrade or bound each verified card's EvidenceLevel based on cross-card
     corroboration and semantic claim-support rules:
-      - SOURCE_VALIDATED: Source pointer/version/snippet exists, but either
-        it is a background/unrelated change (e.g., dependency bump) or lacks
-        corroborating operational evidence.
+      - SOURCE_VALIDATED: Source pointer/version/snippet exists, but lacks
+        causal explanation or corroborating operational evidence.
       - CLAIM_SUPPORTED: Source meaning directly supports the diagnostic claim
         and aligns with operational logs/records/docs.
-      - CAUSE_REPRODUCED: Code boundary/defect is corroborated by both a
-        matching error log AND a concrete transaction record or live fixture trace.
+      - CAUSE_REPRODUCED: Assigned ONLY when explicit causal reproduction evidence
+        (reproduced=True, same_input_verified=True, regression_passed=True, or
+        verified reproduction_trace_id) is present alongside code/telemetry.
+      - CONFLICTING_EVIDENCE: Verified card explicitly contradicts or conflicts
+        with other verified evidence.
+      - INSUFFICIENT_EVIDENCE: Verified card is explicitly marked insufficient
+        or lacks enough detail/corroboration to support a claim.
     """
     has_log = any(c.source_type == SourceType.LOG for c in verified_cards)
     has_record = any(c.source_type == SourceType.RECORD for c in verified_cards)
     has_code = any(c.source_type == SourceType.CODE for c in verified_cards)
+    has_conflicting_stances = (
+        any(c.stance == Stance.SUPPORTS for c in verified_cards)
+        and any(c.stance == Stance.CONTRADICTS for c in verified_cards)
+    )
 
     # Extract domain tokens from logs and records to check whether a code card
     # actually explains the observed operational symptom.
@@ -491,7 +568,22 @@ def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
         if not card.verification.provenance_key:
             card.verification.provenance_key = compute_provenance_key(card)
 
-        text_blob = f"{card.snippet} {c_claim if (c_claim := card.claim) else ''} {card.pointer.get('path', '')}".lower()
+        pointer = card.pointer or {}
+        text_blob = f"{card.snippet} {card.claim or ''} {pointer.get('path', '')}".lower()
+
+        if pointer.get("insufficient") is True:
+            card.verification.evidence_level = EvidenceLevel.INSUFFICIENT_EVIDENCE
+            card.verification.limitations = "Verified pointer contains insufficient diagnostic detail."
+            continue
+
+        if pointer.get("conflicting") is True or (
+            card.stance == Stance.CONTRADICTS and "injection" not in text_blob
+        ):
+            card.verification.evidence_level = EvidenceLevel.CONFLICTING_EVIDENCE
+            card.verification.limitations = "Verified source contradicts or conflicts with primary claim."
+            continue
+
+        reproduced = _has_verified_reproduction_evidence(card, verified_cards)
 
         if card.source_type == SourceType.CODE:
             # Check for unrelated / innocent commits or non-causal utility citations
@@ -503,8 +595,6 @@ def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
                 or "no error" in text_blob
                 or "health_check" in text_blob
             )
-            # Also check if we have logs/records, whether the code module shares
-            # any domain/symptom token with the operational evidence
             domain_tokens = (
                 "cutoff", "utc", "ist", "fee", "round", "decimal", "calculator",
                 "idempotency", "duplicate", "debit", "sms", "retry", "notification",
@@ -519,15 +609,22 @@ def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
                 card.verification.limitations = (
                     "Source exists at this commit, but content does not explain the observed failure."
                 )
-            elif has_log and has_record:
+            elif reproduced and (has_log or has_record):
                 card.verification.evidence_level = EvidenceLevel.CAUSE_REPRODUCED
                 card.verification.limitations = (
-                    "Reproduced under fixture/live transaction conditions with matching log and record state."
+                    "Causal defect reproduced under verified reproduction/regression trace."
+                )
+            elif has_log and has_record:
+                card.verification.evidence_level = (
+                    EvidenceLevel.CONFLICTING_EVIDENCE if has_conflicting_stances else EvidenceLevel.CLAIM_SUPPORTED
+                )
+                card.verification.limitations = (
+                    "Code, log, and record align, but no verified reproduction/regression trace was attached; capped at CLAIM_SUPPORTED."
                 )
             elif has_log or has_record:
                 card.verification.evidence_level = EvidenceLevel.CLAIM_SUPPORTED
                 card.verification.limitations = (
-                    "Code logic aligns with operational telemetry; full fixture reproduction requires both log and record."
+                    "Code logic aligns with operational telemetry; causal reproduction trace not yet verified."
                 )
             else:
                 card.verification.evidence_level = EvidenceLevel.SOURCE_VALIDATED
@@ -536,12 +633,15 @@ def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
                 )
 
         elif card.source_type in {SourceType.LOG, SourceType.RECORD}:
-            if "injection" in text_blob or card.stance == Stance.CONTRADICTS:
+            if "injection" in text_blob:
                 card.verification.evidence_level = EvidenceLevel.SOURCE_VALIDATED
-                card.verification.limitations = "Source exists; flagged as contradictory or quarantined input."
-            elif has_code and has_log and has_record:
+                card.verification.limitations = "Source exists; flagged as quarantined prompt injection."
+            elif reproduced and has_code:
                 card.verification.evidence_level = EvidenceLevel.CAUSE_REPRODUCED
-                card.verification.limitations = "Corroborated across log, record, and pinned source code."
+                card.verification.limitations = "Corroborated across log/record, pinned code, and verified reproduction trace."
+            elif has_conflicting_stances:
+                card.verification.evidence_level = EvidenceLevel.CONFLICTING_EVIDENCE
+                card.verification.limitations = "Operational telemetry exists alongside contradicting verified evidence."
             else:
                 card.verification.evidence_level = EvidenceLevel.CLAIM_SUPPORTED
                 card.verification.limitations = "Operational telemetry verified; supports symptom timeline."
@@ -555,8 +655,8 @@ def _assign_claim_support_levels(verified_cards: list[EvidenceCard]) -> None:
                 card.verification.evidence_level = EvidenceLevel.CLAIM_SUPPORTED
                 card.verification.limitations = "Historical incident/known-error record matched."
             else:
-                card.verification.evidence_level = EvidenceLevel.SOURCE_VALIDATED
-                card.verification.limitations = "Historical ticket pointer exists; not standalone causal proof."
+                card.verification.evidence_level = EvidenceLevel.INSUFFICIENT_EVIDENCE
+                card.verification.limitations = "Historical ticket pointer exists without known-error or operational corroboration."
 
 
 # ---------------------------------------------------------------------------

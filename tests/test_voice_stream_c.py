@@ -228,6 +228,9 @@ class MockLiveSession:
             if msg is None:
                 break
             yield msg
+            content = getattr(msg, "server_content", None)
+            if getattr(content, "turn_complete", False):
+                break
 
 
 class _MockConnectCtx:
@@ -426,6 +429,45 @@ def test_deterministic_proposal_readback_and_strict_confirmation_parser() -> Non
 # ---------------------------------------------------------------------------
 # Gateway tests: tool gating, barge-in cancellation, stale turn drops, fallback
 # ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_gateway_receives_followup_after_completed_model_turn() -> None:
+    session = MockLiveSession()
+    client = MockGenAILiveClient(session=session)
+    bridge = GeminiLiveSessionBridge(
+        session_id="ses-followup",
+        tenant_id="ten-1",
+        actor_id="act-1",
+        client=client,
+    )
+
+    try:
+        assert await bridge.start() is True
+        for question, answer in (
+            ("What happened?", "The settlement transfer missed the cutoff."),
+            ("Which file?", "The affected file is cutoff.py."),
+        ):
+            await bridge.send_text(question)
+            session.push_server_message(
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        output_transcription=SimpleNamespace(text=answer),
+                        turn_complete=True,
+                    ),
+                ),
+            )
+            async with asyncio.timeout(2):
+                while True:
+                    event = await bridge.outbound_queue.get()
+                    if event["type"] == "transcript_final" and event["role"] == "assistant":
+                        assert event["text"] == answer
+                        break
+
+        assert session.sent_realtime == [{"text": "What happened?"}, {"text": "Which file?"}]
+        assert len(client.calls) == 1
+    finally:
+        await bridge.close()
+
 
 @pytest.mark.asyncio
 async def test_gateway_barge_in_cancels_stale_tool_and_drops_late_chunks() -> None:

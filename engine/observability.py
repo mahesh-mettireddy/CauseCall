@@ -1,9 +1,9 @@
-"""Structured Cloud Logging compatible telemetry for ProofTriage.
+"""Structured Cloud Logging compatible telemetry for CauseCall.
 
-The application deliberately keeps this module dependency-light.  JSON records
+The application deliberately keeps this module dependency-light. JSON records
 are emitted through the normal Python logging pipeline, so Cloud Run can collect
-them without an agent.  A small in-process counter is retained for readiness
-and judge diagnostics; production deployments may additionally export the same
+them without an agent. A small in-process counter is retained for readiness
+and diagnostics; production deployments may additionally export the same
 measurements through Cloud Monitoring when configured.
 """
 
@@ -72,7 +72,8 @@ _metrics_lock = threading.Lock()
 
 def configure_structured_logging() -> None:
     """Install JSON formatting once when explicitly requested or on Cloud Run."""
-    if os.getenv("TRIAGEPILOT_JSON_LOGS", "true").lower() not in {"1", "true", "yes"}:
+    raw_json = (os.getenv("CAUSECALL_JSON_LOGS") or os.getenv("TRIAGEPILOT_JSON_LOGS") or "true").lower()
+    if raw_json not in {"1", "true", "yes"}:
         return
     root = logging.getLogger()
     if any(isinstance(handler.formatter, CloudJsonFormatter) for handler in root.handlers):
@@ -80,7 +81,8 @@ def configure_structured_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(CloudJsonFormatter())
     root.addHandler(handler)
-    root.setLevel(os.getenv("TRIAGEPILOT_LOG_LEVEL", "INFO").upper())
+    log_level = (os.getenv("CAUSECALL_LOG_LEVEL") or os.getenv("TRIAGEPILOT_LOG_LEVEL") or "INFO").upper()
+    root.setLevel(log_level)
 
 
 def emit_log(

@@ -1,12 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { DemoSessionInfo, VoiceState } from './contracts';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DemoSessionInfo, IncidentRecord, VoiceState } from './contracts';
 import {
   CauseCallApiError,
   CauseCallReadiness,
   createDemoSession,
+  getDemoSession,
+  getEffectiveSessionExpiryMs,
   getReadiness,
   getStoredSession,
   getVoiceLiveStatus,
+  listIncidents,
+  onAuthExpired,
+  renewDemoSession,
+  SessionLifecycleState,
+  setStoredSession,
   VoiceLiveStatusInfo,
 } from './api';
 import { WorkspaceScreen } from './screens/WorkspaceScreen';
@@ -15,8 +22,7 @@ import { SandboxScreen } from './screens/SandboxScreen';
 import { AuditDrawer } from './components/AuditDrawer';
 import { ReviewerSessionModal } from './components/ReviewerSessionModal';
 import {
-  AlertTriangle,
-  Database,
+  Clock,
   FlaskConical,
   KeyRound,
   Layers,
@@ -24,20 +30,51 @@ import {
   Menu,
   MessageSquare,
   Moon,
-  Radio,
-  RefreshCw,
-  ShieldCheck,
   Sun,
-  WifiOff,
   X,
 } from 'lucide-react';
 
 type AppView = 'workspace' | 'incidents' | 'sandbox';
 
+function formatRemainingCountdown(ms: number | null): string | null {
+  if (ms === null) return null;
+  if (ms <= 0) return '0m';
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.ceil(ms / 60000);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return `${hrs}h${rem > 0 ? ` ${rem}m` : ''}`;
+  }
+  return `${mins}m`;
+}
+
+function readUrlState(): { view: AppView; incidentId: string | null } {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const rawView = sp.get('view');
+    const view: AppView =
+      rawView === 'incidents' || rawView === 'sandbox' ? rawView : 'workspace';
+    const inc = sp.get('incident')?.trim() || null;
+    return { view, incidentId: inc };
+  } catch {
+    return { view: 'workspace', incidentId: null };
+  }
+}
+
 export default function App() {
-  const [activeView, setActiveView] = useState<AppView>('workspace');
-  const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
+  const initialUrl = useMemo(() => readUrlState(), []);
+  const [activeView, setActiveView] = useState<AppView>(initialUrl.view);
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(initialUrl.incidentId);
   const [session, setSession] = useState<DemoSessionInfo | null>(() => getStoredSession());
+  const [sessionState, setSessionState] = useState<SessionLifecycleState>(() =>
+    getStoredSession() ? 'initializing' : 'initializing'
+  );
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
+  const [incidentsLoading, setIncidentsLoading] = useState(false);
   const [readiness, setReadiness] = useState<CauseCallReadiness | null>(null);
   const [readinessError, setReadinessError] = useState(false);
   const [voiceStatusInfo, setVoiceStatusInfo] = useState<VoiceLiveStatusInfo | null>(null);
@@ -49,6 +86,10 @@ export default function App() {
   const [sessionModalErr, setSessionModalErr] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [lightTheme, setLightTheme] = useState(false);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lastRenewAttemptRef = useRef<number>(0);
+  const [workspaceFocusTick, setWorkspaceFocusTick] = useState(0);
+  const bootstrappedRef = useRef(false);
 
   const refreshSystemStatus = useCallback(async () => {
     setReadinessError(false);
@@ -70,42 +111,222 @@ export default function App() {
     }
   }, []);
 
+  const refreshIncidents = useCallback(async () => {
+    if (!getStoredSession()) return;
+    setIncidentsLoading(true);
+    try {
+      const items = await listIncidents({ limit: 100 });
+      setIncidents(items);
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 401) {
+        return;
+      }
+      throw err;
+    } finally {
+      setIncidentsLoading(false);
+    }
+  }, []);
+
+  const refreshSession = useCallback(async () => {
+    try {
+      const next = await getDemoSession();
+      setSession(next);
+      setSessionState(next.role !== 'guest_readonly' && next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSessionNotice(null);
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 401) {
+        setSession(null);
+        setSessionState('expired');
+        setSessionNotice(err.message || 'Session expired. Start a new session to continue.');
+      } else if (err instanceof CauseCallApiError && err.status === 429) {
+        setSessionState('quota_exhausted');
+      }
+    }
+  }, []);
+
+  const startFreshVisitorSession = useCallback(async () => {
+    setSessionState('initializing');
+    setSessionNotice(null);
+    setSessionModalErr(null);
+    try {
+      const visitorSession = await createDemoSession({
+        mode: 'visitor',
+        reviewer_label: 'visitor',
+      });
+      setSession(visitorSession);
+      setSessionState(visitorSession.role !== 'guest_readonly' && visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+      setSelectedIncidentId(null);
+      setIncidents([]);
+      await refreshIncidents().catch(() => {});
+    } catch (err) {
+      if (err instanceof CauseCallApiError && err.status === 429) {
+        setSessionState('quota_exhausted');
+        setSessionNotice(err.message);
+      } else {
+        setSessionState('unavailable');
+        setSessionModalErr(err instanceof Error ? err.message : 'Unable to start session');
+      }
+    }
+  }, [refreshIncidents]);
+
   useEffect(() => {
     refreshSystemStatus();
   }, [refreshSystemStatus]);
 
-  // Non-blocking demo session bootstrap
+  // Listen for 401 auth expiration globally without silently replacing the tenant
   useEffect(() => {
-    if (session) return;
+    return onAuthExpired((reason) => {
+      setSession(null);
+      setSessionState('expired');
+      setSessionNotice(reason || 'Session expired. Start a new session to continue.');
+    });
+  }, []);
+
+  // Track genuine user activity for bounded idle renewal
+  useEffect(() => {
+    const bump = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+    };
+  }, []);
+
+  // Authoritative session bootstrap & validation (validates cached/cookie session before treating as active)
+  useEffect(() => {
+    if (bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
     let cancelled = false;
+    let completed = false;
     (async () => {
+      if (getStoredSession()) {
+        try {
+          const existing = await getDemoSession();
+          completed = true;
+          if (!cancelled) {
+            setSession(existing);
+            setSessionState(existing.role !== 'guest_readonly' && existing.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+            setSessionNotice(null);
+          }
+          return;
+        } catch {
+          // No valid existing signed cookie session; bootstrap a fresh visitor session cleanly
+          setStoredSession(null);
+        }
+      }
       try {
-        const revSession = await createDemoSession({
-          mode: 'reviewer',
-          reviewer_label: 'reviewer',
+        const visitorSession = await createDemoSession({
+          mode: 'visitor',
+          reviewer_label: 'visitor',
         });
-        if (!cancelled) setSession(revSession);
+        completed = true;
+        if (!cancelled) {
+          setSession(visitorSession);
+          setSessionState(visitorSession.role !== 'guest_readonly' && visitorSession.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionNotice(null);
+        }
+        return;
       } catch (err) {
-        if (err instanceof CauseCallApiError && (err.status === 401 || err.status === 403)) {
-          try {
-            const guestSession = await createDemoSession({
-              mode: 'guest',
-              reviewer_label: 'guest',
-            });
-            if (!cancelled) {
-              setSession(guestSession);
-              setSessionModalErr('Reviewer access code required for actions; running in Guest Read-Only mode.');
-            }
-          } catch {
-            // Shell remains usable even if session endpoint is unavailable
+        completed = true;
+        if (!cancelled) {
+          if (err instanceof CauseCallApiError && err.status === 429) {
+            setSessionState('quota_exhausted');
+            setSessionNotice(err.message);
+          } else {
+            setSessionState('unavailable');
+            setSessionModalErr(err instanceof Error ? err.message : 'Session initialization failed');
           }
         }
       }
     })();
     return () => {
       cancelled = true;
+      if (!completed) {
+        bootstrappedRef.current = false;
+      }
     };
-  }, [session]);
+  }, []);
+
+  // Load shared incident list whenever authenticated session ID changes
+  useEffect(() => {
+    if (session?.session_id && sessionState === 'active') {
+      refreshIncidents().catch(() => {});
+    }
+  }, [session?.session_id, sessionState, refreshIncidents]);
+
+  // URL query sync (?view=...&incident=...) + browser Back/Forward support
+  useEffect(() => {
+    const sp = new URLSearchParams(window.location.search);
+    sp.set('view', activeView);
+    if (selectedIncidentId) {
+      sp.set('incident', selectedIncidentId);
+    } else {
+      sp.delete('incident');
+    }
+    const nextSearch = `?${sp.toString()}`;
+    if (window.location.search !== nextSearch) {
+      window.history.pushState({ view: activeView, incidentId: selectedIncidentId }, '', nextSearch);
+    }
+  }, [activeView, selectedIncidentId]);
+
+  useEffect(() => {
+    const onPop = () => {
+      const next = readUrlState();
+      setActiveView(next.view);
+      setSelectedIncidentId(next.incidentId);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // Live 5s countdown ticker + bounded authenticated idle renewal while active
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (!session) return;
+      const effMs = getEffectiveSessionExpiryMs(session);
+      if (effMs === null) return;
+      const remaining = effMs - now;
+      const absRemaining = Date.parse(session.expires_at) - now;
+      if (remaining <= 0) {
+        setStoredSession(null);
+        setSession(null);
+        setSessionState('expired');
+        setSessionNotice('Your session expired. Start a new session to continue.');
+        return;
+      }
+      if (remaining <= 90_000) {
+        const recentlyActive = now - lastActivityAtRef.current < 120_000 || liveNativeActive;
+        const canExtendWindow = effMs < Date.parse(session.expires_at);
+        if (
+          recentlyActive &&
+          canExtendWindow &&
+          absRemaining > 15_000 &&
+          sessionState !== 'renewing' &&
+          sessionState !== 'quota_exhausted' &&
+          now - lastRenewAttemptRef.current >= 30_000
+        ) {
+          lastRenewAttemptRef.current = now;
+          setSessionState('renewing');
+          renewDemoSession()
+            .then((renewed) => {
+              setSession(renewed);
+              setSessionState(renewed.role !== 'guest_readonly' && renewed.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+            })
+            .catch(() => {
+              setSessionState((prev) => (prev === 'quota_exhausted' ? 'quota_exhausted' : 'expiring'));
+            });
+        } else if (sessionState === 'active') {
+          setSessionState('expiring');
+        }
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [session, sessionState, liveNativeActive]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -134,20 +355,51 @@ export default function App() {
     liveNativeActive
       ? `Native Live (${liveVoiceState})`
       : voiceStatusInfo && !voiceStatusInfo.native_live_configured
-        ? 'Degraded / Unavailable'
+        ? 'Text Fallback'
         : isNativeLiveAvailable
           ? 'Native Live Ready'
-          : 'Degraded / Unavailable';
+          : 'Text Fallback';
+
+  const effectiveExpiryMs = useMemo(() => getEffectiveSessionExpiryMs(session), [session]);
+
+  const sessionPillText = useMemo(() => {
+    if (sessionState === 'initializing' && !session) return 'Initializing…';
+    if (sessionState === 'expired') return 'Session Expired';
+    if (sessionState === 'quota_exhausted') return 'Quota Exhausted';
+    if (sessionState === 'unavailable') return 'Unavailable';
+    if (!session) return 'Session';
+    const roleLabel =
+      sessionState === 'renewing'
+        ? 'Renewing…'
+        : sessionState === 'expiring'
+          ? 'Expiring'
+          : session.role === 'reviewer'
+            ? 'Reviewer'
+            : session.role === 'visitor'
+              ? 'Active'
+              : 'Guest';
+    const rem = formatRemainingCountdown(effectiveExpiryMs !== null ? effectiveExpiryMs - nowMs : null);
+    const budget =
+      typeof session.tool_calls_limit === 'number'
+        ? `${session.tool_calls_used ?? 0}/${session.tool_calls_limit} tools`
+        : `${session.quota_turns_remaining} turns`;
+    return rem ? `${roleLabel} • ${rem} • ${budget}` : `${roleLabel} • ${budget}`;
+  }, [session, sessionState, effectiveExpiryMs, nowMs]);
 
   const openIncidentInWorkspace = (incidentId: string) => {
     setSelectedIncidentId(incidentId);
+    setWorkspaceFocusTick((t) => t + 1);
     setActiveView('workspace');
   };
 
-  const openAudit = (incId?: string) => {
+  const openAudit = useCallback((incId?: string) => {
     setAuditIncidentId(incId || selectedIncidentId || undefined);
     setIsAuditOpen(true);
-  };
+  }, [selectedIncidentId]);
+
+  const closeAudit = useCallback(() => {
+    setIsAuditOpen(false);
+  }, []);
 
   const navItems: Array<{
     id: AppView;
@@ -160,53 +412,55 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#10151E] text-slate-100 overflow-x-clip">
+    <div className="h-[100dvh] flex flex-col bg-[var(--cc-canvas)] text-[var(--cc-text)] overflow-hidden">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[#4F46E5] focus:text-white focus:font-semibold"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--cc-accent)] focus:text-white focus:font-semibold"
       >
         Skip to main content
       </a>
 
-      {/* Top Navigation & Telemetry Header (immediate render, zero blocking spinner) */}
-      <header className="sticky top-0 z-40 border-b border-[#2A3649] bg-[#10151E]/95 backdrop-blur">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-4 lg:px-6 h-16 flex items-center justify-between gap-2 lg:gap-3">
+      {/* Precision Navigation Header */}
+      <header
+        className="sticky top-0 z-40 border-b border-[var(--cc-border)] backdrop-blur-md"
+        style={{ backgroundColor: 'var(--cc-canvas-glass)' }}
+      >
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 lg:px-6 h-14 flex items-center justify-between gap-2 lg:gap-3">
           {/* Brand + Mobile Menu Button */}
           <div className="flex items-center gap-2 lg:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg bg-[#18212E] border border-[#2A3649] text-slate-200"
+              className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg bg-[var(--cc-surface)] border border-[var(--cc-border)] text-[var(--cc-text)]"
             >
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
 
-            <div className="w-9 h-9 rounded-xl bg-[#4F46E5] flex items-center justify-center text-white shrink-0 border border-[#818CF8]/40">
-              <Layers className="w-5 h-5" aria-hidden="true" />
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-bold text-base sm:text-lg tracking-tight text-white">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedIncidentId(null);
+                setActiveView('workspace');
+              }}
+              className="flex items-center gap-2.5 text-left rounded-lg focus-visible:outline-none"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[var(--cc-accent)] flex items-center justify-center text-white shrink-0">
+                <Layers className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-semibold text-base tracking-tight block leading-none text-[var(--cc-text)]">
                   CauseCall
                 </span>
-                <span className="hidden lg:inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-amber-950/90 text-amber-200 border border-[#F59E0B]/50">
-                  <AlertTriangle className="w-3 h-3 text-[#F59E0B]" aria-hidden="true" />
-                  Synthetic Demo Only
-                </span>
               </div>
-              <p className="text-xs text-slate-300 truncate hidden lg:block">
-                Every incident has a cause. Just ask.
-              </p>
-            </div>
+            </button>
           </div>
 
           {/* Primary Three-View Navigation Tabs */}
           <nav
             role="tablist"
             aria-label="Primary sections"
-            className="hidden md:flex shrink-0 items-center gap-1 p-1 rounded-xl bg-[#18212E] border border-[#2A3649]"
+            className="hidden md:flex shrink-0 items-center gap-1 p-1 rounded-xl bg-[var(--cc-surface)] border border-[var(--cc-border)]"
           >
             {navItems.map(({ id, label, Icon }) => {
               const active = activeView === id;
@@ -217,84 +471,43 @@ export default function App() {
                   type="button"
                   aria-selected={active}
                   onClick={() => setActiveView(id)}
-                  className={`min-h-[40px] inline-flex items-center gap-1.5 lg:gap-2 px-2.5 lg:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`min-h-[34px] inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                     active
-                      ? 'bg-[#4F46E5] text-white'
-                      : 'text-slate-300 hover:text-white hover:bg-[#10151E]'
+                      ? 'bg-[var(--cc-accent)] text-white shadow-[var(--cc-shadow-sm)]'
+                      : 'text-[var(--cc-text-muted)] hover:text-[var(--cc-text)] hover:bg-[var(--cc-surface-alt)]'
                   }`}
                 >
-                  <Icon className="w-4 h-4" aria-hidden="true" />
+                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Right Status Pills + Session & Audit Controls */}
+          {/* Compact Session Budget Pill + Theme Toggle */}
           <div className="flex items-center gap-2 shrink-0">
-            {/* Voice Provider Mode Pill */}
-            <div
-              title={voiceStatusInfo?.reason || 'Voice provider status'}
-              className={`hidden xl:inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 rounded-lg border ${
-                isNativeLiveAvailable
-                  ? 'bg-emerald-950/80 text-emerald-200 border-[#22C55E]/50'
-                  : 'bg-amber-950/80 text-amber-200 border-[#F59E0B]/50'
-              }`}
-            >
-              {isNativeLiveAvailable ? (
-                <Radio className="w-3.5 h-3.5 text-[#22C55E]" aria-hidden="true" />
-              ) : (
-                <WifiOff className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
-              )}
-              <span>{voiceModeLabel}</span>
-            </div>
-
-            {/* Persistence Store Pill */}
-            <div className="hidden lg:inline-flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 rounded-lg bg-[#18212E] border border-[#2A3649] text-slate-200">
-              <Database className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-              <span>{persistenceLabel}</span>
-              {readinessError && (
-                <button
-                  type="button"
-                  onClick={refreshSystemStatus}
-                  aria-label="Retry readiness check"
-                  className="ml-1 text-[#818CF8] hover:text-white"
-                >
-                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-
-            {/* Session Role Button */}
             <button
               type="button"
               onClick={() => setIsSessionModalOpen(true)}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-xs font-medium text-slate-100 whitespace-nowrap"
+              title="Manage session, budgets, and diagnostics"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1 rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-text)] whitespace-nowrap"
             >
-              <KeyRound className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span className="hidden sm:inline">
-                {session ? (session.role === 'reviewer' ? 'Reviewer' : 'Guest Read-Only') : 'Session'}
+              {session ? (
+                <Clock className="w-3.5 h-3.5 text-[var(--cc-accent-fg)] shrink-0" aria-hidden="true" />
+              ) : (
+                <KeyRound className="w-3.5 h-3.5 text-[var(--cc-accent-fg)] shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline font-mono text-[11px]">{sessionPillText}</span>
+              <span className="sm:hidden font-mono text-[11px]">
+                {session ? (session.role === 'guest_readonly' ? 'Guest' : 'Active') : 'Session'}
               </span>
             </button>
 
-            {/* Audit Ledger Button */}
-            <button
-              type="button"
-              onClick={() => openAudit()}
-              aria-label="Audit Ledger"
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#6366F1]/50 text-xs font-semibold text-slate-100 whitespace-nowrap"
-            >
-              <ShieldCheck className="w-4 h-4 text-[#818CF8]" aria-hidden="true" />
-              <span className="hidden lg:inline">Audit Ledger</span>
-              <span className="hidden sm:inline lg:hidden">Audit</span>
-            </button>
-
-            {/* Theme Toggle */}
             <button
               type="button"
               onClick={() => setLightTheme((v) => !v)}
               aria-label={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}
-              className="min-w-[44px] min-h-[44px] hidden sm:inline-flex items-center justify-center rounded-lg bg-[#18212E] hover:bg-slate-800 border border-[#2A3649] text-slate-200"
+              className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)]"
             >
               {lightTheme ? <Moon className="w-4 h-4" aria-hidden="true" /> : <Sun className="w-4 h-4" aria-hidden="true" />}
             </button>
@@ -302,12 +515,45 @@ export default function App() {
         </div>
       </header>
 
+      {/* Explicit Session Expired / Quota Banner (never silently swaps tenant) */}
+      {(sessionState === 'expired' || sessionState === 'quota_exhausted' || sessionState === 'unavailable') && (
+        <div
+          role="alert"
+          className="border-b border-[var(--cc-warning-border)] bg-[var(--cc-warning-soft)] px-4 py-2.5 text-xs text-[var(--cc-warning-fg)]"
+        >
+          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>
+                {sessionState === 'expired'
+                  ? 'Session Expired:'
+                  : sessionState === 'quota_exhausted'
+                    ? 'Session Quota Exhausted:'
+                    : 'Session Unavailable:'}
+              </strong>{' '}
+              {sessionNotice || 'Your previous session is no longer active.'}
+            </span>
+            <button
+              type="button"
+              onClick={startFreshVisitorSession}
+              className="px-3 py-1.5 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white font-semibold text-xs"
+            >
+              Start New Session
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Three-View Body */}
-      <main id="main-content" className="flex-1 flex flex-col min-h-0">
-        {activeView === 'workspace' && (
+      <main id="main-content" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+        <div className={activeView === 'workspace' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
           <WorkspaceScreen
             session={session}
+            sessionState={sessionState}
+            sharedIncidents={incidents}
+            sharedIncidentsLoading={incidentsLoading}
+            onRefreshIncidents={refreshIncidents}
             selectedIncidentId={selectedIncidentId}
+            workspaceFocusTick={workspaceFocusTick}
             voiceStatusInfo={voiceStatusInfo}
             defaultTargetRepo={readiness?.defaults?.target_repo}
             defaultJiraProject={readiness?.defaults?.target_jira_project}
@@ -316,50 +562,59 @@ export default function App() {
             onNavigateIncidents={() => setActiveView('incidents')}
             onOpenAuditDrawer={(id) => openAudit(id)}
             onOpenSessionModal={() => setIsSessionModalOpen(true)}
+            onRefreshSession={refreshSession}
             onVoiceStateChange={(st, native) => {
               setLiveVoiceState(st);
               setLiveNativeActive(native);
             }}
           />
-        )}
+        </div>
 
         {activeView === 'incidents' && (
-          <IncidentsScreen
-            session={session}
-            onOpenIncident={openIncidentInWorkspace}
-            onNavigateSandbox={() => setActiveView('sandbox')}
-          />
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <IncidentsScreen
+              session={session}
+              sharedIncidents={incidents}
+              sharedLoading={incidentsLoading}
+              onRefreshIncidents={refreshIncidents}
+              onOpenIncident={openIncidentInWorkspace}
+              onNavigateSandbox={() => setActiveView('sandbox')}
+            />
+          </div>
         )}
 
         {activeView === 'sandbox' && (
-          <SandboxScreen
-            session={session}
-            onInvestigateIncident={openIncidentInWorkspace}
-            onOpenSessionModal={() => setIsSessionModalOpen(true)}
-          />
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            <SandboxScreen
+              session={session}
+              onIncidentsChanged={refreshIncidents}
+              onInvestigateIncident={openIncidentInWorkspace}
+              onOpenSessionModal={() => setIsSessionModalOpen(true)}
+            />
+          </div>
         )}
       </main>
 
       {/* Mobile Navigation Drawer */}
       {mobileNavOpen && (
         <div
-          className="fixed inset-0 z-50 md:hidden flex bg-black/75"
+          className="fixed inset-0 z-50 md:hidden flex bg-[var(--cc-backdrop)] backdrop-blur-sm"
           onClick={() => setMobileNavOpen(false)}
           role="dialog"
           aria-modal="true"
           aria-label="Mobile navigation"
         >
           <div
-            className="w-72 max-w-[85vw] h-full bg-[#18212E] border-r border-[#2A3649] p-4 flex flex-col gap-3"
+            className="w-72 max-w-[85vw] h-full bg-[var(--cc-surface)] text-[var(--cc-text)] border-r border-[var(--cc-border)] p-4 flex flex-col gap-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-[#2A3649] pb-3">
-              <span className="font-bold text-base text-white">CauseCall</span>
+            <div className="flex items-center justify-between border-b border-[var(--cc-border)] pb-3">
+              <span className="font-semibold text-base text-[var(--cc-text)]">CauseCall</span>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
                 aria-label="Close navigation menu"
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-slate-800"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--cc-text-muted)] hover:bg-[var(--cc-surface-alt)]"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
@@ -375,10 +630,10 @@ export default function App() {
                       setActiveView(id);
                       setMobileNavOpen(false);
                     }}
-                    className={`min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-semibold ${
+                    className={`min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium ${
                       active
-                        ? 'bg-[#4F46E5] text-white'
-                        : 'text-slate-200 hover:bg-[#10151E]'
+                        ? 'bg-[var(--cc-accent)] text-white font-semibold'
+                        : 'text-[var(--cc-text-secondary)] hover:bg-[var(--cc-surface-alt)]'
                     }`}
                   >
                     <Icon className="w-4 h-4" aria-hidden="true" />
@@ -387,9 +642,17 @@ export default function App() {
                 );
               })}
             </div>
-            <div className="mt-auto pt-3 border-t border-[#2A3649] text-xs font-mono text-slate-300 space-y-1">
-              <div>Voice: {voiceModeLabel}</div>
-              <div>Store: {persistenceLabel}</div>
+            <div className="mt-auto pt-3 border-t border-[var(--cc-border)] space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setIsSessionModalOpen(true);
+                }}
+                className="w-full min-h-[42px] px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs font-medium text-[var(--cc-text)] text-left"
+              >
+                Session &amp; Diagnostics
+              </button>
             </div>
           </div>
         </div>
@@ -397,18 +660,31 @@ export default function App() {
 
       <AuditDrawer
         isOpen={isAuditOpen}
-        onClose={() => setIsAuditOpen(false)}
+        onClose={closeAudit}
         incidentId={auditIncidentId}
       />
 
       <ReviewerSessionModal
         isOpen={isSessionModalOpen}
         session={session}
+        sessionState={sessionState}
         initialError={sessionModalErr}
+        persistenceLabel={persistenceLabel}
+        voiceModeLabel={voiceModeLabel}
+        voiceModelLabel={voiceStatusInfo?.model}
+        onOpenAudit={() => openAudit()}
         onClose={() => setIsSessionModalOpen(false)}
         onSessionUpdated={(next) => {
+          const tenantChanged =
+            next.tenant_id !== session?.tenant_id || next.session_id !== session?.session_id;
           setSession(next);
+          setSessionState(next.role !== 'guest_readonly' && next.quota_turns_remaining <= 0 ? 'quota_exhausted' : 'active');
+          setSessionNotice(null);
           setSessionModalErr(null);
+          if (tenantChanged) {
+            setSelectedIncidentId(null);
+            setIncidents([]);
+          }
         }}
       />
     </div>

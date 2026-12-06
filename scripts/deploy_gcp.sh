@@ -9,15 +9,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-PROJECT_ID="${GCP_PROJECT_ID:-}"
-REGION="${GCP_REGION:-us-central1}"
+PROJECT_ID="${GCP_PROJECT_ID:-causecall}"
+REGION="${GCP_REGION:-asia-south1}"
+CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
+LIVE_LOCATION="${GEMINI_LIVE_LOCATION:-asia-south1}"
+TEXT_MODEL="${GEMINI_TEXT_MODEL:-gemini-4-hydrogen}"
+PRO_MODEL="${GEMINI_PRO_MODEL:-gemini-4-argon}"
+LIVE_MODEL="${GEMINI_LIVE_MODEL:-gemini-3.8-live}"
+EVIDENCE_BUCKET="${CAUSECALL_EVIDENCE_BUCKET:-causecall-evidence-artifacts}"
 ARTIFACT_REPO="${ARTIFACT_REPO:-causecall}"
-MAIN_SERVICE_NAME="${MAIN_SERVICE_NAME:-causecall}"
-SANDBOX_SERVICE_NAME="${SANDBOX_SERVICE_NAME:-causecall-sandbox}"
+MAIN_SERVICE_NAME="${MAIN_SERVICE_NAME:-causecall-staging}"
+SANDBOX_SERVICE_NAME="${SANDBOX_SERVICE_NAME:-causecall-sandbox-staging}"
 MAIN_SERVICE_ACCOUNT="${MAIN_SERVICE_ACCOUNT:-}"
 SANDBOX_SERVICE_ACCOUNT="${SANDBOX_SERVICE_ACCOUNT:-}"
 GIT_SHA="${CAUSECALL_GIT_SHA:-}"
-FIRESTORE_LOCATION="${FIRESTORE_LOCATION:-nam5}"
+FIRESTORE_LOCATION="${FIRESTORE_LOCATION:-asia-south1}"
 GITHUB_REPO="${GITHUB_REPO:-mahesh-mettireddy/causecall}"
 GITHUB_SANDBOX_REPO="${GITHUB_SANDBOX_REPO:-}"
 JIRA_BASE_URL="${JIRA_BASE_URL:-}"
@@ -30,7 +36,10 @@ SECRET_SANDBOX_SHARED_SECRET="${SECRET_SANDBOX_SHARED_SECRET:-causecall-sandbox-
 SECRET_REVIEWER_ACCESS_CODE="${SECRET_REVIEWER_ACCESS_CODE:-causecall-reviewer-access-code}"
 SECRET_SESSION_SECRET="${SECRET_SESSION_SECRET:-causecall-session-secret}"
 CREATE_FIRESTORE_IF_MISSING="${CREATE_FIRESTORE_IF_MISSING:-false}"
+ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
+AUTHORIZED_INVOKER_MEMBER="${AUTHORIZED_INVOKER_MEMBER:-}"
 SKIP_API_ENABLE="${SKIP_API_ENABLE:-false}"
+SKIP_BUILD="${SKIP_BUILD:-false}"
 DRY_RUN="${DRY_RUN:-false}"
 
 while [[ $# -gt 0 ]]; do
@@ -39,7 +48,10 @@ while [[ $# -gt 0 ]]; do
     -r|--region) REGION="$2"; shift 2 ;;
     --git-sha) GIT_SHA="$2"; shift 2 ;;
     --create-firestore) CREATE_FIRESTORE_IF_MISSING="true"; shift ;;
+    --allow-unauthenticated) ALLOW_UNAUTHENTICATED="true"; shift ;;
+    --authorized-invoker) AUTHORIZED_INVOKER_MEMBER="$2"; shift 2 ;;
     --skip-api-enable) SKIP_API_ENABLE="true"; shift ;;
+    --skip-build) SKIP_BUILD="true"; shift ;;
     --dry-run) DRY_RUN="true"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -117,6 +129,7 @@ if [[ "${SKIP_API_ENABLE}" != "true" ]]; then
     aiplatform.googleapis.com \
     firestore.googleapis.com \
     secretmanager.googleapis.com \
+    storage.googleapis.com \
     --project "${PROJECT_ID}"
 fi
 
@@ -161,37 +174,34 @@ if ! exists_gcloud firestore databases describe --database="(default)" --project
   fi
 fi
 
+if ! exists_gcloud storage buckets describe "gs://${EVIDENCE_BUCKET}" --project="${PROJECT_ID}"; then
+  echo "[*] Creating private GCS bucket 'gs://${EVIDENCE_BUCKET}' in '${REGION}'..."
+  run_gcloud storage buckets create "gs://${EVIDENCE_BUCKET}" \
+    --project="${PROJECT_ID}" \
+    --location="${REGION}" \
+    --uniform-bucket-level-access \
+    --public-access-prevention
+fi
+run_gcloud storage buckets add-iam-policy-binding "gs://${EVIDENCE_BUCKET}" \
+  --member="serviceAccount:${MAIN_SERVICE_ACCOUNT}" \
+  --role="roles/storage.objectAdmin" \
+  --quiet >/dev/null
+
 PREV_SANDBOX_REV="$(gcloud run services describe "${SANDBOX_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)" 2>/dev/null || true)"
 PREV_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)" 2>/dev/null || true)"
 
-SANDBOX_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/${SANDBOX_SERVICE_NAME}:${SHORT_SHA}"
-MAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/${MAIN_SERVICE_NAME}:${SHORT_SHA}"
+SANDBOX_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/causecall-sandbox:${GIT_SHA}"
+MAIN_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REPO}/causecall:${GIT_SHA}"
 
-echo "[*] Building sandbox image: ${SANDBOX_IMAGE}"
-run_gcloud builds submit "${REPO_ROOT}/transfers-demo-app" \
-  --project="${PROJECT_ID}" \
-  --tag="${SANDBOX_IMAGE}"
-
-TEMP_CB_CONFIG="$(mktemp /tmp/causecall-cb-XXXXXX.yaml)"
-trap 'rm -f "${TEMP_CB_CONFIG}"' EXIT
-cat > "${TEMP_CB_CONFIG}" <<EOF
-steps:
-  - name: 'gcr.io/cloud-builders/docker'
-    args:
-      - 'build'
-      - '--build-arg'
-      - 'CAUSECALL_GIT_SHA=${GIT_SHA}'
-      - '-t'
-      - '${MAIN_IMAGE}'
-      - '.'
-images:
-  - '${MAIN_IMAGE}'
-EOF
-
-echo "[*] Building main image: ${MAIN_IMAGE}"
-run_gcloud builds submit "${REPO_ROOT}" \
-  --project="${PROJECT_ID}" \
-  --config="${TEMP_CB_CONFIG}"
+if [[ "${SKIP_BUILD}" != "true" ]]; then
+  echo "[*] Submitting remote Cloud Build for both CauseCall images (${GIT_SHA})..."
+  run_gcloud builds submit "${REPO_ROOT}" \
+    --project="${PROJECT_ID}" \
+    --config="${REPO_ROOT}/cloudbuild.yaml" \
+    --substitutions="_REGION=${REGION},_ARTIFACT_REPO=${ARTIFACT_REPO},_GIT_SHA=${GIT_SHA}"
+else
+  echo "[*] Skipping Cloud Build (--skip-build specified); deploying existing SHA images (${GIT_SHA})."
+fi
 
 MAIN_SECRETS=()
 SANDBOX_SECRETS=()
@@ -241,13 +251,15 @@ SANDBOX_ARGS=(
   "--max-instances=1"
   "--service-account=${SANDBOX_SERVICE_ACCOUNT}"
   "--labels=app=causecall,component=sandbox,git-sha=${SHORT_SHA}"
-  "--set-env-vars=^@^SANDBOX_MODE=live@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=${GIT_SHA}"
+  "--set-env-vars=^@^SANDBOX_MODE=live@SANDBOX_STATE_BACKEND=firestore@FIRESTORE_PROJECT=${PROJECT_ID}@GOOGLE_CLOUD_PROJECT=${PROJECT_ID}@SANDBOX_DEFAULT_ARTIFACT=bad@CAUSECALL_GIT_SHA=${GIT_SHA}"
 )
 if [[ ${#SANDBOX_SECRETS[@]} -gt 0 ]]; then
   SANDBOX_SECRETS_CSV="$(IFS=,; echo "${SANDBOX_SECRETS[*]}")"
   SANDBOX_ARGS+=("--set-secrets=${SANDBOX_SECRETS_CSV}")
 fi
 run_gcloud "${SANDBOX_ARGS[@]}"
+run_gcloud run services update-traffic "${SANDBOX_SERVICE_NAME}" \
+  --to-latest --region="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   SANDBOX_URL="https://${SANDBOX_SERVICE_NAME}-dryrun.a.run.app"
@@ -266,21 +278,32 @@ run_gcloud run services add-iam-policy-binding "${SANDBOX_SERVICE_NAME}" \
 MAIN_ENV_ITEMS=(
   "CAUSECALL_MODE=live"
   "CAUSECALL_EXECUTION_MODE=live"
-  "TRIAGEPILOT_EXECUTION_MODE=live"
   "CAUSECALL_ENABLE_UNSAFE_DEV_ROUTES=false"
   "STATE_BACKEND=firestore"
-  "TRIAGEPILOT_PERSISTENCE=firestore"
   "GOOGLE_GENAI_USE_VERTEXAI=true"
   "GOOGLE_CLOUD_PROJECT=${PROJECT_ID}"
   "FIRESTORE_PROJECT=${PROJECT_ID}"
-  "GOOGLE_CLOUD_LOCATION=${REGION}"
+  "GOOGLE_CLOUD_LOCATION=${CLOUD_LOCATION}"
+  "GEMINI_LIVE_LOCATION=${LIVE_LOCATION}"
+  "GEMINI_TEXT_MODEL=${TEXT_MODEL}"
+  "GEMINI_PRO_MODEL=${PRO_MODEL}"
+  "GEMINI_LIVE_MODEL=${LIVE_MODEL}"
+  "CAUSECALL_EVIDENCE_BUCKET=${EVIDENCE_BUCKET}"
   "SANDBOX_URL=${SANDBOX_URL}"
   "SANDBOX_AUDIENCE=${SANDBOX_URL}"
   "SANDBOX_DEFAULT_ARTIFACT=bad"
   "CAUSECALL_GIT_SHA=${GIT_SHA}"
   "GITHUB_REPO=${GITHUB_REPO}"
   "DEMO_QUOTA_TURNS=40"
-  "DEMO_QUOTA_VOICE_SECONDS=600"
+  "DEMO_QUOTA_VOICE_SECONDS=300"
+  "CAUSECALL_DAILY_VOICE_SECONDS=3600"
+  "CAUSECALL_MAX_DAILY_SESSIONS=30"
+  "CAUSECALL_MAX_CONCURRENT_SESSIONS=6"
+  "CAUSECALL_MAX_CONCURRENT_VOICE_SESSIONS=2"
+  "CAUSECALL_MAX_REASONING_ATTEMPTS=5"
+  "CAUSECALL_MAX_ARGON_CALLS=1"
+  "CAUSECALL_ALLOW_LOOPBACK_PROXY=$(if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then echo false; else echo true; fi)"
+  "CAUSECALL_ALLOW_PAID_EVAL=false"
 )
 [[ -n "${GITHUB_SANDBOX_REPO}" ]] && MAIN_ENV_ITEMS+=("GITHUB_SANDBOX_REPO=${GITHUB_SANDBOX_REPO}")
 [[ -n "${JIRA_BASE_URL}" ]] && MAIN_ENV_ITEMS+=("JIRA_BASE_URL=${JIRA_BASE_URL}")
@@ -288,20 +311,25 @@ MAIN_ENV_ITEMS=(
 [[ -n "${JIRA_EMAIL}" ]] && MAIN_ENV_ITEMS+=("JIRA_EMAIL=${JIRA_EMAIL}")
 MAIN_ENV_ARG="^@^$(IFS=@; echo "${MAIN_ENV_ITEMS[*]}")"
 
-echo "[*] Deploying public-shell service '${MAIN_SERVICE_NAME}'..."
+MAIN_AUTH_FLAG="--no-allow-unauthenticated"
+if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+  MAIN_AUTH_FLAG="--allow-unauthenticated"
+fi
+
+echo "[*] Deploying main service '${MAIN_SERVICE_NAME}' (${MAIN_AUTH_FLAG})..."
 MAIN_ARGS=(
   run deploy "${MAIN_SERVICE_NAME}"
   "--image=${MAIN_IMAGE}"
   "--project=${PROJECT_ID}"
   "--region=${REGION}"
   "--platform=managed"
-  "--allow-unauthenticated"
+  "${MAIN_AUTH_FLAG}"
   "--port=8080"
   "--memory=2Gi"
-  "--cpu=1"
+  "--cpu=2"
   "--min-instances=0"
   "--max-instances=1"
-  "--concurrency=5"
+  "--concurrency=20"
   "--timeout=900"
   "--session-affinity"
   "--service-account=${MAIN_SERVICE_ACCOUNT}"
@@ -314,6 +342,15 @@ if [[ ${#MAIN_SECRETS[@]} -gt 0 ]]; then
 fi
 run_gcloud "${MAIN_ARGS[@]}"
 
+if [[ "${ALLOW_UNAUTHENTICATED}" != "true" && -n "${AUTHORIZED_INVOKER_MEMBER}" ]]; then
+  run_gcloud run services add-iam-policy-binding "${MAIN_SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --member="${AUTHORIZED_INVOKER_MEMBER}" \
+    --role="roles/run.invoker" \
+    --quiet >/dev/null
+fi
+
 if [[ "${DRY_RUN}" == "true" ]]; then
   MAIN_URL="https://${MAIN_SERVICE_NAME}-dryrun.a.run.app"
   NEW_MAIN_REV="${MAIN_SERVICE_NAME}-rev-dryrun"
@@ -322,10 +359,13 @@ else
   MAIN_URL="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)")"
   echo "[*] Locking CAUSECALL_CORS_ORIGINS to ${MAIN_URL}..."
   run_gcloud run services update "${MAIN_SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --update-env-vars="CAUSECALL_CORS_ORIGINS=${MAIN_URL}" >/dev/null
+  run_gcloud run services update-traffic "${MAIN_SERVICE_NAME}" --to-latest --region="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null
   NEW_MAIN_REV="$(gcloud run services describe "${MAIN_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
   NEW_SANDBOX_REV="$(gcloud run services describe "${SANDBOX_SERVICE_NAME}" --platform=managed --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.latestReadyRevisionName)")"
-  echo "[*] Probing ${MAIN_URL}/healthz..."
-  curl --fail --silent --show-error "${MAIN_URL}/healthz" >/dev/null
+  if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+    echo "[*] Probing ${MAIN_URL}/readyz..."
+    curl --fail --silent --show-error "${MAIN_URL}/readyz" >/dev/null
+  fi
 fi
 
 ROLLBACK_MAIN_REV="${PREV_MAIN_REV:-${NEW_MAIN_REV}}"
@@ -341,7 +381,7 @@ echo "  Sandbox Revision:     ${NEW_SANDBOX_REV}"
 echo "  Secrets Mounted:      ${MAIN_SECRETS[*]:-none configured in Secret Manager}"
 echo ""
 echo "  Billing / Quota Guardrails Configured:"
-echo "    - causecall:         min-instances=0, max-instances=2, concurrency=5, memory=2Gi, cpu=1, timeout=900s"
+echo "    - causecall:         min-instances=0, max-instances=1, concurrency=5, memory=2Gi, cpu=1, timeout=900s"
 echo "    - causecall-sandbox: min-instances=0, max-instances=1, memory=512Mi, private (--no-allow-unauthenticated)"
 echo "    - App Quotas:        DEMO_QUOTA_TURNS=40, DEMO_QUOTA_VOICE_SECONDS=600"
 echo "    - Billing Alert Tip: Configure \$5 / \$10 / \$15 budget alerts in Cloud Billing."

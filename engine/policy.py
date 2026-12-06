@@ -38,12 +38,18 @@ def evaluate_policy_gate(
 ) -> PolicyAction:
     """
     Determine the definitive PolicyAction for an investigation.
-    Security sensitivity or severe injection overrides standard score-based policy.
+    Security sensitivity or prompt injection overrides standard score-based policy.
     """
     if ticket_class == TicketClass.SECURITY_SENSITIVE:
         return PolicyAction.ESCALATE_SECURITY
     if ticket_class == TicketClass.INSUFFICIENT_INFO:
         return PolicyAction.ABSTAIN
+
+    if injection_detected:
+        if trust.score < 0.75:
+            return PolicyAction.ABSTAIN
+        if trust.policy_action == PolicyAction.CONCLUDE:
+            return PolicyAction.CONCLUDE_WITH_CAVEAT
 
     # Return the policy action already determined by mathematical trust
     return trust.policy_action

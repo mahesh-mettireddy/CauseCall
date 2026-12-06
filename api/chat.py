@@ -30,7 +30,7 @@ from engine.pii_guard import get_pii_guard
 from engine.schemas import PolicyAction
 from engine.telemetry import TelemetrySnapshot, compute_roi, get_telemetry_store
 
-logger = logging.getLogger("triagepilot.api.chat")
+logger = logging.getLogger("causecall.api.chat")
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -276,11 +276,24 @@ async def chat_stream(
     """Stream verified neuro-symbolic investigation progress & verdict as SSE (read-only)."""
     validate_origin(request)
     store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+    session = None
     if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
         session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
         store.consume_session_quota(session.session_id, turns=1)
+
+    async def _metered_stream() -> AsyncIterator[str]:
+        from engine.ai_runtime import bind_session_provider_budget, reset_session_provider_budget
+
+        tok = bind_session_provider_budget(store, session.session_id) if session is not None else None
+        try:
+            async for chunk in _stream_chat(body):
+                yield chunk
+        finally:
+            if tok is not None:
+                reset_session_provider_budget(tok)
+
     return StreamingResponse(
-        _stream_chat(body),
+        _metered_stream(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

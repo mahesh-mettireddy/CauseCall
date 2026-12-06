@@ -1,0 +1,51 @@
+{
+  "base_url": "<CLOUD_RUN_MAIN_URL>",
+  "checks": {
+    "session_bootstrap_and_renew": {
+      "ok": true,
+      "tenant_id": "ten-35b3f3676257"
+    },
+    "theme_and_lang": {
+      "ok": true,
+      "lang": "hi"
+    },
+    "sandbox_and_shared_incidents": {
+      "ok": true,
+      "incident_id": "INC-1ae2cc7332"
+    },
+    "live_investigation": {
+      "ok": true
+    },
+    "proposal_and_diff": {
+      "ok": true
+    },
+    "ask_mode_preserves_proposal": {
+      "ok": true
+    },
+    "approve_verify_and_resolved_controls": {
+      "ok": true
+    },
+    "audit_and_export": {
+      "ok": true,
+      "download": "INC-1ae2cc7332-redacted-report.json"
+    },
+    "reload_and_url_restoration": {
+      "ok": true
+    },
+    "sandbox_reset_and_scenario_b": {
+      "ok": true
+    },
+    "voice_ws_transport": {
+      "ok": true,
+      "native_live": true,
+      "state": "listening",
+      "model": "gemini-3.8-live"
+    },
+    "cross_tenant_isolation": {
+      "ok": true,
+      "status": 404
+    }
+  },
+  "console_errors": [],
+  "page_errors": []
+}

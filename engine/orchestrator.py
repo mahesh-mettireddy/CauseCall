@@ -1,7 +1,7 @@
 """
 engine/orchestrator.py
 ----------------------
-End-to-end 12-step pipeline orchestrator for TriagePilot.
+End-to-end 12-step pipeline orchestrator for CauseCall.
 
 Coordinates the complete analysis workflow:
   1. Ingest & Deterministic PII Scrubbing (masking.py)
@@ -34,9 +34,7 @@ from typing import Any, Optional
 import engine.audit as audit
 from engine.adapters.fixture_adapter import FixtureWriteAdapter, get_adapters
 from engine.adapters.live_adapter import (
-    LiveRecordAdapter,
     LiveWriteAdapter,
-    execute_live_demo_transaction,
     get_scenario_adapters,
     sync_live_workspace,
 )
@@ -64,11 +62,13 @@ from engine.schemas import (
     TicketClass,
     TicketDTO,
     TrustSummary,
+    VerificationResult,
+    VerificationStatus,
     WithdrawnConclusion,
 )
 from engine.trust import compute_trust
 from engine.verifier import verify_cards
-from engine.ai_runtime import get_ai_runtime
+from engine.ai_runtime import get_ai_runtime, get_flash_model, get_pro_model
 from engine.persistence import get_investigation_store
 from engine.masking import redact_evidence_for_output
 
@@ -286,68 +286,40 @@ class InvestigationManager:
         start_time = datetime.now(timezone.utc)
         runtime = get_ai_runtime()
         runtime_call_start = len(runtime.calls)
-        scenario_id = req.scenario_id or "S01"
+        scenario_id = req.scenario_id or "CUSTOM"
         raw_text = (req.text or "").strip()
         bundle_ticket: dict[str, Any] = {}
 
-        # Synchronize live workspace if running in LIVE or CUSTOM mode
+        # Synchronize live workspace when running in LIVE or CUSTOM mode.
+        # NEVER silently map TXN-SBX live/sandbox queries into S01..S11 fixtures or
+        # auto-execute live demo transactions when evidence is missing.
         if scenario_id in ("LIVE", "CUSTOM"):
             import re as _re
-            sync_info = sync_live_workspace()
-            has_live_changes = bool(sync_info.get("has_live_changes"))
-            fixture_txn_ids = {"TXN-1009", "TXN-2041", "TXN-3011", "TXN-3012", "TXN-4015", "TXN-6001"}
-            mentioned_txns = [t.upper() for t in _re.findall(r"TXN-[A-Z0-9]+", raw_text, _re.IGNORECASE)]
-            mentions_fixture_txn = any(t in fixture_txn_ids for t in mentioned_txns)
-
-            if scenario_id == "LIVE" or has_live_changes or (
-                scenario_id == "CUSTOM" and mentioned_txns and not mentions_fixture_txn
-            ):
-                scenario_id = "LIVE"
-                # Ensure a live telemetry record/log exists for the reported issue
-                live_rec_adapter = LiveRecordAdapter()
-                existing_rec = (
-                    live_rec_adapter.get_transfer_record("LIVE", mentioned_txns[0])
-                    if mentioned_txns
-                    else None
-                )
-                if existing_rec is None and raw_text:
-                    # Extract amount or use default to execute live probe against transfers-demo-app
-                    amt_matches = _re.findall(r"(?:INR|Rs\.?|₹)\s*([\d,]+(?:\.\d{1,2})?)", raw_text, _re.IGNORECASE)
-                    probe_amount = 100000.0
-                    if amt_matches:
-                        try:
-                            probe_amount = float(amt_matches[0].replace(",", ""))
-                        except ValueError:
-                            probe_amount = 100000.0
-                    low_raw = raw_text.lower()
-                    sim_hour = 16 if any(k in low_raw for k in ("4 pm", "4:05 pm", "4:15 pm", "16:00", "cutoff")) else 10
-                    probe_res = execute_live_demo_transaction(
-                        amount=probe_amount,
-                        transfer_type="same_day",
-                        tier="express" if "express" in low_raw else "standard",
-                        simulate_utc_hour=sim_hour,
-                        transfer_id=mentioned_txns[0] if mentioned_txns else None,
-                    )
-                    if not mentioned_txns and probe_res.get("transfer_id"):
-                        raw_text = f"{raw_text} (Live Telemetry Reference: {probe_res['transfer_id']})"
-            elif scenario_id == "CUSTOM" and raw_text:
-                low = raw_text.lower()
-                if any(k in low for k in ("fee", "2041", "rounding", "paisa", "0.01", "calculator")):
-                    scenario_id = "S02"
-                elif any(k in low for k in ("twice", "duplicate", "3011", "3012", "idempotency")):
-                    scenario_id = "S03"
-                elif any(k in low for k in ("sms", "notification", "4015", "retry")):
-                    scenario_id = "S04"
-                elif any(k in low for k in ("1,00,000", "100000", "daily limit", "6001", "limit exceeded")):
-                    scenario_id = "S06"
-                elif any(k in low for k in ("holiday", "neft", "batch-901", "pending_settlement")):
-                    scenario_id = "S09"
-                elif any(k in low for k in ("how do i", "how to", "international beneficiary", "iban", "swift")):
-                    scenario_id = "S10"
-                elif len(raw_text.split()) <= 14 and not req.human_context:
-                    scenario_id = "S11"
+            sync_live_workspace()
+            is_sandbox_live = bool(
+                _re.search(r"TXN-SBX-[A-Z0-9-]+", raw_text, _re.IGNORECASE)
+                or "Sandbox transaction" in raw_text
+            )
+            if scenario_id == "CUSTOM" and raw_text and not is_sandbox_live:
+                explicit_s_match = _re.search(r"\b(S(?:0[1-9]|1[0-1]))\b", raw_text)
+                fixture_txn_map = {
+                    "TXN-1009": "S01",
+                    "TXN-2041": "S02",
+                    "TXN-3011": "S03",
+                    "TXN-3012": "S03",
+                    "TXN-4015": "S04",
+                    "TXN-6001": "S06",
+                }
+                mentioned_txns = [t.upper() for t in _re.findall(r"TXN-[A-Z0-9-]+", raw_text, _re.IGNORECASE)]
+                if explicit_s_match:
+                    scenario_id = explicit_s_match.group(1)
                 else:
-                    scenario_id = "S01"
+                    matched_fixture = next(
+                        (fixture_txn_map[t] for t in mentioned_txns if t in fixture_txn_map),
+                        None,
+                    )
+                    if matched_fixture is not None:
+                        scenario_id = matched_fixture
 
         active_adapters = get_scenario_adapters(scenario_id, self._adapters)
 
@@ -395,6 +367,10 @@ class InvestigationManager:
 
         # Step 2: Intake & Intelligent Router
         plan: AgentRoutingPlan = await self._planner.create_routing_plan(ticket_dto)
+        if req.tool_budget_override is not None:
+            plan = plan.model_copy(
+                update={"max_tool_calls": min(plan.max_tool_calls, req.tool_budget_override)}
+            )
         audit.append(
             investigation_id,
             "plan_created",
@@ -478,19 +454,21 @@ class InvestigationManager:
             from engine.schemas import SourceType, Stance
             for idx, att in enumerate(ticket_dto.attachments, start=1):
                 safe_att = Path(str(att)).name
-                att_path = _REPO_ROOT / "data" / "bundles" / scenario_id / safe_att
-                vis_snippet = (
-                    "Transaction Blocked - Limit Validation | Error: Daily limit of INR 1,00,000 "
-                    "exceeded for request of INR 1,00,000.00 | Reference: TXN-6001 | "
-                    "Rule: Cumulative Retail Volume Policy (DOC-LIMITS-01)"
-                )
-                vis_claim = (
-                    f"Gemini Vision OCR ({safe_att}): UI banner confirms 'Daily limit of INR 1,00,000 "
-                    f"exceeded for request of INR 1,00,000.00' on TXN-6001 (DOC-LIMITS-01)"
-                )
-                if att_path.exists() and runtime.status.configured:
+                bundle_dir = (_REPO_ROOT / "data" / "bundles" / scenario_id).resolve()
+                att_path = (bundle_dir / safe_att).resolve()
+                path_valid = bundle_dir in att_path.parents and att_path.is_file()
+                vis_snippet = ""
+                vis_claim = ""
+                ocr_limitation: Optional[str] = None
+
+                if not path_valid:
+                    ocr_limitation = f"attachment '{safe_att}' not found in scenario bundle"
+                elif not runtime.status.configured:
+                    ocr_limitation = "vision OCR runtime unconfigured; no text fabricated"
+                else:
                     try:
                         from google.genai import types  # type: ignore[import]
+                        from engine.ai_runtime import build_thinking_config
 
                         await self._emit_event(
                             investigation_id,
@@ -499,7 +477,7 @@ class InvestigationManager:
                             {"agent": "KnowledgeAgent", "tool": f"gemini_vision_ocr({safe_att})"},
                         )
                         raw_vis = await runtime.generate_multimodal_json(
-                            model="gemini-2.5-flash",
+                            model=get_flash_model(),
                             prompt=(
                                 "Extract the UI error title, exact error message, transaction reference ID, "
                                 "and policy rule from this banking screenshot. Return JSON: "
@@ -510,19 +488,36 @@ class InvestigationManager:
                             config=types.GenerateContentConfig(
                                 response_mime_type="application/json",
                                 temperature=0.0,
-                                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                                thinking_config=build_thinking_config(get_flash_model(), level="LOW", legacy_budget=0),
                             ),
                             operation="multimodal_vision_extraction",
                         )
                         if raw_vis:
                             vdata = json.loads(raw_vis)
-                            err_msg = vdata.get("error_message") or vis_snippet
-                            ref_id = vdata.get("reference_id") or "TXN-6001"
-                            rule = vdata.get("policy_rule") or "DOC-LIMITS-01"
-                            vis_snippet = f"{vdata.get('error_title', 'Limit Validation')} | {err_msg} | Ref: {ref_id} | Rule: {rule}"[:400]
-                            vis_claim = f"Gemini Vision ({safe_att}): '{err_msg}' (Ref: {ref_id}, Policy: {rule})"[:200]
+                            err_title = str(vdata.get("error_title") or "").strip()
+                            err_msg = str(vdata.get("error_message") or "").strip()
+                            ref_id = str(vdata.get("reference_id") or "").strip()
+                            rule = str(vdata.get("policy_rule") or "").strip()
+                            if err_msg or err_title:
+                                parts = [p for p in (err_title, err_msg, f"Ref: {ref_id}" if ref_id else "", f"Rule: {rule}" if rule else "") if p]
+                                vis_snippet = " | ".join(parts)[:400]
+                                vis_claim = f"Gemini Vision ({safe_att}): '{err_msg or err_title}'"[:200]
+                            else:
+                                ocr_limitation = "vision OCR returned empty fields"
+                        else:
+                            ocr_limitation = "vision OCR returned no output"
                     except Exception as exc:
-                        logger.warning("Multimodal vision extraction fell back to deterministic OCR: %s", exc)
+                        logger.warning("Multimodal vision extraction failed for %s: %s", safe_att, exc)
+                        ocr_limitation = f"vision OCR extraction failed ({type(exc).__name__})"
+
+                if ocr_limitation is not None:
+                    vis_snippet = (
+                        f"Visual attachment '{safe_att}' present; Gemini Vision OCR unavailable "
+                        f"({ocr_limitation}) — manual image inspection required."
+                    )[:400]
+                    vis_claim = (
+                        f"Visual attachment '{safe_att}' attached; OCR extraction unavailable ({ocr_limitation})."
+                    )[:200]
 
                 vis_card = EvidenceCard(
                     card_id=f"VIS-{idx:03d}",
@@ -532,11 +527,16 @@ class InvestigationManager:
                         "attachment_id": safe_att,
                         "filename": safe_att,
                         "image_url": f"/api/bundles/{scenario_id}/attachments/{safe_att}",
+                        **({"ocr_unavailable": True, "ocr_limitation": ocr_limitation} if ocr_limitation else {}),
                     },
                     snippet=vis_snippet,
                     claim=vis_claim,
                     observed_at=ticket_dto.created_at,
                     stance=Stance.SUPPORTS,
+                    verification=VerificationResult(
+                        status=VerificationStatus.PENDING,
+                        limitations=f"vision_ocr_unavailable: {ocr_limitation}" if ocr_limitation else None,
+                    ),
                 )
                 cards.append(vis_card)
                 await self._emit_event(
@@ -602,13 +602,15 @@ class InvestigationManager:
             )
 
         # Step 6: Semantic Reconciler & Hypotheses
+        from engine.ai_runtime import get_flash_model
+        reconcile_model = get_flash_model() if req.disable_pro_escalation else get_pro_model()
         await self._emit_event(
             investigation_id,
             seq,
             "tool_started",
             {
                 "agent": "HypothesisReconciler",
-                "tool": "gemini_2_5_pro_reconcile",
+                "tool": f"{reconcile_model}_reconcile",
                 "detail": f"Cross-examining {len(verified_cards)} verified proof cards & {len(det_contradictions)} contradictions",
             },
         )
@@ -616,6 +618,7 @@ class InvestigationManager:
             verified_cards,
             det_contradictions,
             human_context=ticket_dto.human_context,
+            model_override=reconcile_model if req.disable_pro_escalation else None,
         )
         all_contradictions = det_contradictions + sem_contradictions
         for sc in sem_contradictions:
@@ -697,7 +700,7 @@ class InvestigationManager:
             "tool_started",
             {
                 "agent": "ReportSynthesizer",
-                "tool": "gemini_2_5_flash_drafts",
+                "tool": f"{get_flash_model()}_drafts",
                 "detail": "Generating LeakCheck-verified customer reply & engineering ticket",
             },
         )

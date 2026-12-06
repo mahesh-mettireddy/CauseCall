@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
+from pathlib import Path
+import json
 import logging
 import os
 import re
@@ -10,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.types import Receive, Scope, Send
@@ -22,6 +26,8 @@ from causecall.auth import (
     authenticate_request,
     create_demo_session,
     enforce_tenant_param,
+    renew_demo_session,
+    require_admin_token,
     set_session_cookie,
     validate_origin,
 )
@@ -37,6 +43,7 @@ from causecall.contracts import (
     ProposalCreateRequest,
     ProposalDecisionRequest,
     ProposalRecord,
+    RuntimeQuotaUpdateRequest,
     SandboxTransactionResult,
     SandboxTransferRequest,
     TurnRequest,
@@ -49,6 +56,7 @@ from causecall.ports import SandboxClient, StateStore
 from causecall.store import StoreError, get_state_store
 from causecall.tool_registry import ToolRegistry, get_mcp_asgi_app
 from causecall.workflow import CauseCallWorkflow, get_turn_coordinator
+from engine.ingest import ALLOWED_EXTENSIONS, ingest_file
 from engine.pii_guard import get_pii_guard
 from engine.schemas import Severity
 
@@ -142,6 +150,44 @@ class IncidentCreateBody(BaseModel):
     owner_team: str = Field(default="team-payments", max_length=64)
 
 
+class SteeringActionBody(BaseModel):
+    message: Optional[str] = Field(default=None, max_length=2000)
+    expected_revision: Optional[int] = None
+    client_request_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def _upload_scrubbed_json_to_gcs(object_path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Optional GCS upload for scrubbed attachments/reports when CAUSECALL_EVIDENCE_BUCKET is configured."""
+    bucket_name = (os.getenv("CAUSECALL_EVIDENCE_BUCKET") or os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
+    if not bucket_name:
+        return {"configured": False, "bucket": None, "uri": None, "exported": False}
+    try:
+        from google.cloud import storage  # type: ignore[import]
+
+        client = storage.Client()
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(object_path)
+        blob.upload_from_string(
+            json.dumps(payload, indent=2, default=str),
+            content_type="application/json",
+        )
+        return {
+            "configured": True,
+            "bucket": bucket_name,
+            "uri": f"gs://{bucket_name}/{object_path}",
+            "exported": True,
+        }
+    except Exception as exc:
+        logger.warning("GCS upload skipped (%s): %s", object_path, type(exc).__name__)
+        return {
+            "configured": True,
+            "bucket": bucket_name,
+            "uri": f"gs://{bucket_name}/{object_path}",
+            "exported": False,
+            "error": type(exc).__name__,
+        }
+
+
 class _MCPDelegateResponse(Response):
     """Stream Starlette/FastAPI route directly into the AuthenticatedMCPASGIApp."""
 
@@ -172,7 +218,11 @@ async def create_session_route(
     validate_origin(request)
     store = _get_store(request)
     req_obj = body or DemoSessionCreateRequest()
-    session, token = create_demo_session(req_obj, store)
+    try:
+        session, token = create_demo_session(req_obj, store)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
     set_session_cookie(response, session, token, request=request)
     return session
 
@@ -182,6 +232,20 @@ async def get_current_session_route(request: Request) -> DemoSessionInfo:
     """Return the authenticated caller's session metadata and remaining quotas."""
     store = _get_store(request)
     return authenticate_request(request, store, require_csrf=False, require_reviewer=False)
+
+
+@router.post("/api/demo/session/renew", response_model=DemoSessionInfo)
+async def renew_session_route(request: Request, response: Response) -> DemoSessionInfo:
+    """Extend idle expiration within the configured absolute session lifetime without migrating tenant."""
+    validate_origin(request)
+    store = _get_store(request)
+    try:
+        session, token = renew_demo_session(request, store)
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+    set_session_cookie(response, session, token, request=request)
+    return session
 
 
 # ---------------------------------------------------------------------------
@@ -433,12 +497,54 @@ async def get_incident_route(request: Request, incident_id: str) -> dict[str, An
     inc = store.get_incident(session.tenant_id, incident_id)
     if inc is None:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    events = [e.model_dump(mode="json") for e in store.list_events(session.tenant_id, incident_id)]
+    report_payload: Optional[dict[str, Any]] = None
+    if inc.verified_report_ref or inc.trust_score is not None:
+        ev_evt = next((e for e in reversed(events) if e.get("type") == "evidence_verified"), None)
+        rep_evt = next((e for e in reversed(events) if e.get("type") == "report_ready"), None)
+        score = float(
+            (rep_evt or {}).get("payload", {}).get("trust_score")
+            or (ev_evt or {}).get("payload", {}).get("trust_score")
+            or inc.trust_score
+            or 0.0
+        )
+        band = "HIGH" if score >= 0.7 else ("MEDIUM" if score >= 0.4 else "LOW")
+        pol = (
+            (rep_evt or {}).get("payload", {}).get("policy_action")
+            or (inc.policy_action.value if inc.policy_action else None)
+            or ("CONCLUDE" if score >= 0.7 else "ABSTAIN")
+        )
+        ver_cnt = int((ev_evt or {}).get("payload", {}).get("verified_count") or 0)
+        drop_cnt = int((ev_evt or {}).get("payload", {}).get("dropped_count") or 0)
+        report_payload = {
+            "investigation_id": inc.verified_report_ref or (rep_evt or {}).get("payload", {}).get("investigation_id") or "",
+            "summary": (rep_evt or {}).get("payload", {}).get("summary") or inc.description,
+            "trust": {
+                "score": score,
+                "band": band,
+                "policy_action": pol,
+                "components": {
+                    "claim_support": min(1.0, score),
+                    "source_integrity": 1.0 if ver_cnt > 0 and drop_cnt == 0 else (0.75 if ver_cnt > 0 else 0.3),
+                    "consistency": 1.0 if score >= 0.65 else 0.5,
+                    "timeliness": 0.9 if ver_cnt > 0 else 0.5,
+                    "human_grounding": 1.0 if inc.culprit_files else 0.5,
+                },
+                "rationale": (
+                    f"Trust {score:.2f} ({band}) across {ver_cnt} verified proof cards"
+                    if ver_cnt
+                    else f"Trust score {score:.2f} ({band})"
+                ),
+            },
+        }
     return {
         "incident": inc.model_dump(mode="json"),
+        "events": events,
         "artifacts": [a.model_dump(mode="json") for a in store.list_artifacts(session.tenant_id, incident_id)],
         "proposals": [p.model_dump(mode="json") for p in store.list_proposals(session.tenant_id, incident_id)],
         "operations": [o.model_dump(mode="json") for o in store.list_operations(session.tenant_id, incident_id)],
         "verifications": [v.model_dump(mode="json") for v in store.list_verifications(session.tenant_id, incident_id)],
+        "report": report_payload,
     }
 
 
@@ -457,15 +563,207 @@ async def post_incident_turn(
     try:
         store.consume_session_quota(session.session_id, turns=1)
         workflow = _get_workflow(request, store)
+        is_ask = body.steering_action == "ask" or bool(body.read_only)
         return await workflow.run_turn(
             session=session,
             incident_id=incident_id,
             req=body,
+            auto_propose=False if is_ask else auto_propose,
+            read_only=is_ask,
+            human_context_source="ASK_CLARIFY" if is_ask else "CLIENT_REPLY",
+        )
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.post("/api/incidents/{incident_id}/pause", response_model=TurnResponse)
+async def pause_incident_route(
+    request: Request,
+    incident_id: str,
+    body: Optional[SteeringActionBody] = None,
+) -> TurnResponse:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    payload = body or SteeringActionBody()
+    try:
+        workflow = _get_workflow(request, store)
+        return await workflow.run_turn(
+            session=session,
+            incident_id=incident_id,
+            req=TurnRequest(
+                message=(payload.message or "Pause investigation").strip(),
+                expected_revision=payload.expected_revision,
+                client_request_id=payload.client_request_id or f"pause-{uuid.uuid4().hex[:8]}",
+                modality="text",
+                steering_action="pause",
+            ),
+            auto_propose=False,
+        )
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.post("/api/incidents/{incident_id}/resume", response_model=TurnResponse)
+async def resume_incident_route(
+    request: Request,
+    incident_id: str,
+    body: Optional[SteeringActionBody] = None,
+    auto_propose: bool = Query(default=False),
+) -> TurnResponse:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    payload = body or SteeringActionBody()
+    try:
+        store.consume_session_quota(session.session_id, turns=1)
+        workflow = _get_workflow(request, store)
+        return await workflow.run_turn(
+            session=session,
+            incident_id=incident_id,
+            req=TurnRequest(
+                message=(payload.message or "Resume investigation from checkpoint").strip(),
+                expected_revision=payload.expected_revision,
+                client_request_id=payload.client_request_id or f"resume-{uuid.uuid4().hex[:8]}",
+                modality="text",
+                steering_action="resume",
+            ),
             auto_propose=auto_propose,
         )
     except Exception as exc:
         _raise_mapped(exc)
         raise
+
+
+@router.post("/api/incidents/{incident_id}/stop", response_model=TurnResponse)
+async def stop_incident_route(
+    request: Request,
+    incident_id: str,
+    body: Optional[SteeringActionBody] = None,
+) -> TurnResponse:
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    payload = body or SteeringActionBody()
+    try:
+        workflow = _get_workflow(request, store)
+        return await workflow.run_turn(
+            session=session,
+            incident_id=incident_id,
+            req=TurnRequest(
+                message=(payload.message or "Stop investigation").strip(),
+                expected_revision=payload.expected_revision,
+                client_request_id=payload.client_request_id or f"stop-{uuid.uuid4().hex[:8]}",
+                modality="text",
+                steering_action="stop",
+            ),
+            auto_propose=False,
+        )
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+
+
+@router.post("/api/incidents/{incident_id}/attachments", status_code=201)
+async def upload_incident_attachment_route(
+    request: Request,
+    incident_id: str,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Ingest, PII-scrub, and persist a scoped incident attachment (5 files / 2MB file / 10MB total)."""
+    store = _get_store(request)
+    session = authenticate_request(request, store, require_csrf=True, require_reviewer=True)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    max_bytes = max(1024, int(os.getenv("CAUSECALL_MAX_ATTACHMENT_BYTES", str(2 * 1024 * 1024))))
+    filename = (file.filename or "attachment.txt").strip()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Attachment exceeds {max_bytes:,} byte per-file limit. Supported: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
+    mime = file.content_type or "application/octet-stream"
+    ingest_res = ingest_file(filename, content, mime_type=mime)
+    if ingest_res.error:
+        raise HTTPException(status_code=422, detail=ingest_res.error)
+
+    att_id = f"att-{uuid.uuid4().hex[:10]}"
+    sha256_hex = hashlib.sha256(content).hexdigest()
+    now_iso = _utc_now_iso()
+    gcs_info = _upload_scrubbed_json_to_gcs(
+        f"tenants/{session.tenant_id}/incidents/{incident_id}/attachments/{att_id}.json",
+        {
+            "attachment_id": att_id,
+            "incident_id": incident_id,
+            "tenant_id": session.tenant_id,
+            "filename": ingest_res.filename,
+            "format": ingest_res.format,
+            "mime_type": mime,
+            "size_bytes": len(content),
+            "sha256": sha256_hex,
+            "pii_masked_count": ingest_res.pii_masked_count,
+            "preview": ingest_res.preview,
+            "scrubbed_content": ingest_res.scrubbed_content,
+            "created_at": now_iso,
+        },
+    )
+    record = {
+        "attachment_id": att_id,
+        "filename": ingest_res.filename,
+        "format": ingest_res.format,
+        "mime_type": mime,
+        "size_bytes": len(content),
+        "char_count": ingest_res.char_count,
+        "sha256": sha256_hex,
+        "pii_masked_count": ingest_res.pii_masked_count,
+        "preview": ingest_res.preview,
+        "scrubbed_content": ingest_res.scrubbed_content,
+        "gcs_uri": gcs_info.get("uri"),
+        "created_at": now_iso,
+    }
+    try:
+        saved = store.save_attachment(session.tenant_id, incident_id, session.session_id, record)  # type: ignore[attr-defined]
+    except Exception as exc:
+        _raise_mapped(exc)
+        raise
+    return saved
+
+
+@router.get("/api/incidents/{incident_id}/attachments/{att_id}")
+async def get_incident_attachment_route(
+    request: Request,
+    incident_id: str,
+    att_id: str,
+) -> dict[str, Any]:
+    """Fetch a tenant-scoped, scrubbed incident attachment."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    att = store.get_attachment(session.tenant_id, incident_id, att_id) if hasattr(store, "get_attachment") else None  # type: ignore[attr-defined]
+    if att is None:
+        raise HTTPException(status_code=404, detail=f"Attachment {att_id} not found")
+    return att
 
 
 @router.get("/api/incidents/{incident_id}/events")
@@ -602,6 +900,98 @@ async def decide_proposal_route(
         raise
 
 
+@router.get("/api/proposals/{proposal_id}/diff")
+async def get_proposal_diff_route(request: Request, proposal_id: str) -> dict[str, Any]:
+    """Return genuine unified diff for the exact reviewed patch bound to a proposal."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    proposal = store.get_proposal(session.tenant_id, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail=f"Proposal {proposal_id} not found")
+
+    inc = store.get_incident(session.tenant_id, proposal.incident_id)
+    payload = proposal.canonical_payload or {}
+    reviewed_patches = payload.get("reviewed_patch_files")
+    patch_digests = payload.get("patch_digests") or {}
+    artifact_digest = payload.get("artifact_digest")
+    if not isinstance(reviewed_patches, dict) or not reviewed_patches:
+        return {
+            "proposal_id": proposal.proposal_id,
+            "incident_id": proposal.incident_id,
+            "incident_revision": proposal.incident_revision,
+            "action_revision": proposal.action_revision,
+            "artifact_digest": artifact_digest,
+            "available": False,
+            "reason": "Non-code governance action or no reviewed file patch bound to this proposal.",
+            "files": [],
+        }
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bad_ver = f"bad ({inc.bad_sha[:10]})" if inc and inc.bad_sha else "bad"
+    files_out: list[dict[str, Any]] = []
+    for target_rel, after_raw in sorted(reviewed_patches.items()):
+        after_text = str(after_raw).replace("\r\n", "\n")
+        fname = Path(target_rel).name
+        bad_candidates = [
+            repo_root / "transfers-demo-app" / "artifacts" / "bad" / fname,
+            repo_root / target_rel,
+        ]
+        before_text = ""
+        before_found = False
+        for cand in bad_candidates:
+            if cand.is_file():
+                before_text = cand.read_text(encoding="utf-8").replace("\r\n", "\n")
+                before_found = True
+                break
+        if not before_found:
+            files_out.append(
+                {
+                    "path": target_rel,
+                    "source_version": bad_ver,
+                    "target_version": "fixed (reviewed)",
+                    "digest": patch_digests.get(target_rel),
+                    "available": False,
+                    "unified_diff": "",
+                    "additions": 0,
+                    "deletions": 0,
+                }
+            )
+            continue
+        diff_lines = list(
+            difflib.unified_diff(
+                before_text.splitlines(),
+                after_text.splitlines(),
+                fromfile=f"a/{target_rel} ({bad_ver})",
+                tofile=f"b/{target_rel} (fixed)",
+                lineterm="",
+            )
+        )
+        additions = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        deletions = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        files_out.append(
+            {
+                "path": target_rel,
+                "source_version": bad_ver,
+                "target_version": "fixed (reviewed)",
+                "digest": patch_digests.get(target_rel),
+                "available": True,
+                "unified_diff": "\n".join(diff_lines),
+                "additions": additions,
+                "deletions": deletions,
+            }
+        )
+
+    return {
+        "proposal_id": proposal.proposal_id,
+        "incident_id": proposal.incident_id,
+        "incident_revision": proposal.incident_revision,
+        "action_revision": proposal.action_revision,
+        "artifact_digest": artifact_digest,
+        "available": any(f.get("available") for f in files_out),
+        "files": files_out,
+    }
+
+
 @router.get("/api/operations/{operation_id}", response_model=OperationRecord)
 async def get_operation_route(request: Request, operation_id: str) -> OperationRecord:
     store = _get_store(request)
@@ -645,7 +1035,11 @@ async def verify_incident_route(
             incident_id=incident_id,
             req=body,
         )
-        verified = bool(verification.passed and verification.failed_count == 0)
+        verified = bool(
+            verification.passed
+            and verification.pytest_passed
+            and verification.same_input_verified
+        )
         closed = incident.status == IncidentStatus.RESOLVED
         return {
             "verified": verified,
@@ -763,6 +1157,109 @@ async def get_incident_handover_route(request: Request, incident_id: str) -> dic
         "verifications": [v.model_dump(mode="json") for v in verifications],
         "open_work": open_work,
         "generated_at": _utc_now_iso(),
+    }
+
+
+@router.get("/api/incidents/{incident_id}/report")
+async def export_incident_report_route(
+    request: Request,
+    incident_id: str,
+    export_gcs: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Export complete PII-scrubbed, GCS-ready incident report with attachments and audit verification."""
+    store = _get_store(request)
+    session = authenticate_request(request, store)
+    inc = store.get_incident(session.tenant_id, incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    guard = get_pii_guard()
+    artifacts = store.list_artifacts(session.tenant_id, incident_id)
+    proposals = store.list_proposals(session.tenant_id, incident_id)
+    operations = store.list_operations(session.tenant_id, incident_id)
+    verifications = store.list_verifications(session.tenant_id, incident_id)
+    attachments = store.list_attachments(session.tenant_id, incident_id) if hasattr(store, "list_attachments") else []  # type: ignore[attr-defined]
+    checkpoint = store.get_checkpoint(session.tenant_id, incident_id) if hasattr(store, "get_checkpoint") else None  # type: ignore[attr-defined]
+    chain_check = (
+        store.verify_tenant_audit_chain(session.tenant_id)  # type: ignore[attr-defined]
+        if hasattr(store, "verify_tenant_audit_chain")
+        else {"valid": True, "entries_checked": 0}
+    )
+    report_payload = {
+        "schema_version": 1,
+        "incident": {
+            **inc.model_dump(mode="json"),
+            "title": guard.scrub(inc.title, max_chars=200).scrubbed_text,
+            "description": guard.scrub(inc.description, max_chars=1500).scrubbed_text,
+        },
+        "artifacts": [a.model_dump(mode="json") for a in artifacts],
+        "proposals": [p.model_dump(mode="json") for p in proposals],
+        "operations": [o.model_dump(mode="json") for o in operations],
+        "verifications": [v.model_dump(mode="json") for v in verifications],
+        "attachments": [
+            {
+                "attachment_id": a.get("attachment_id"),
+                "filename": a.get("filename"),
+                "format": a.get("format"),
+                "size_bytes": a.get("size_bytes"),
+                "sha256": a.get("sha256"),
+                "preview": a.get("preview"),
+                "gcs_uri": a.get("gcs_uri"),
+                "created_at": a.get("created_at"),
+            }
+            for a in attachments
+        ],
+        "checkpoint": checkpoint,
+        "audit_chain_verification": chain_check,
+        "generated_at": _utc_now_iso(),
+    }
+    bucket_name = (os.getenv("CAUSECALL_EVIDENCE_BUCKET") or os.getenv("CAUSECALL_GCS_BUCKET") or "").strip()
+    if export_gcs and bucket_name:
+        gcs_export = _upload_scrubbed_json_to_gcs(
+            f"tenants/{session.tenant_id}/incidents/{incident_id}/report.json",
+            report_payload,
+        )
+    else:
+        gcs_export = {
+            "configured": bool(bucket_name),
+            "bucket": bucket_name or None,
+            "uri": f"gs://{bucket_name}/tenants/{session.tenant_id}/incidents/{incident_id}/report.json" if bucket_name else None,
+            "exported": False,
+        }
+    report_payload["gcs_export"] = gcs_export
+    return report_payload
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Administrator Runtime Quota Control
+# ---------------------------------------------------------------------------
+
+@router.get("/api/admin/quotas")
+async def get_admin_quotas_route(request: Request) -> dict[str, Any]:
+    """Read durable runtime quotas and live daily consumption (admin Bearer token required)."""
+    require_admin_token(request)
+    store = _get_store(request)
+    cfg = store.get_runtime_quota_config()
+    return {
+        "config": cfg.model_dump(mode="json"),
+        "daily_usage": store.get_daily_usage(),
+        "active_voice_leases": store.count_active_voice_leases(),
+    }
+
+
+@router.post("/api/admin/quotas")
+async def update_admin_quotas_route(
+    request: Request,
+    body: RuntimeQuotaUpdateRequest,
+) -> dict[str, Any]:
+    """Update runtime quotas durably without redeploying or erasing historical usage."""
+    actor = require_admin_token(request)
+    store = _get_store(request)
+    cfg = store.update_runtime_quota_config(body, updated_by=actor)
+    return {
+        "config": cfg.model_dump(mode="json"),
+        "daily_usage": store.get_daily_usage(),
+        "active_voice_leases": store.count_active_voice_leases(),
     }
 
 

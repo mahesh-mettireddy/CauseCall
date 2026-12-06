@@ -21,14 +21,16 @@ applied.
 from __future__ import annotations
 
 import logging
-from typing import Any
+import os
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
+from causecall.auth import authenticate_request
+from causecall.store import get_state_store
 from engine.telemetry import TelemetrySnapshot, compute_roi, get_telemetry_store
 
-logger = logging.getLogger("triagepilot.api.metrics")
+logger = logging.getLogger("causecall.api.metrics")
 
 router = APIRouter(prefix="/api/metrics", tags=["metrics"])
 
@@ -125,6 +127,9 @@ async def get_telemetry(request: Request) -> TelemetryResponse:
     Returns:
         :class:`TelemetryResponse`.
     """
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        cc_store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, cc_store, require_csrf=False, require_reviewer=False)
     store = get_telemetry_store()
     summary = store.summary()
     all_snaps = store.all_snapshots()
@@ -156,6 +161,9 @@ async def get_roi(request: Request) -> ROIResponse:
     Returns:
         :class:`ROIResponse`.
     """
+    if os.getenv("CAUSECALL_MODE", "local").strip().lower() != "local":
+        cc_store = getattr(request.app.state, "causecall_store", None) or get_state_store()
+        authenticate_request(request, cc_store, require_csrf=False, require_reviewer=False)
     store = get_telemetry_store()
     all_snaps = store.all_snapshots()
 

@@ -1,12 +1,10 @@
-"""Bounded lexical + optional rebuildable Chroma knowledge & scoped incident memory."""
+"""Bounded lexical + exact + tenant/revision-scoped incident knowledge store."""
 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import logging
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -278,9 +276,8 @@ def search_verified_summaries(
 
 
 def chroma_available() -> bool:
-    """Return True only when chromadb is installed and explicitly enabled."""
-    enabled = os.getenv("CAUSECALL_CHROMA_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
-    return enabled and importlib.util.find_spec("chromadb") is not None
+    """ChromaDB is removed; CauseCall uses lexical + exact + scoped store only."""
+    return False
 
 
 def rebuild_chroma_cache(
@@ -289,58 +286,13 @@ def rebuild_chroma_cache(
     tenant_id: str,
     persist_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Rebuild optional derived Chroma cache strictly partitioned by tenant_id."""
-    if not chroma_available():
-        return {
-            "rebuilt": False,
-            "backend": "lexical",
-            "reason": "chromadb optional dependency not installed or CAUSECALL_CHROMA_ENABLED!=true",
-        }
-    import chromadb  # type: ignore[import]
-
-    target_dir = str(persist_dir or os.getenv("CAUSECALL_CHROMA_DIR", "data/chroma_cache"))
-    client = chromadb.PersistentClient(path=target_dir)
-    col_name = f"causecall_{re.sub(r'[^a-zA-Z0-9_-]', '_', tenant_id)}"
-    try:
-        client.delete_collection(col_name)
-    except Exception:
-        pass
-    col = client.get_or_create_collection(name=col_name)
-
-    docs: list[str] = []
-    metadatas: list[dict[str, str]] = []
-    ids: list[str] = []
-
-    for idx, chunk in enumerate(load_english_runbooks()):
-        docs.append(f"{chunk['title']} - {chunk['section']}: {chunk['content'][:400]}")
-        metadatas.append(
-            {
-                "source_kind": "runbook",
-                "doc_id": chunk["page_id"],
-                "tenant_id": tenant_id,
-                "source_revision": "runbook",
-            }
-        )
-        ids.append(f"rb-{idx}-{chunk['page_id']}")
-
-    if hasattr(store, "list_knowledge_summaries"):
-        for row in store.list_knowledge_summaries(tenant_id):  # type: ignore[attr-defined]
-            if row.get("tenant_id") != tenant_id:
-                continue
-            docs.append(str(row.get("summary_text") or "")[:400])
-            metadatas.append(
-                {
-                    "source_kind": "verified_summary",
-                    "doc_id": str(row.get("summary_id")),
-                    "tenant_id": tenant_id,
-                    "source_revision": str(row.get("source_revision") or ""),
-                }
-            )
-            ids.append(str(row.get("summary_id")))
-
-    if docs:
-        col.add(documents=docs, metadatas=metadatas, ids=ids)
-    return {"rebuilt": True, "backend": "chroma+lexical", "collection": col_name, "indexed_count": len(docs)}
+    """ChromaDB removed; return lexical-only status without importing chromadb."""
+    _ = (store, tenant_id, persist_dir)
+    return {
+        "rebuilt": False,
+        "backend": "lexical",
+        "reason": "chromadb removed; lexical + exact + scoped store only",
+    }
 
 
 def search_knowledge(
@@ -362,8 +314,8 @@ def search_knowledge(
     )
     combined = (runbook_hits + summary_hits)[: max(1, min(limit, 8))]
     return {
-        "backend": "chroma+lexical" if chroma_available() else "lexical",
-        "chroma_enabled": chroma_available(),
+        "backend": "lexical",
+        "chroma_enabled": False,
         "tenant_id": tenant_id,
         "requires_revalidation": True,
         "hits": [h.model_dump(mode="json") for h in combined],

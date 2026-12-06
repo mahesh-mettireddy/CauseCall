@@ -642,7 +642,7 @@ class FixtureCodeAdapter(CodePort):
         resolved_sha = sha
 
         # Build GitHub permalink using GITHUB_REPO env var if set
-        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/TriagePilot")
+        gh_repo = os.environ.get("GITHUB_REPO", "mahesh-mettireddy/causecall")
         permalink = (
             f"https://github.com/{gh_repo}/blob/{resolved_sha}/{path}"
             f"#L{line_start}-L{line_end}"

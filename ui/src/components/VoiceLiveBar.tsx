@@ -1,23 +1,39 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { DemoSessionInfo, ProposalRecord, VoiceState } from '../contracts';
 import { VoiceLiveStatusInfo } from '../api';
+import { resolveVoiceDisplayStatus, VoiceOrb } from './VoiceOrb';
 import {
   AlertTriangle,
   Check,
   Mic,
   MicOff,
-  Radio,
   Square,
-  Volume2,
   VolumeX,
-  WifiOff,
 } from 'lucide-react';
+
+export interface VoiceTranscriptEvent {
+  type: 'transcript_partial' | 'transcript_final';
+  role: 'user' | 'assistant';
+  text: string;
+  utterance_id?: string;
+  turn_id?: string;
+  stream_id?: string;
+  state?: string;
+  interrupted?: boolean;
+  ts?: string;
+}
 
 export interface VoiceLiveBarProps {
   session: DemoSessionInfo | null;
   incidentId?: string | null;
+  stateSyncKey?: string;
   pendingProposal?: ProposalRecord | null;
   voiceStatusInfo: VoiceLiveStatusInfo | null;
+  languageHint?: string;
+  variant?: 'hero' | 'dock';
+  investigatingExternal?: boolean;
+  onLanguageHintChange?: (lang: string) => void;
+  onTranscriptEvent?: (evt: VoiceTranscriptEvent) => void;
   onUserTranscriptFinal?: (text: string) => void;
   onAssistantTranscriptFinal?: (text: string) => void;
   onProposalReadback?: (payload: Record<string, any>) => void;
@@ -26,24 +42,50 @@ export interface VoiceLiveBarProps {
     intent: string;
     reason: string;
     transcript: string;
-    readyForExecution?: boolean;
+    requiresOnScreenApproval?: boolean;
   }) => void;
   onVoiceStateChange?: (state: VoiceState, nativeLive: boolean) => void;
   onToolEvent?: (evt: Record<string, any>) => void;
+  onSessionBudget?: (budget: Record<string, any>) => void;
+  onInvestigationUpdated?: (evt: Record<string, any>) => void;
   onFallbackToText?: (correctedText: string) => void;
+  onMicDenied?: () => void;
+  onAuthRequired?: () => void;
 }
 
-const VOICE_STATE_LABELS: Record<VoiceState, string> = {
-  ready: 'Ready',
-  connecting: 'Connecting',
-  listening: 'Listening',
-  investigating: 'Investigating',
-  speaking: 'Speaking',
-  awaiting_approval: 'Awaiting approval',
-  reconnecting: 'Reconnecting',
-  error: 'Error',
-  stopped: 'Stopped',
-  unavailable: 'Unavailable',
+const VOICE_LANG_STORAGE_KEY = 'causecall_voice_lang';
+
+const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Auto (EN / HI / TE)' },
+  { value: 'en', label: 'English' },
+  { value: 'hi', label: 'Hindi' },
+  { value: 'te', label: 'Telugu' },
+  { value: 'hinglish', label: 'Hinglish' },
+  { value: 'tenglish', label: 'Tenglish' },
+];
+
+const PERMANENT_WS_CLOSE_REASONS = new Set([
+  'origin_rejected',
+  'auth_required',
+  'session_expired',
+  'voice_scope_denied',
+  'tenant_mismatch',
+  'voice_disabled',
+  'quota_exceeded',
+  'incident_not_found',
+  'active_lease_exists',
+]);
+
+const CLOSE_REASON_MESSAGES: Record<string, string> = {
+  origin_rejected: 'Voice WebSocket blocked due to origin mismatch.',
+  auth_required: 'Session authentication required before starting Live voice.',
+  session_expired: 'Session expired. Start a new session to use Live voice.',
+  voice_scope_denied: 'Guest read-only sessions cannot open Live voice.',
+  tenant_mismatch: 'Session tenant mismatch on voice connection.',
+  voice_disabled: 'Live voice is currently paused by administrator policy.',
+  quota_exceeded: 'Voice quota exhausted for this session or daily allowance.',
+  incident_not_found: 'Selected incident was not found in your active session.',
+  active_lease_exists: 'Another Live voice connection is already active for this session.',
 };
 
 const MAX_RECONNECT_ATTEMPTS = 2;
@@ -51,22 +93,42 @@ const MAX_RECONNECT_ATTEMPTS = 2;
 export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   session,
   incidentId,
+  stateSyncKey,
   pendingProposal,
   voiceStatusInfo,
+  languageHint: controlledLang,
+  variant = 'dock',
+  investigatingExternal = false,
+  onLanguageHintChange,
+  onTranscriptEvent,
   onUserTranscriptFinal,
   onAssistantTranscriptFinal,
   onProposalReadback,
   onConfirmationFeedback,
   onVoiceStateChange,
   onToolEvent,
+  onSessionBudget,
+  onInvestigationUpdated,
   onFallbackToText,
+  onMicDenied,
+  onAuthRequired,
 }) => {
   const [voiceState, setVoiceState] = useState<VoiceState>(
     voiceStatusInfo && !voiceStatusInfo.native_live_configured ? 'unavailable' : 'ready'
   );
   const [nativeLive, setNativeLive] = useState<boolean>(false);
   const [muted, setMuted] = useState(false);
+  const [interrupted, setInterrupted] = useState(false);
   const [rmsLevel, setRmsLevel] = useState(0);
+  const [localLang, setLocalLang] = useState(() => {
+    if (controlledLang !== undefined) return controlledLang;
+    try {
+      return window.sessionStorage.getItem(VOICE_LANG_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [hasMicStream, setHasMicStream] = useState(false);
   const [userCaption, setUserCaption] = useState('');
   const [assistantCaption, setAssistantCaption] = useState('');
   const [editableCaption, setEditableCaption] = useState('');
@@ -74,7 +136,28 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     voiceStatusInfo?.reason || null
   );
   const [micPermissionDenied, setMicPermissionDenied] = useState(false);
+  const [measuredAckMs, setMeasuredAckMs] = useState<number | null>(null);
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState('');
+
+  const effectiveLang = controlledLang !== undefined ? controlledLang : localLang;
+  const setEffectiveLang = (next: string) => {
+    setLocalLang(next);
+    try {
+      window.sessionStorage.setItem(VOICE_LANG_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    onLanguageHintChange?.(next);
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session_init',
+          incident_id: incidentId || undefined,
+          language_hint: next || undefined,
+        })
+      );
+    }
+  };
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -88,16 +171,68 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   const voiceStateRef = useRef<VoiceState>(voiceState);
   const reconnectCountRef = useRef(0);
   const manualStopRef = useRef(false);
+  const sessionReadyRef = useRef(false);
+  const connGenRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const interruptTimerRef = useRef<number | null>(null);
+  const highRmsFramesRef = useRef(0);
+  const wsConnectStartRef = useRef<number | null>(null);
+  const firstAudioRecordedRef = useRef(false);
+  const syncSignature = stateSyncKey || (incidentId || '');
+  const lastSyncedSignatureRef = useRef<string>(syncSignature);
+  const prevSessionIdRef = useRef<string | undefined>(session?.session_id);
+  const onVoiceStateChangeRef = useRef(onVoiceStateChange);
+  const connectVoiceRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    onVoiceStateChangeRef.current = onVoiceStateChange;
+  }, [onVoiceStateChange]);
+
+  useEffect(() => {
+    if (lastSyncedSignatureRef.current === syncSignature) return;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && sessionReadyRef.current) {
+      lastSyncedSignatureRef.current = syncSignature;
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session_init',
+          incident_id: incidentId || undefined,
+          language_hint: effectiveLang || undefined,
+        })
+      );
+    }
+  }, [effectiveLang, incidentId, syncSignature]);
+
+  const markInterrupted = useCallback(() => {
+    setInterrupted(true);
+    if (interruptTimerRef.current !== null) {
+      window.clearTimeout(interruptTimerRef.current);
+    }
+    interruptTimerRef.current = window.setTimeout(() => {
+      setInterrupted(false);
+      interruptTimerRef.current = null;
+    }, 1800);
+  }, []);
 
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
 
+  const effectiveState: VoiceState =
+    investigatingExternal && (voiceState === 'ready' || voiceState === 'listening')
+      ? 'investigating'
+      : voiceState;
+
+  const displayStatus = resolveVoiceDisplayStatus(effectiveState, {
+    interrupted,
+    nativeLive,
+    muted,
+  });
+
   useEffect(() => {
     voiceStateRef.current = voiceState;
-    onVoiceStateChange?.(voiceState, nativeLive);
-    setLiveStatusAnnouncement(`Voice status: ${VOICE_STATE_LABELS[voiceState]}`);
-  }, [voiceState, nativeLive, onVoiceStateChange]);
+    onVoiceStateChangeRef.current?.(voiceState, nativeLive);
+    setLiveStatusAnnouncement(`Voice status: ${displayStatus}`);
+  }, [voiceState, nativeLive, displayStatus]);
 
   useEffect(() => {
     if (voiceStatusInfo && !voiceStatusInfo.native_live_configured && voiceState === 'ready') {
@@ -105,19 +240,18 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       setNativeLive(false);
       setStatusReason(
         voiceStatusInfo.reason ||
-          'Native Gemini Live unavailable; use text composer below.'
+          'Live Gemini voice is currently paused; continue using text below.'
       );
     }
   }, [voiceStatusInfo, voiceState]);
 
-  // Immediately stop all queued/playing 24kHz PCM AudioBufferSourceNodes
   const stopPlaybackImmediately = useCallback(() => {
     activeSourcesRef.current.forEach((src) => {
       try {
         src.stop();
         src.disconnect();
       } catch {
-        // node may already be stopped
+        // node already stopped
       }
     });
     activeSourcesRef.current.clear();
@@ -142,7 +276,9 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       ctx.resume().catch(() => {});
     }
 
-    const int16 = new Int16Array(rawBuffer);
+    const usableSamples = Math.floor(rawBuffer.byteLength / 2);
+    if (usableSamples <= 0) return;
+    const int16 = new Int16Array(rawBuffer, 0, usableSamples);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
@@ -154,7 +290,12 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
     src.buffer = audioBuf;
     src.connect(ctx.destination);
 
-    const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+    const isFreshBurst =
+      activeSourcesRef.current.size === 0 &&
+      (nextPlayTimeRef.current === 0 || ctx.currentTime - nextPlayTimeRef.current > 0.25);
+    const startAt = isFreshBurst
+      ? ctx.currentTime + 0.06
+      : Math.max(ctx.currentTime + 0.025, nextPlayTimeRef.current);
     nextPlayTimeRef.current = startAt + audioBuf.duration;
     activeSourcesRef.current.add(src);
     src.onended = () => {
@@ -180,20 +321,28 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    setHasMicStream(false);
     setRmsLevel(0);
   }, []);
 
   const stopSession = useCallback(
     (finalState: VoiceState = 'stopped') => {
       manualStopRef.current = true;
+      sessionReadyRef.current = false;
+      connGenRef.current += 1;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      setInterrupted(false);
       stopAudioCapture();
       stopPlaybackImmediately();
       if (wsRef.current) {
         try {
           if (wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: 'audio_end' }));
+            wsRef.current.send(JSON.stringify({ type: 'audio_end', speech_end_ms: Date.now() }));
           }
-          wsRef.current.close();
+          wsRef.current.close(1000, 'user_stopped');
         } catch {
           // ignore
         }
@@ -206,7 +355,23 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
   );
 
   useEffect(() => {
+    const nextSid = session?.session_id;
+    if (prevSessionIdRef.current === nextSid) return;
+    prevSessionIdRef.current = nextSid;
+    reconnectCountRef.current = 0;
+    const defaultUnavailable = Boolean(voiceStatusInfo && !voiceStatusInfo.native_live_configured);
+    stopSession(defaultUnavailable ? 'unavailable' : 'ready');
+    setStatusReason(defaultUnavailable ? voiceStatusInfo?.reason || null : null);
+  }, [session?.session_id, stopSession, voiceStatusInfo]);
+
+  useEffect(() => {
     return () => {
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+      }
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+      }
       stopSession('stopped');
       if (playCtxRef.current) {
         playCtxRef.current.close().catch(() => {});
@@ -217,59 +382,47 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
 
   const sendBargeIn = useCallback(() => {
     stopPlaybackImmediately();
+    markInterrupted();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'barge_in' }));
+      wsRef.current.send(JSON.stringify({ type: 'barge_in', speech_end_ms: Date.now() }));
     }
     if (nativeLive) {
       setVoiceState('listening');
     }
-  }, [nativeLive, stopPlaybackImmediately]);
+  }, [markInterrupted, nativeLive, stopPlaybackImmediately]);
 
-  const startAudioCapture = useCallback(
-    async (ws: WebSocket) => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setMicPermissionDenied(true);
-        setStatusReason('Microphone capture API unavailable in this browser; use text input below.');
+  const attachStreamToWebSocket = useCallback(
+    async (ws: WebSocket, stream: MediaStream, gen: number) => {
+      if (connGenRef.current !== gen || ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-          },
-        });
-      } catch {
-        setMicPermissionDenied(true);
-        setStatusReason(
-          'Microphone permission denied. Enable microphone access in browser site settings or type in the composer below.'
-        );
-        return;
-      }
-
-      setMicPermissionDenied(false);
-      streamRef.current = stream;
-
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) {
+        setStatusReason('Web Audio API unavailable in this browser; continuing in text mode.');
+        return;
+      }
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
       captureCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
 
-      let lastBargeInAt = 0;
       const forwardPcm = (buffer: ArrayBuffer, rms: number) => {
         const pct = Math.min(100, Math.round(rms * 320));
         setRmsLevel(mutedRef.current ? 0 : pct);
-        if (mutedRef.current || ws.readyState !== WebSocket.OPEN) return;
-        // Client-side barge-in (debounced): strong speech while assistant is speaking clears playback immediately
-        const nowMs = Date.now();
-        if (voiceStateRef.current === 'speaking' && rms > 0.08 && nowMs - lastBargeInAt >= 400) {
-          lastBargeInAt = nowMs;
-          stopPlaybackImmediately();
-          ws.send(JSON.stringify({ type: 'barge_in' }));
+        if (
+          mutedRef.current ||
+          !sessionReadyRef.current ||
+          ws.readyState !== WebSocket.OPEN ||
+          connGenRef.current !== gen
+        ) {
+          return;
         }
+        // Let Gemini Live's native hardware-aware VAD (START_OF_ACTIVITY_INTERRUPTS)
+        // trigger real speech barge-in rather than local speaker-echo RMS spikes;
+        // explicit manual interruption remains available via the Interrupt button.
+        highRmsFramesRef.current = 0;
         if (buffer.byteLength <= 65536) {
           ws.send(buffer);
         }
@@ -278,6 +431,7 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
       if (ctx.audioWorklet) {
         try {
           await ctx.audioWorklet.addModule('/pcm-worklet.js');
+          if (connGenRef.current !== gen) return;
           const worklet = new AudioWorkletNode(ctx, 'causecall-pcm-processor');
           worklet.port.onmessage = (evt) => {
             if (evt.data?.type === 'pcm' && evt.data.buffer) {
@@ -291,58 +445,167 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
           // Fall back to ScriptProcessorNode below
         }
       }
+      if (connGenRef.current !== gen || ctx.state === 'closed') {
+        return;
+      }
 
       const proc = ctx.createScriptProcessor(2048, 1, 1);
+      let spPos = 0;
       proc.onaudioprocess = (e) => {
         const input = e.inputBuffer.getChannelData(0);
         const ratio = ctx.sampleRate / 16000;
-        const outLen = Math.max(1, Math.floor(input.length / ratio));
-        const pcm = new Int16Array(outLen);
+        const samples: number[] = [];
         let sumSq = 0;
-        for (let i = 0; i < outLen; i++) {
-          const s = Math.max(-1, Math.min(1, input[Math.min(input.length - 1, Math.floor(i * ratio))] || 0));
+        let pos = spPos;
+        while (pos < input.length) {
+          const i0 = Math.floor(pos);
+          const i1 = Math.min(i0 + 1, input.length - 1);
+          const frac = pos - i0;
+          const rawSample = input[i0] * (1 - frac) + input[i1] * frac;
+          const s = Math.max(-1, Math.min(1, rawSample));
           sumSq += s * s;
-          pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+          samples.push(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767));
+          pos += ratio;
         }
-        forwardPcm(pcm.buffer, Math.sqrt(sumSq / outLen));
+        spPos = pos - input.length;
+        if (samples.length > 0) {
+          const pcm = new Int16Array(samples);
+          forwardPcm(pcm.buffer, Math.sqrt(sumSq / samples.length));
+        }
       };
       source.connect(proc);
       proc.connect(ctx.destination);
       scriptNodeRef.current = proc;
     },
-    [stopPlaybackImmediately]
+    [markInterrupted, stopPlaybackImmediately]
+  );
+
+  const canUseVoice = Boolean(
+    session &&
+      (session.role === 'reviewer' ||
+        session.scopes?.some((s) => ['*', 'voice', 'voice:live'].includes(s.toLowerCase())))
   );
 
   const connectVoice = useCallback(async () => {
     if (!session) {
-      setStatusReason('Session required before starting Live voice.');
+      setStatusReason('Session initializing — retry in a moment or type below.');
       setVoiceState('error');
       return;
     }
-    if (session.role !== 'reviewer') {
-      setStatusReason('Guest read-only sessions cannot invoke Live voice. Start a Reviewer session.');
+    if (!canUseVoice) {
+      setStatusReason('Guest read-only sessions cannot open Live voice. Switch to an Active session.');
       setVoiceState('unavailable');
       return;
     }
+    if (session.quota_voice_seconds_remaining <= 0) {
+      setStatusReason('Voice quota exhausted for this session; continue using text below.');
+      setVoiceState('quota_exhausted');
+      return;
+    }
 
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close(1000, 'reconnect_replaced');
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
     manualStopRef.current = false;
+    sessionReadyRef.current = false;
+    const gen = ++connGenRef.current;
+    setInterrupted(false);
     setStatusReason(null);
-    setVoiceState('connecting');
+    setMeasuredAckMs(null);
 
+    // Pre-create & resume playback AudioContext directly from user gesture so autoplay never stalls audio
+    const PlayAudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (PlayAudioCtx) {
+      if (!playCtxRef.current || playCtxRef.current.state === 'closed') {
+        playCtxRef.current = new PlayAudioCtx({ sampleRate: 24000 });
+        nextPlayTimeRef.current = playCtxRef.current.currentTime;
+      } else if (playCtxRef.current.state === 'suspended') {
+        playCtxRef.current.resume().catch(() => {});
+      }
+    }
+
+    // 1. Acquire microphone directly from the explicit user gesture BEFORE opening WebSocket
+    let stream = streamRef.current;
+    if (!stream || stream.getTracks().every((t) => t.readyState === 'ended')) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicPermissionDenied(true);
+        setStatusReason('Microphone capture is unsupported in this browser; continuing in text mode below.');
+        setVoiceState('error');
+        onMicDenied?.();
+        return;
+      }
+      setVoiceState('requesting_mic');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+      } catch {
+        if (connGenRef.current !== gen) return;
+        setMicPermissionDenied(true);
+        setStatusReason(
+          'Microphone permission denied. Switched to immediate text mode — enable mic access and retry.'
+        );
+        setVoiceState('error');
+        onMicDenied?.();
+        return;
+      }
+      if (connGenRef.current !== gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      streamRef.current = stream;
+      setHasMicStream(true);
+      setMicPermissionDenied(false);
+    }
+
+    // 2. Open authenticated WebSocket
+    setVoiceState('connecting');
+    wsConnectStartRef.current = performance.now();
+    firstAudioRecordedRef.current = false;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({ session_id: session.session_id });
     if (incidentId) qs.set('incident_id', incidentId);
+    if (effectiveLang) qs.set('language_hint', effectiveLang);
     const ws = new WebSocket(`${proto}//${window.location.host}/api/voice/live?${qs.toString()}`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
     ws.onopen = async () => {
-      reconnectCountRef.current = 0;
-      await startAudioCapture(ws);
+      if (connGenRef.current !== gen) {
+        ws.close(1000, 'stale_socket');
+        return;
+      }
+      if (wsConnectStartRef.current !== null) {
+        const ms = Math.max(1, Math.round(performance.now() - wsConnectStartRef.current));
+        setMeasuredAckMs((prev) => prev ?? ms);
+      }
+      if (stream) {
+        await attachStreamToWebSocket(ws, stream, gen);
+      }
     };
 
     ws.onmessage = (evt) => {
+      if (connGenRef.current !== gen) return;
       if (evt.data instanceof ArrayBuffer) {
+        if (!firstAudioRecordedRef.current && wsConnectStartRef.current !== null) {
+          firstAudioRecordedRef.current = true;
+          const ms = Math.max(1, Math.round(performance.now() - wsConnectStartRef.current));
+          setMeasuredAckMs((prev) => prev ?? ms);
+        }
         playPcm24kChunk(evt.data);
         return;
       }
@@ -351,26 +614,91 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         const msg = JSON.parse(evt.data) as Record<string, any>;
         const t = String(msg.type || '');
         if (t === 'session_ready') {
+          sessionReadyRef.current = true;
+          if (msg.native_live) {
+            reconnectCountRef.current = 0;
+          }
+          setInterrupted(false);
           setNativeLive(Boolean(msg.native_live));
           setVoiceState((msg.state as VoiceState) || (msg.native_live ? 'listening' : 'unavailable'));
+          if (lastSyncedSignatureRef.current !== syncSignature && ws.readyState === WebSocket.OPEN) {
+            lastSyncedSignatureRef.current = syncSignature;
+            ws.send(
+              JSON.stringify({
+                type: 'session_init',
+                incident_id: incidentId || undefined,
+                language_hint: effectiveLang || undefined,
+              })
+            );
+          }
+        } else if (t === 'session_recovered') {
+          sessionReadyRef.current = true;
+          reconnectCountRef.current = 0;
+          setStatusReason(null);
+          setInterrupted(false);
+          if (typeof msg.native_live === 'boolean') {
+            setNativeLive(msg.native_live);
+          }
+          if (msg.state) {
+            setVoiceState(msg.state as VoiceState);
+          } else if (msg.pending_proposal) {
+            setVoiceState('awaiting_approval');
+          }
         } else if (t === 'fallback_notice') {
+          sessionReadyRef.current = false;
+          manualStopRef.current = true;
+          voiceStateRef.current = 'unavailable';
           setNativeLive(false);
           setVoiceState('unavailable');
           setStatusReason(String(msg.reason || 'Native Gemini Live unavailable.'));
           stopAudioCapture();
+          stopPlaybackImmediately();
+          try {
+            ws.close(1000, 'fallback_unavailable');
+          } catch {
+            // ignore
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
         } else if (t === 'state_change' && msg.state) {
+          if (msg.state === 'speaking') {
+            setInterrupted(false);
+          }
           setVoiceState(msg.state as VoiceState);
         } else if (t === 'playback_stop') {
           stopPlaybackImmediately();
-        } else if (t === 'transcript_partial') {
-          if (msg.role === 'user') {
-            setUserCaption(String(msg.text || ''));
-          } else {
-            setAssistantCaption(String(msg.text || ''));
+          markInterrupted();
+          if (typeof msg.playback_stop_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.playback_stop_ms - msg.speech_end_ms));
           }
+        } else if (t === 'audio_end_ack') {
+          if (typeof msg.ack_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.ack_ms - msg.speech_end_ms));
+          }
+        } else if (t === 'transcript_partial') {
+          const text = String(msg.text || '');
+          const role = msg.role === 'user' ? 'user' : 'assistant';
+          if (role === 'user') {
+            setUserCaption(text);
+          } else {
+            setAssistantCaption(text);
+          }
+          onTranscriptEvent?.({
+            type: 'transcript_partial',
+            role,
+            text,
+            utterance_id: msg.utterance_id ? String(msg.utterance_id) : undefined,
+            turn_id: msg.turn_id ? String(msg.turn_id) : undefined,
+            stream_id: msg.stream_id ? String(msg.stream_id) : undefined,
+            state: String(msg.state || 'partial'),
+            interrupted: Boolean(msg.interrupted),
+            ts: new Date().toISOString(),
+          });
         } else if (t === 'transcript_final') {
           const text = String(msg.text || '');
-          if (msg.role === 'user') {
+          const role = msg.role === 'user' ? 'user' : 'assistant';
+          if (role === 'user') {
             setUserCaption(text);
             setEditableCaption(text);
             onUserTranscriptFinal?.(text);
@@ -378,78 +706,141 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
             setAssistantCaption(text);
             onAssistantTranscriptFinal?.(text);
           }
+          onTranscriptEvent?.({
+            type: 'transcript_final',
+            role,
+            text,
+            utterance_id: msg.utterance_id ? String(msg.utterance_id) : undefined,
+            turn_id: msg.turn_id ? String(msg.turn_id) : undefined,
+            stream_id: msg.stream_id ? String(msg.stream_id) : undefined,
+            state: String(msg.state || 'final'),
+            interrupted: Boolean(msg.interrupted),
+            ts: new Date().toISOString(),
+          });
         } else if (t === 'proposal_readback') {
           setVoiceState('awaiting_approval');
           onProposalReadback?.(msg);
         } else if (t === 'proposal_readback_invalidated') {
           stopPlaybackImmediately();
-          setStatusReason(String(msg.reason || 'Proposal readback interrupted; repeat confirmation before approving.'));
+          markInterrupted();
+          setStatusReason(
+            String(msg.reason || 'Proposal readback interrupted; repeat readback before confirming on screen.')
+          );
           onConfirmationFeedback?.({
             accepted: false,
             intent: 'rejected',
             reason: String(msg.reason || 'Proposal readback interrupted'),
             transcript: '',
-            readyForExecution: false,
+            requiresOnScreenApproval: false,
           });
         } else if (t === 'confirmation_result') {
+          if (typeof msg.ack_ms === 'number' && typeof msg.speech_end_ms === 'number') {
+            setMeasuredAckMs(Math.max(0, msg.ack_ms - msg.speech_end_ms));
+          }
           onConfirmationFeedback?.({
             accepted: Boolean(msg.accepted),
             intent: String(msg.intent || 'ambiguous'),
             reason: String(msg.reason || ''),
             transcript: String(msg.transcript || ''),
-            readyForExecution: Boolean(msg.accepted),
+            requiresOnScreenApproval: Boolean(msg.requires_on_screen_approval ?? msg.accepted),
           });
-        } else if (t === 'confirmation_executed') {
-          setStatusReason(null);
-          setVoiceState('listening');
-          onToolEvent?.(msg);
         } else if (t === 'tool_started' || t === 'tool_completed' || t === 'tool_failed') {
           onToolEvent?.(msg);
+        } else if (t === 'session_budget') {
+          onSessionBudget?.(msg);
+        } else if (t === 'investigation_updated') {
+          onInvestigationUpdated?.(msg);
         } else if (t === 'error') {
+          if (msg.retryable === false || msg.code === 'quota_exceeded') {
+            manualStopRef.current = true;
+            sessionReadyRef.current = false;
+            stopAudioCapture();
+            stopPlaybackImmediately();
+            setNativeLive(false);
+            try {
+              ws.close(1000, String(msg.code || 'fatal_error').slice(0, 40));
+            } catch {
+              // ignore
+            }
+            if (wsRef.current === ws) {
+              wsRef.current = null;
+            }
+          }
           setStatusReason(String(msg.message || 'Voice gateway error'));
-          setVoiceState('error');
+          setVoiceState(msg.code === 'quota_exceeded' ? 'quota_exhausted' : 'error');
         }
       } catch {
         // ignore malformed json
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (evt) => {
+      if (connGenRef.current !== gen) return;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      connGenRef.current += 1;
+      sessionReadyRef.current = false;
       stopAudioCapture();
       stopPlaybackImmediately();
       setNativeLive(false);
-      if (manualStopRef.current || voiceStateRef.current === 'unavailable') {
+      const reasonCode = (evt.reason || '').trim();
+      if (reasonCode && PERMANENT_WS_CLOSE_REASONS.has(reasonCode)) {
+        manualStopRef.current = true;
+        setStatusReason(CLOSE_REASON_MESSAGES[reasonCode] || `Voice closed (${reasonCode}).`);
+        setVoiceState(reasonCode === 'quota_exceeded' ? 'quota_exhausted' : 'error');
+        if (reasonCode === 'auth_required' || reasonCode === 'session_expired') {
+          onAuthRequired?.();
+        }
+        return;
+      }
+      if (manualStopRef.current || voiceStateRef.current === 'unavailable' || voiceStateRef.current === 'quota_exhausted') {
         return;
       }
       if (reconnectCountRef.current < MAX_RECONNECT_ATTEMPTS) {
         reconnectCountRef.current += 1;
         setVoiceState('reconnecting');
-        window.setTimeout(() => {
-          if (!manualStopRef.current) {
-            connectVoice();
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (!manualStopRef.current && connGenRef.current === gen) {
+            void connectVoiceRef.current();
           }
         }, 1200);
       } else {
-        setVoiceState('stopped');
+        setStatusReason((prev) => prev || 'Voice connection closed after retry limit; continue in text or retry.');
+        setVoiceState('error');
       }
     };
 
     ws.onerror = () => {
-      setStatusReason('WebSocket connection error; use text input or retry.');
+      if (connGenRef.current !== gen) return;
+      setStatusReason((prev) => prev || 'WebSocket connection error; check mic/network or continue in text mode.');
     };
   }, [
+    attachStreamToWebSocket,
+    canUseVoice,
+    effectiveLang,
     incidentId,
+    markInterrupted,
     onAssistantTranscriptFinal,
+    onAuthRequired,
     onConfirmationFeedback,
+    onInvestigationUpdated,
+    onMicDenied,
     onProposalReadback,
+    onSessionBudget,
     onToolEvent,
+    onTranscriptEvent,
     onUserTranscriptFinal,
     playPcm24kChunk,
     session,
-    startAudioCapture,
     stopAudioCapture,
     stopPlaybackImmediately,
   ]);
+
+  useEffect(() => {
+    connectVoiceRef.current = connectVoice;
+  }, [connectVoice]);
 
   const sendConfirmTranscript = () => {
     if (!editableCaption.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -461,173 +852,315 @@ export const VoiceLiveBar: React.FC<VoiceLiveBarProps> = ({
         transcript: editableCaption.trim(),
         proposal_id: pendingProposal?.proposal_id,
         challenge_id: pendingProposal?.challenge_id,
+        speech_end_ms: Date.now(),
       })
     );
   };
 
-  const isActive =
+  const isConnecting =
+    voiceState === 'requesting_mic' ||
     voiceState === 'connecting' ||
+    voiceState === 'reconnecting';
+  const isActive =
+    isConnecting ||
     voiceState === 'listening' ||
     voiceState === 'investigating' ||
     voiceState === 'speaking' ||
-    voiceState === 'awaiting_approval' ||
-    voiceState === 'reconnecting';
+    voiceState === 'awaiting_approval';
+  const showMuteControl = isActive && !isConnecting && hasMicStream && nativeLive;
 
-  const stateBadgeStyle =
-    voiceState === 'unavailable' || voiceState === 'error'
-      ? 'bg-amber-950/90 text-amber-200 border-[#F59E0B]/50'
-      : nativeLive
-        ? 'bg-emerald-950/90 text-emerald-200 border-[#22C55E]/50'
-        : 'bg-[#10151E] text-slate-200 border-[#2A3649]';
+  const statusPillCls =
+    displayStatus === 'Listening'
+      ? 'bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border-[var(--cc-success-border)]'
+      : displayStatus === 'Speaking' || displayStatus === 'Investigating' || displayStatus === 'Connecting'
+        ? 'bg-[var(--cc-accent-soft)] text-[var(--cc-accent-fg)] border-[var(--cc-accent-border)]'
+        : displayStatus === 'Interrupted'
+          ? 'bg-[var(--cc-warning-soft)] text-[var(--cc-warning-fg)] border-[var(--cc-warning-border)]'
+          : displayStatus === 'Disconnected'
+            ? 'bg-[var(--cc-surface-alt)] text-[var(--cc-text-muted)] border-[var(--cc-border)]'
+            : 'bg-[var(--cc-surface)] text-[var(--cc-text-secondary)] border-[var(--cc-border)]';
+
+  const selectId = `voice-lang-select-${variant}`;
 
   return (
-    <div className="rounded-xl border border-[#2A3649] bg-[#18212E] p-3 space-y-2.5">
+    <div className={variant === 'hero' ? 'w-full flex flex-col items-center gap-4' : 'space-y-2'}>
       <div className="sr-only" aria-live="polite">
         {liveStatusAnnouncement}
       </div>
 
-      {/* Main Voice Control Row */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          {!isActive ? (
-            <button
-              type="button"
-              onClick={connectVoice}
-              disabled={!session || session.role !== 'reviewer'}
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#4F46E5] hover:bg-[#4338CA] text-white text-xs font-semibold transition-colors disabled:opacity-40"
-            >
-              <Mic className="w-4 h-4" aria-hidden="true" />
-              <span>Start Live Voice</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => stopSession('stopped')}
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#DC2626] hover:bg-red-700 text-white text-xs font-semibold transition-colors"
-            >
-              <Square className="w-4 h-4" aria-hidden="true" />
-              <span>Stop Voice</span>
-            </button>
-          )}
+      {variant === 'hero' ? (
+        <div className="flex flex-col items-center gap-3 text-center">
+          <VoiceOrb
+            status={displayStatus}
+            rmsLevel={rmsLevel}
+            muted={muted}
+            size="lg"
+            disabled={
+              !isActive &&
+              (!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable')
+            }
+            onClick={() => {
+              if (isActive) {
+                stopSession('stopped');
+              } else {
+                reconnectCountRef.current = 0;
+                connectVoice();
+              }
+            }}
+            ariaLabel={
+              isActive
+                ? `Stop live voice session (currently ${displayStatus})`
+                : `Start live voice session (currently ${displayStatus})`
+            }
+          />
 
-          {isActive && (
-            <button
-              type="button"
-              onClick={() => setMuted((m) => !m)}
-              aria-pressed={muted}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#10151E] hover:bg-slate-800 text-slate-200 border border-[#2A3649] text-xs"
+          <div className="inline-flex flex-wrap items-center justify-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium ${statusPillCls}`}
             >
-              {muted ? <MicOff className="w-4 h-4 text-[#F59E0B]" aria-hidden="true" /> : <Mic className="w-4 h-4 text-[#22C55E]" aria-hidden="true" />}
-              <span>{muted ? 'Unmute' : 'Mute'}</span>
-            </button>
-          )}
-
-          {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
-            <button
-              type="button"
-              onClick={sendBargeIn}
-              className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold"
-            >
-              <VolumeX className="w-4 h-4" aria-hidden="true" />
-              <span>Interrupt (Barge-In)</span>
-            </button>
-          )}
-
-          <span className={`inline-flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded border ${stateBadgeStyle}`}>
-            {voiceState === 'unavailable' ? (
-              <WifiOff className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
-            ) : nativeLive ? (
-              <Radio className="w-3.5 h-3.5 text-[#22C55E]" aria-hidden="true" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5 text-[#818CF8]" aria-hidden="true" />
-            )}
-            <span>
-              {VOICE_STATE_LABELS[voiceState]} • {nativeLive ? 'Native Live' : 'Text Fallback'}
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full ${
+                  displayStatus === 'Listening'
+                    ? 'bg-[var(--cc-success)]'
+                    : displayStatus === 'Disconnected'
+                      ? 'bg-[var(--cc-text-muted)]'
+                      : displayStatus === 'Interrupted'
+                        ? 'bg-[var(--cc-warning)]'
+                        : 'bg-[var(--cc-accent-fg)]'
+                }`}
+              />
+              <span>{displayStatus}</span>
+              {nativeLive && <span className="font-mono text-[10px] opacity-80">· Gemini Live</span>}
             </span>
-          </span>
-        </div>
 
-        {/* Real RMS Audio Level Meter (never fabricated) */}
-        <div className="flex items-center gap-2" aria-label={`Microphone RMS level ${rmsLevel}%`}>
-          <span className="text-[11px] font-mono text-slate-300">Mic Level</span>
-          <div className="w-24 h-2.5 rounded-full bg-[#10151E] border border-[#2A3649] overflow-hidden">
-            <div
-              className="h-full bg-[#22C55E] transition-[width] duration-75"
-              style={{ width: `${rmsLevel}%` }}
-            />
+            {!isActive ? (
+              <button
+                type="button"
+                onClick={() => {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+              >
+                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{voiceState === 'error' ? 'Retry Voice' : 'Start Voice'}</span>
+              </button>
+            ) : (
+              <>
+                {showMuteControl && (
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    aria-pressed={muted}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-surface)] hover:bg-[var(--cc-surface-alt)] text-[var(--cc-text)] border border-[var(--cc-border)] text-xs font-medium"
+                  >
+                    {muted ? (
+                      <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                    )}
+                    <span>{muted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                )}
+                {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
+                  <button
+                    type="button"
+                    onClick={sendBargeIn}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-[var(--cc-warning-fg)] text-xs font-semibold"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Interrupt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => stopSession('stopped')}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
+                >
+                  <Square className="w-3 h-3" aria-hidden="true" />
+                  <span>{isConnecting ? 'Cancel Connection' : 'End'}</span>
+                </button>
+              </>
+            )}
+
+            <label htmlFor={selectId} className="sr-only">
+              Voice Language
+            </label>
+            <select
+              id={selectId}
+              value={effectiveLang}
+              onChange={(e) => setEffectiveLang(e.target.value)}
+              className="min-h-[36px] px-2.5 py-1 rounded-full bg-[var(--cc-surface)] border border-[var(--cc-border)] text-xs text-[var(--cc-text-secondary)]"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'auto'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
-          <span className="text-[11px] font-mono text-slate-300 w-8 text-right">{rmsLevel}%</span>
         </div>
-      </div>
+      ) : (
+        /* Docked single-line bar inside active incident conversation */
+        <div className="rounded-xl border border-[var(--cc-border)] bg-[var(--cc-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <VoiceOrb
+              status={displayStatus}
+              rmsLevel={rmsLevel}
+              muted={muted}
+              size="sm"
+              disabled={(!isActive && (!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'))}
+              onClick={() => {
+                if (isActive) {
+                  stopSession('stopped');
+                } else {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }
+              }}
+              ariaLabel={isActive ? 'Stop voice session' : 'Start voice session'}
+            />
 
-      {/* Synthetic-only & Raw Audio Egress Disclosure */}
-      <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2 bg-[#10151E] px-3 py-1.5 rounded-lg border border-[#2A3649]">
-        <span>
-          <strong>Synthetic data only:</strong> Live microphone audio reaches Google Gemini Live unredacted before text PII scrubbing.
-        </span>
-        {voiceStatusInfo?.model && (
-          <span className="font-mono text-[#818CF8]">
-            {voiceStatusInfo.model} ({voiceStatusInfo.location})
-          </span>
-        )}
-      </div>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${statusPillCls}`}
+            >
+              <span>{displayStatus}</span>
+              {nativeLive && <span className="font-mono opacity-80">· Live</span>}
+            </span>
 
-      {/* Unavailable / Degraded / Mic Denied Guidance */}
+            {!isActive ? (
+              <button
+                type="button"
+                onClick={() => {
+                  reconnectCountRef.current = 0;
+                  connectVoice();
+                }}
+                disabled={!canUseVoice || voiceState === 'quota_exhausted' || voiceState === 'unavailable'}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--cc-accent)] hover:bg-[var(--cc-accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-40"
+              >
+                <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{voiceState === 'error' ? 'Retry Voice' : 'Voice Call'}</span>
+              </button>
+            ) : (
+              <>
+                {showMuteControl && (
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    aria-pressed={muted}
+                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-[var(--cc-text)] text-xs font-medium"
+                  >
+                    {muted ? (
+                      <MicOff className="w-3.5 h-3.5 text-[var(--cc-warning-fg)]" aria-hidden="true" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5 text-[var(--cc-success-fg)]" aria-hidden="true" />
+                    )}
+                    <span>{muted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                )}
+                {(voiceState === 'speaking' || activeSourcesRef.current.size > 0) && (
+                  <button
+                    type="button"
+                    onClick={sendBargeIn}
+                    className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-[var(--cc-warning-fg)] text-xs font-semibold"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Interrupt</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => stopSession('stopped')}
+                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-danger-soft)] border border-[var(--cc-danger-border)] text-[var(--cc-danger-fg)] text-xs font-semibold"
+                >
+                  <Square className="w-3 h-3" aria-hidden="true" />
+                  <span>{isConnecting ? 'Cancel' : 'Stop'}</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {measuredAckMs !== null && (
+              <span className="text-[11px] font-mono text-[var(--cc-text-muted)] px-2 py-0.5 rounded bg-[var(--cc-surface-alt)] border border-[var(--cc-border)]">
+                Ack {measuredAckMs}ms
+              </span>
+            )}
+            <label htmlFor={selectId} className="sr-only">
+              Voice Language
+            </label>
+            <select
+              id={selectId}
+              value={effectiveLang}
+              onChange={(e) => setEffectiveLang(e.target.value)}
+              className="min-h-[34px] px-2 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text-secondary)]"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'auto'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
+
       {(statusReason || micPermissionDenied) && (
-        <div className="p-2.5 rounded-lg bg-amber-950/60 border border-[#F59E0B]/50 text-xs text-amber-200 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" aria-hidden="true" />
-          <div className="space-y-1">
+        <div className="w-full p-2.5 rounded-xl bg-[var(--cc-warning-soft)] border border-[var(--cc-warning-border)] text-xs text-[var(--cc-warning-fg)] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-0.5">
             <div>{statusReason}</div>
             {micPermissionDenied && (
-              <div className="text-slate-200">
-                To enable mic: click the lock/tune icon in your browser address bar, set Microphone to Allow, and retry — or continue typing below.
+              <div className="text-[var(--cc-text-secondary)]">
+                Allow Microphone access in your browser address bar to retry, or continue typing below.
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Live Captions + Transcript Review / Correction */}
-      {(userCaption || assistantCaption) && (
-        <div className="space-y-2 text-xs bg-[#10151E] p-2.5 rounded-lg border border-[#2A3649]">
-          {userCaption && (
+      {(variant === 'hero' ? Boolean(userCaption || assistantCaption || editableCaption) : Boolean(editableCaption && !nativeLive && onFallbackToText)) && (
+        <div className="w-full space-y-2 text-xs bg-[var(--cc-surface)] p-2.5 rounded-xl border border-[var(--cc-border)]">
+          {variant === 'hero' && userCaption && (
             <div>
-              <span className="font-mono text-[#818CF8] font-semibold">You: </span>
-              <span className="text-slate-100">{userCaption}</span>
+              <span className="font-mono text-[var(--cc-accent-fg)] font-semibold">You: </span>
+              <span className="text-[var(--cc-text)]">{userCaption}</span>
             </div>
           )}
-          {assistantCaption && (
+          {variant === 'hero' && assistantCaption && (
             <div aria-live="polite">
-              <span className="font-mono text-[#22C55E] font-semibold">CauseCall: </span>
-              <span className="text-slate-100">{assistantCaption}</span>
+              <span className="font-mono text-[var(--cc-success-fg)] font-semibold">CauseCall: </span>
+              <span className="text-[var(--cc-text)]">{assistantCaption}</span>
             </div>
           )}
-          {editableCaption && (
-            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#2A3649]">
-              <label htmlFor="voice-caption-correct" className="text-[11px] text-slate-300">
-                Review / correct transcript:
+          {editableCaption && (variant === 'hero' || !nativeLive) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor={`voice-caption-correct-${variant}`} className="text-[11px] text-[var(--cc-text-muted)]">
+                Transcript:
               </label>
               <input
-                id="voice-caption-correct"
+                id={`voice-caption-correct-${variant}`}
                 value={editableCaption}
                 onChange={(e) => setEditableCaption(e.target.value)}
-                className="flex-1 min-w-[180px] min-h-[36px] px-2.5 py-1 rounded bg-[#18212E] border border-[#2A3649] text-xs text-slate-100"
+                className="flex-1 min-w-[180px] min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] border border-[var(--cc-border)] text-xs text-[var(--cc-text)]"
               />
               {pendingProposal && wsRef.current?.readyState === WebSocket.OPEN && (
                 <button
                   type="button"
                   onClick={sendConfirmTranscript}
-                  className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#16A34A] hover:bg-emerald-700 text-white font-semibold"
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--cc-success-soft)] text-[var(--cc-success-fg)] border border-[var(--cc-success-border)] font-medium"
                 >
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  Submit Confirmation Phrase
+                  Check Readback Phrase
                 </button>
               )}
               {onFallbackToText && (
                 <button
                   type="button"
                   onClick={() => onFallbackToText(editableCaption)}
-                  className="min-h-[36px] px-2.5 py-1 rounded bg-[#18212E] hover:bg-slate-800 text-slate-200 border border-[#2A3649]"
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text)] border border-[var(--cc-border)]"
                 >
                   Copy to Text Composer
                 </button>

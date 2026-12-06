@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-logger = logging.getLogger("triagepilot.live_connectors")
+logger = logging.getLogger("causecall.live_connectors")
 
 __all__ = [
     "ConnectorError",

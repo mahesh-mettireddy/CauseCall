@@ -1,0 +1,93 @@
+{
+  "base_url": "https://causecall-staging-vwwtwgefpa-el.a.run.app",
+  "run_tag": "eea09f51",
+  "visitor_session_a": {
+    "role": "visitor",
+    "tenant_id": "ten-ba14b4764d1c",
+    "turns": 40,
+    "voice_sec": 600
+  },
+  "admin_quotas_initial": {
+    "config": {
+      "daily_visitor_sessions_limit": 200,
+      "concurrent_sessions_limit": 12,
+      "concurrent_voice_sessions_limit": 4,
+      "voice_seconds_per_session_limit": 600,
+      "daily_voice_seconds_limit": 7200,
+      "turns_per_session_limit": 40,
+      "reasoning_attempts_per_session_limit": 12,
+      "complex_escalations_per_session_limit": 3,
+      "voice_enabled": true,
+      "emergency_shutdown": false,
+      "updated_at": "2026-12-05T17:57:43.180804Z",
+      "updated_by": "prod_verify",
+      "note": "Temporary generous testing & demo-recording allowance"
+    },
+    "daily_usage": {
+      "day_utc": "2026-12-05",
+      "session_count": 51,
+      "voice_seconds_used": 0
+    },
+    "active_voice_leases": 0
+  },
+  "attachment_pii_scrubbed": true,
+  "attachment_sha256": "55cc0fb238d4bdb2a4e105dcc2c1061955c801e68ff72e8bba961ab2d5679190",
+  "cross_tenant_blocked": true,
+  "visitor_external_write_blocked": 403,
+  "verified_resolution": {
+    "verified": true,
+    "closed": true,
+    "before_ok": false,
+    "after_ok": true,
+    "passed": true,
+    "verification_keys": [
+      "after_outcome",
+      "artifact_id",
+      "before_outcome",
+      "ledger_record",
+      "passed",
+      "pytest_passed",
+      "pytest_summary",
+      "runtime_sha",
+      "same_input_verified",
+      "trace_id",
+      "verified_at"
+    ]
+  },
+  "gcs_export": {
+    "configured": true,
+    "bucket": "causecall-evidence-125491612693",
+    "uri": "gs://causecall-evidence-125491612693/tenants/ten-ba14b4764d1c/incidents/INC-20e6fd6b65/report.json",
+    "exported": true
+  },
+  "voice_live_status": {
+    "native_live_configured": true,
+    "state": "ready",
+    "model": "gemini-3.8-live",
+    "location": "asia-south1",
+    "default_voice_quota_seconds": 600
+  },
+  "public_route_surface_ok": true,
+  "sustainable_preset_verified": true,
+  "dynamic_runtime_quotas_and_kill_switch_verified": true,
+  "restored_testing_config": {
+    "daily_visitor_sessions_limit": 200,
+    "concurrent_sessions_limit": 12,
+    "concurrent_voice_sessions_limit": 4,
+    "voice_seconds_per_session_limit": 600,
+    "daily_voice_seconds_limit": 7200,
+    "turns_per_session_limit": 40,
+    "reasoning_attempts_per_session_limit": 12,
+    "complex_escalations_per_session_limit": 3,
+    "voice_enabled": true,
+    "emergency_shutdown": false,
+    "updated_at": "2026-12-05T17:58:58.886415Z",
+    "updated_by": "prod_verify",
+    "note": "Temporary generous testing & demo-recording allowance"
+  },
+  "daily_usage_preserved": {
+    "day_utc": "2026-12-05",
+    "session_count": 51,
+    "voice_seconds_used": 0
+  }
+}

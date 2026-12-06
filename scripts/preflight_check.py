@@ -189,6 +189,15 @@ def _check_docker(offline: bool) -> dict[str, Any]:
 
 def _check_gcloud(offline: bool) -> dict[str, Any]:
     gcloud_bin = shutil.which("gcloud")
+    if not gcloud_bin and os.name == "nt":
+        localappdata = os.environ.get("LOCALAPPDATA")
+        if localappdata:
+            standard_cmd = Path(localappdata) / "Google" / "Cloud SDK" / "google-cloud-sdk" / "bin" / "gcloud.cmd"
+            if standard_cmd.is_file():
+                gcloud_bin = str(standard_cmd)
+                sdk_bin_dir = str(standard_cmd.parent)
+                if sdk_bin_dir not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = f"{sdk_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
     if not gcloud_bin:
         return {"status": "BLOCKED", "installed": False, "notes": "gcloud CLI not found in PATH"}
     rc_v, out_v, _ = _run_cmd([gcloud_bin, "--version"])
@@ -261,9 +270,12 @@ def _check_gemini_vertex_live(env: dict[str, str], adc_ok: bool, offline: bool) 
     api_key_present = bool(env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY"))
     use_vertex = env.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"1", "true", "yes"}
     project = env.get("GOOGLE_CLOUD_PROJECT", "").strip()
-    location = env.get("GOOGLE_CLOUD_LOCATION", "us-central1").strip() or "us-central1"
-    text_model = env.get("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    live_model = env.get("GEMINI_LIVE_MODEL", "gemini-live-2.5-flash-native-audio").strip() or "gemini-live-2.5-flash-native-audio"
+    location = env.get("GOOGLE_CLOUD_LOCATION", "global").strip() or "global"
+    live_location = env.get("GEMINI_LIVE_LOCATION", "asia-south1").strip() or "asia-south1"
+    text_model = env.get("GEMINI_TEXT_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    pro_model = env.get("GEMINI_PRO_MODEL", "gemini-4-argon").strip() or "gemini-4-argon"
+    live_model = env.get("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip() or "gemini-3.8-live"
+    evidence_bucket = env.get("CAUSECALL_EVIDENCE_BUCKET", "causecall-evidence-artifacts").strip() or "causecall-evidence-artifacts"
 
     vertex_configured = use_vertex and bool(project) and adc_ok
     configured = api_key_present or vertex_configured
@@ -273,8 +285,11 @@ def _check_gemini_vertex_live(env: dict[str, str], adc_ok: bool, offline: bool) 
         "use_vertexai": use_vertex,
         "project_configured": bool(project),
         "location": location,
+        "live_location": live_location,
         "text_model": text_model,
+        "pro_model": pro_model,
         "live_model": live_model,
+        "evidence_bucket": evidence_bucket,
     }
     if not configured:
         missing = []

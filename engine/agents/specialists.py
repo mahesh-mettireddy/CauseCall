@@ -45,8 +45,8 @@ from engine.schemas import (
     VerificationResult,
     VerificationStatus,
 )
-from engine.adk_orchestration import build_adk_specialist_swarm, describe_adk_swarm
-from engine.tool_budget import ToolBudget, budgeted_adapters
+from engine.ai_runtime import get_flash_model
+from engine.tool_budget import ToolBudget, ToolBudgetExceeded, budgeted_adapters
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +128,12 @@ class HistoryAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("HistoryAgent.similar_tickets stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "HistoryAgent", "tool": "similar_tickets", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("HistoryAgent.similar_tickets failed: %s", exc)
 
@@ -161,6 +167,12 @@ class HistoryAgent:
                     )
                     cards.append(card)
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+            except ToolBudgetExceeded as exc:
+                logger.info("HistoryAgent.known_errors stopped on tool budget: %s", exc)
+                await _emit(queue, _make_event(seq, "tool_finished", {
+                    "agent": "HistoryAgent", "tool": "known_errors", "cards": len(cards), "budget_exhausted": True
+                }))
+                return cards
             except Exception as exc:
                 logger.warning("HistoryAgent.known_errors failed: %s", exc)
 
@@ -197,6 +209,12 @@ class HistoryAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "HistoryAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("HistoryAgent.recent_changes stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "HistoryAgent", "tool": "recent_changes", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("HistoryAgent.recent_changes failed: %s", exc)
 
@@ -275,6 +293,8 @@ class KnowledgeAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "KnowledgeAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("KnowledgeAgent.search_docs stopped on tool budget: %s", exc)
         except Exception as exc:
             logger.warning("KnowledgeAgent.search_docs failed: %s", exc)
 
@@ -306,7 +326,7 @@ class LogsAgent:
         import re as _re
         counter: list[int] = [0]
         cards: list[EvidenceCard] = []
-        scenario_id = ticket.scenario_id or "S01"
+        scenario_id = ticket.scenario_id or "CUSTOM"
         entities = plan.extracted_entities
 
         await _emit(queue, _make_event(seq, "tool_started", {
@@ -349,6 +369,12 @@ class LogsAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("LogsAgent.query_logs stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "LogsAgent", "tool": "query_logs", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("LogsAgent.query_logs failed: %s", exc)
 
@@ -385,8 +411,18 @@ class LogsAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("LogsAgent.digest_signatures stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("LogsAgent.digest_signatures failed: %s", exc)
+
+        await _emit(queue, _make_event(seq, "tool_finished", {
+            "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards)
+        }))
 
         # 3. Trace lookup if trace IDs / TXN IDs in entities
         txn_ids = entities.get("transaction_ids", [])
@@ -417,15 +453,18 @@ class LogsAgent:
                     )
                     cards.append(card)
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "LogsAgent"}))
+            except ToolBudgetExceeded as exc:
+                logger.info("LogsAgent.trace_lookup stopped on tool budget: %s", exc)
+                await _emit(queue, _make_event(seq, "tool_finished", {
+                    "agent": "LogsAgent", "tool": "trace_lookup", "cards": len(cards), "budget_exhausted": True
+                }))
+                return cards
             except Exception as exc:
                 logger.warning("LogsAgent.trace_lookup failed: %s", exc)
             await _emit(queue, _make_event(seq, "tool_finished", {
-                "agent": "LogsAgent", "tool": "trace_lookup"
+                "agent": "LogsAgent", "tool": "trace_lookup", "cards": len(cards)
             }))
 
-        await _emit(queue, _make_event(seq, "tool_finished", {
-            "agent": "LogsAgent", "tool": "digest_signatures", "cards": len(cards)
-        }))
         return cards
 
 
@@ -520,6 +559,12 @@ class CodeAgent:
                 )
                 cards.append(card)
                 await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "CodeAgent"}))
+        except ToolBudgetExceeded as exc:
+            logger.info("CodeAgent.search_code stopped on tool budget: %s", exc)
+            await _emit(queue, _make_event(seq, "tool_finished", {
+                "agent": "CodeAgent", "tool": "search_code", "cards": len(cards), "budget_exhausted": True
+            }))
+            return cards
         except Exception as exc:
             logger.warning("CodeAgent.search_code failed: %s", exc)
 
@@ -552,6 +597,12 @@ class CodeAgent:
                                     c.observed_at = commit_date
                                 if commit_sha and not commit_sha.startswith("stub"):
                                     c.pointer["commit_sha"] = commit_sha
+                except ToolBudgetExceeded as exc:
+                    logger.info("CodeAgent.git_log stopped on tool budget: %s", exc)
+                    await _emit(queue, _make_event(seq, "tool_finished", {
+                        "agent": "CodeAgent", "tool": "git_log", "budget_exhausted": True
+                    }))
+                    break
                 except Exception as exc:
                     logger.warning("CodeAgent.git_log failed: %s", exc)
 
@@ -607,7 +658,7 @@ class RecordAgent:
     ) -> list[EvidenceCard]:
         counter: list[int] = [0]
         cards: list[EvidenceCard] = []
-        scenario_id = ticket.scenario_id or "S01"
+        scenario_id = ticket.scenario_id or "CUSTOM"
         txn_ids = plan.extracted_entities.get("transaction_ids", [])
 
         # Also look for TXN IDs in ticket text + human_context
@@ -615,7 +666,10 @@ class RecordAgent:
         combined_text = ticket.masked_text or ticket.text
         if ticket.human_context and ticket.human_context.message:
             combined_text = f"{combined_text}\n{ticket.human_context.message}"
-        text_txns = re.findall(r"TXN-[A-Z0-9]+", combined_text, re.IGNORECASE)
+        text_txns = [
+            t.rstrip("-")
+            for t in re.findall(r"TXN-[A-Z0-9-]+", combined_text, re.IGNORECASE)
+        ]
         all_txn_ids = list(dict.fromkeys(txn_ids + text_txns))
 
         if not all_txn_ids:
@@ -656,6 +710,9 @@ class RecordAgent:
                     await _emit(queue, _make_event(seq, "card_added", {"card_id": card.card_id, "agent": "RecordAgent"}))
                 else:
                     logger.info("RecordAgent: no record found for %s in scenario %s", txn_id, scenario_id)
+            except ToolBudgetExceeded as exc:
+                logger.info("RecordAgent.get_transfer_record(%s) stopped on tool budget: %s", txn_id, exc)
+                break
             except Exception as exc:
                 logger.warning("RecordAgent.get_transfer_record(%s) failed: %s", txn_id, exc)
 
@@ -678,6 +735,33 @@ async def _emit(
         await queue.put(event)
 
 
+def describe_langgraph_swarm(active_agents: list[str] | None = None, tool_budget: int = 12) -> dict[str, Any]:
+    """Return native LangGraph specialist swarm topology metadata (no ADK dependency)."""
+    active_set = set(active_agents or [])
+    all_specs = [
+        ("HistoryAgent", "Past tickets, Known Errors, and recent change log"),
+        ("KnowledgeAgent", "SOP runbooks and architecture docs"),
+        ("LogsAgent", "Structured runtime error logs and trace lookup"),
+        ("CodeAgent", "Git repository AST/code and commit SHA inspection"),
+        ("RecordAgent", "Masked ledger transaction snapshots"),
+    ]
+    return {
+        "orchestrator": "LangGraph",
+        "orchestrator_type": "StateGraph",
+        "adk_available": False,
+        "langgraph_available": True,
+        "total_budget_calls": tool_budget,
+        "sub_agents": [
+            {
+                "name": name,
+                "description": desc,
+                "active_for_ticket": (name in active_set) if active_agents is not None else True,
+            }
+            for name, desc in all_specs
+        ],
+    }
+
+
 async def run_active_agents(
     ticket: TicketDTO,
     plan: AgentRoutingPlan,
@@ -685,40 +769,25 @@ async def run_active_agents(
     event_queue: Optional[asyncio.Queue] = None,
 ) -> list[EvidenceCard]:
     """
-    Run all ACTIVE agents concurrently via asyncio.gather.
+    Run all ACTIVE agents concurrently via asyncio.gather inside the LangGraph swarm.
 
     Emits 'agent_skipped' SSEEvents for pruned agents.
     Returns the combined list of EvidenceCards from all active agents.
-
-    Args:
-        ticket:       The masked TicketDTO.
-        plan:         AgentRoutingPlan from the planner.
-        adapters:     Dict of port adapters from get_adapters().
-        event_queue:  asyncio.Queue to stream SSEEvents; None to discard.
     """
-    # Shared sequence counter (mutable list for closure mutation)
     seq: list[int] = [0]
     budget = ToolBudget(plan.max_tool_calls)
     guarded_adapters = budgeted_adapters(adapters, budget)
 
-    # Register reusable ADK contracts only.  The installed path is explicitly
-    # registration-only; deterministic ports remain the source of facts and
-    # the shared budget is passed into ADK registration as a hard invariant.
-    adk_swarm = build_adk_specialist_swarm(
-        adapters,
-        list(plan.active_agents),
-        budget=budget,
-    )
-    from engine.ai_runtime import get_flash_model
-    adk_meta = describe_adk_swarm(list(plan.active_agents))
-    await _emit(event_queue, _make_event(seq, "adk_orchestration", {
-        "native_adk_registered": adk_swarm is not None,
+    swarm_meta = describe_langgraph_swarm(list(plan.active_agents), tool_budget=budget.limit)
+    await _emit(event_queue, _make_event(seq, "route_selected", {
+        "orchestrator": "LangGraph",
+        "native_adk_registered": False,
         "native_adk_executed": False,
-        "execution": "registration_only",
+        "execution": "langgraph_parallel_swarm",
         "active_agents": list(plan.active_agents),
         "model": get_flash_model(),
         "tool_budget": budget.limit,
-        "swarm_topology": adk_meta,
+        "swarm_topology": swarm_meta,
     }))
 
     # Emit agent_skipped for pruned agents

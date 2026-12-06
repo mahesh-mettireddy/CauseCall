@@ -1,0 +1,175 @@
+{
+  "base_url": "https://causecall-staging-vwwtwgefpa-el.a.run.app",
+  "viewports": {
+    "1440x900": {
+      "console_errors": [],
+      "page_errors": [],
+      "audits": [
+        {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [],
+          "activeTheme": "dark",
+          "view": "workspace-dark"
+        },
+        {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "sandbox-dark"
+        },
+        {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "light",
+          "view": "workspace-light"
+        },
+        {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "active-incident-dark"
+        },
+        {
+          "scrollWidth": 1440,
+          "clientWidth": 1440,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "investigated-dark"
+        }
+      ]
+    },
+    "1280x720": {
+      "console_errors": [],
+      "page_errors": [],
+      "audits": [
+        {
+          "scrollWidth": 1280,
+          "clientWidth": 1280,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [],
+          "activeTheme": "dark",
+          "view": "workspace-dark"
+        },
+        {
+          "scrollWidth": 1280,
+          "clientWidth": 1280,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "sandbox-dark"
+        },
+        {
+          "scrollWidth": 1280,
+          "clientWidth": 1280,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "light",
+          "view": "workspace-light"
+        }
+      ]
+    },
+    "768x1024": {
+      "console_errors": [],
+      "page_errors": [],
+      "audits": [
+        {
+          "scrollWidth": 768,
+          "clientWidth": 768,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [],
+          "activeTheme": "dark",
+          "view": "workspace-dark"
+        },
+        {
+          "scrollWidth": 768,
+          "clientWidth": 768,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "sandbox-dark"
+        },
+        {
+          "scrollWidth": 768,
+          "clientWidth": 768,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "light",
+          "view": "workspace-light"
+        }
+      ]
+    },
+    "360x800": {
+      "console_errors": [],
+      "page_errors": [],
+      "audits": [
+        {
+          "scrollWidth": 360,
+          "clientWidth": 360,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [],
+          "activeTheme": "dark",
+          "view": "workspace-dark"
+        },
+        {
+          "scrollWidth": 360,
+          "clientWidth": 360,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "dark",
+          "view": "sandbox-dark"
+        },
+        {
+          "scrollWidth": 360,
+          "clientWidth": 360,
+          "overflowX": false,
+          "clipped": [],
+          "missingLabels": [
+            "INPUT#sb-amount-minor"
+          ],
+          "activeTheme": "light",
+          "view": "workspace-light"
+        }
+      ]
+    }
+  }
+}
