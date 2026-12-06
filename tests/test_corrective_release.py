@@ -330,3 +330,196 @@ def test_voice_ws_rejection_reasons_and_quota_enforcement(tmp_path, monkeypatch)
                 headers={"Origin": "https://evil.example.com"},
             ):
                 pass
+
+
+def _def14_session(store: SQLiteStateStore, tenant_id: str):
+    from causecall.contracts import DemoSessionInfo
+
+    now = datetime.now(timezone.utc)
+    return store.create_session(
+        DemoSessionInfo(
+            session_id=f"ses-{tenant_id}",
+            tenant_id=tenant_id,
+            actor_id=f"actor-{tenant_id}",
+            role="visitor",
+            scopes=["incidents:read", "incidents:write", "voice:live"],
+            csrf_token="csrf-def14",
+            expires_at=(now + timedelta(minutes=30)).isoformat(),
+            idle_expires_at=(now + timedelta(minutes=15)).isoformat(),
+            quota_turns_remaining=20,
+            quota_voice_seconds_remaining=120,
+        )
+    )
+
+
+def _def14_incident(store: SQLiteStateStore, session, inc_id: str, title: str, description: str):
+    from causecall.contracts import IncidentRecord
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    return store.create_incident(
+        IncidentRecord(
+            incident_id=inc_id,
+            tenant_id=session.tenant_id,
+            actor_id=session.actor_id,
+            title=title,
+            description=description,
+            trace_id=f"trace-{inc_id}",
+            bad_sha="badsha0001",
+            signature=f"sig-{inc_id}",
+            detected_at=now_iso,
+            updated_at=now_iso,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_def14_stop_transitions_out_of_investigating_and_preserves_findings(tmp_path, monkeypatch):
+    from causecall.contracts import IncidentStatus, TurnRequest
+
+    store = _make_store(tmp_path, monkeypatch)
+    wf = CauseCallWorkflow(store=store)
+    session = _def14_session(store, "ten-def14-stop")
+
+    # 1) Stop fresh incident currently in INVESTIGATING -> transitions to DETECTED
+    inc1 = _def14_incident(store, session, "INC-def14-stop-1", "DEF14 Stop 1", "Timeout stall")
+    inc1 = store.update_incident_cas(
+        session.tenant_id,
+        inc1.incident_id,
+        inc1.revision,
+        {"status": IncidentStatus.INVESTIGATING.value},
+    )
+    resp1 = await wf.run_turn(
+        session=session,
+        incident_id=inc1.incident_id,
+        req=TurnRequest(message="stop", steering_action="stop", client_request_id="def14-stop-1"),
+    )
+    assert resp1.status == IncidentStatus.DETECTED
+    stored1 = store.get_incident(session.tenant_id, inc1.incident_id)
+    assert stored1 is not None and stored1.status == IncidentStatus.DETECTED
+
+    # 2) Stop incident with existing verified report -> transitions to REOPENED and preserves report ref
+    inc2 = _def14_incident(store, session, "INC-def14-stop-2", "DEF14 Stop 2", "Follow-up stop")
+    inc2 = store.update_incident_cas(
+        session.tenant_id,
+        inc2.incident_id,
+        inc2.revision,
+        {"status": IncidentStatus.INVESTIGATING.value, "verified_report_ref": "INV-prior-001"},
+    )
+    resp2 = await wf.run_turn(
+        session=session,
+        incident_id=inc2.incident_id,
+        req=TurnRequest(message="stop", steering_action="stop", client_request_id="def14-stop-2"),
+    )
+    assert resp2.status == IncidentStatus.REOPENED
+    stored2 = store.get_incident(session.tenant_id, inc2.incident_id)
+    assert stored2 is not None
+    assert stored2.status == IncidentStatus.REOPENED
+    assert stored2.verified_report_ref == "INV-prior-001"
+    evts = store.list_events(session.tenant_id, inc2.incident_id)
+    assert any(e.type.value == "turn_cancelled" and e.payload.get("reason") == "stopped_by_operator" for e in evts)
+
+
+@pytest.mark.asyncio
+async def test_def14_error_during_investigating_transitions_to_failed_and_releases_turn(tmp_path, monkeypatch):
+    from causecall.contracts import IncidentStatus, TurnRequest
+
+    store = _make_store(tmp_path, monkeypatch)
+    wf = CauseCallWorkflow(store=store)
+    session = _def14_session(store, "ten-def14-err")
+    inc = _def14_incident(store, session, "INC-def14-err-1", "DEF14 Error", "Simulated exception")
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated provider crash")
+
+    monkeypatch.setattr("causecall.workflow.search_knowledge", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated provider crash"):
+        await wf.run_turn(
+            session=session,
+            incident_id=inc.incident_id,
+            req=TurnRequest(message="investigate failure", steering_action="guide", client_request_id="def14-err-1"),
+        )
+
+    stored = store.get_incident(session.tenant_id, inc.incident_id)
+    assert stored is not None
+    assert stored.status == IncidentStatus.FAILED
+    assert not get_turn_coordinator().has_active_turn(session.tenant_id, inc.incident_id)
+    evts = store.list_events(session.tenant_id, inc.incident_id)
+    assert any(e.type.value == "error" and "simulated provider crash" in str(e.payload.get("message", "")) for e in evts)
+
+    # Also verify _node_finalize error branch transitions INVESTIGATING -> FAILED when no newer turn is active
+    inc_fin = _def14_incident(store, session, "INC-def14-err-2", "DEF14 Finalize Err", "Node finalize error")
+    inc_fin = store.update_incident_cas(
+        session.tenant_id,
+        inc_fin.incident_id,
+        inc_fin.revision,
+        {"status": IncidentStatus.INVESTIGATING.value},
+    )
+    rev = get_turn_coordinator().begin_turn(session.tenant_id, inc_fin.incident_id)
+    await wf._node_finalize(
+        {
+            "tenant_id": session.tenant_id,
+            "incident_id": inc_fin.incident_id,
+            "turn_id": "turn-fin-err",
+            "turn_revision": rev,
+            "incident": inc_fin,
+            "error": "node finalize failure",
+            "read_only": False,
+        }
+    )
+    stored_fin = store.get_incident(session.tenant_id, inc_fin.incident_id)
+    assert stored_fin is not None and stored_fin.status == IncidentStatus.FAILED
+    assert not get_turn_coordinator().has_active_turn(session.tenant_id, inc_fin.incident_id)
+
+
+@pytest.mark.asyncio
+async def test_def14_finalize_cancelled_respects_active_newer_turn(tmp_path, monkeypatch):
+    from causecall.contracts import IncidentStatus
+
+    store = _make_store(tmp_path, monkeypatch)
+    coord = get_turn_coordinator()
+    wf = CauseCallWorkflow(store=store, coordinator=coord)
+    session = _def14_session(store, "ten-def14-cancel")
+    inc = _def14_incident(store, session, "INC-def14-cancel-1", "DEF14 Cancel", "Superseded check")
+    inc = store.update_incident_cas(
+        session.tenant_id,
+        inc.incident_id,
+        inc.revision,
+        {"status": IncidentStatus.INVESTIGATING.value},
+    )
+
+    rev1 = coord.begin_turn(session.tenant_id, inc.incident_id)
+    rev2 = coord.begin_turn(session.tenant_id, inc.incident_id)
+    try:
+        # While rev2 is still active, cancelling rev1 must NOT clobber INVESTIGATING
+        await wf._node_finalize(
+            {
+                "tenant_id": session.tenant_id,
+                "incident_id": inc.incident_id,
+                "turn_id": "turn-1",
+                "turn_revision": rev1,
+                "incident": inc,
+                "cancelled": True,
+                "read_only": False,
+            }
+        )
+        mid = store.get_incident(session.tenant_id, inc.incident_id)
+        assert mid is not None and mid.status == IncidentStatus.INVESTIGATING
+
+        # Once rev2 finishes/cancels with no remaining active turn, status exits INVESTIGATING cleanly
+        await wf._node_finalize(
+            {
+                "tenant_id": session.tenant_id,
+                "incident_id": inc.incident_id,
+                "turn_id": "turn-2",
+                "turn_revision": rev2,
+                "incident": mid,
+                "cancelled": True,
+                "read_only": False,
+            }
+        )
+        end = store.get_incident(session.tenant_id, inc.incident_id)
+        assert end is not None and end.status == IncidentStatus.DETECTED
+    finally:
+        coord.finish_turn(session.tenant_id, inc.incident_id, rev1)
+        coord.finish_turn(session.tenant_id, inc.incident_id, rev2)

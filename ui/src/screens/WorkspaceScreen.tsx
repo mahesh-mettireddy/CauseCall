@@ -254,7 +254,13 @@ function formatActivityLabel(evt: CanonicalEventEnvelope): string {
     case 'turn_resumed':
       return `Investigation resumed`;
     case 'turn_cancelled':
-      return `Investigation stopped`;
+      return String(p.reason || '') === 'stopped_by_operator'
+        ? 'Investigation stopped'
+        : 'Prior turn superseded';
+    case 'error':
+      return p.message
+        ? `Investigation failed: ${String(p.message).slice(0, 80)}`
+        : 'Investigation failed';
     case 'report_ready':
       return `Report ready`;
     case 'proposal_ready':
@@ -376,7 +382,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
     await onRefreshIncidents?.();
   }, [onRefreshIncidents]);
 
-  const loadIncidentBundle = useCallback(async (id: string, opts?: { force?: boolean }) => {
+  const loadIncidentBundle = useCallback(async (id: string, opts?: { force?: boolean }): Promise<IncidentRecord | null> => {
     try {
       const detail = await getIncidentDetail(id);
       if (
@@ -384,7 +390,7 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         latestIncidentRevRef.current.id === id &&
         detail.incident.revision < latestIncidentRevRef.current.rev
       ) {
-        return;
+        return null;
       }
       latestIncidentRevRef.current = { id, rev: detail.incident.revision };
       setIncident(detail.incident);
@@ -395,6 +401,21 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       setVerifications(detail.verifications || []);
       setRawEvidence(detail.evidence || []);
       setReportTrust(detail.report?.trust);
+      if (detail.incident.status !== 'INVESTIGATING' && detail.incident.status !== 'VERIFYING') {
+        setReconcilingTurn(false);
+        if (detail.incident.status === 'FAILED' && !turnAbortRef.current) {
+          const errEvts = (detail.events || []).filter((e) => e.type === 'error');
+          const lastErr = errEvts[errEvts.length - 1];
+          const errMsg = lastErr?.payload?.message ? String(lastErr.payload.message) : null;
+          setTurnError(errMsg || 'Investigation failed on server. Review trace or retry.');
+        } else {
+          setTurnError((prev) =>
+            prev && (prev.includes('taking longer than expected') || prev.includes('still running on server'))
+              ? null
+              : prev
+          );
+        }
+      }
 
       const rebuiltThread: ChatThreadEntry[] = [];
       let latestIndep: IndependentVerificationSummary | null = null;
@@ -441,13 +462,15 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
       } else {
         setSteeringMode('guide');
       }
+      return detail.incident;
     } catch (err) {
       if (err instanceof CauseCallApiError && err.status === 404) {
         setTurnError(`Incident ${id} is not accessible in your current session.`);
         onSelectIncident(null);
-        return;
+        return null;
       }
       setTurnError(err instanceof Error ? err.message : 'Unable to load incident details');
+      return null;
     }
   }, [onSelectIncident]);
 
@@ -509,6 +532,11 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
             'effect_unknown',
             'regression_completed',
             'incident_resolved',
+            'turn_cancelled',
+            'error',
+            'turn_paused',
+            'turn_resumed',
+            'transcript_final',
           ].includes(evt.type)
         ) {
           loadIncidentBundle(selectedIncidentId);
@@ -520,6 +548,44 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
 
     return () => unsubscribe();
   }, [selectedIncidentId, loadIncidentBundle]);
+
+  // Continuous bounded status reconciliation while server reports a non-terminal active turn
+  useEffect(() => {
+    if (!incident || (incident.status !== 'INVESTIGATING' && incident.status !== 'VERIFYING')) {
+      return;
+    }
+    let cancelled = false;
+    let polls = 0;
+    const MAX_SYNC_POLLS = 80; // Bounded ~4m window at 3s cadence
+    let timerId: number | undefined;
+
+    const tick = async () => {
+      if (cancelled) return;
+      polls += 1;
+      const updated = await loadIncidentBundle(incident.incident_id, { force: true });
+      if (cancelled) return;
+      if (updated && updated.status !== 'INVESTIGATING' && updated.status !== 'VERIFYING') {
+        setReconcilingTurn(false);
+        await loadRecentIncidents();
+        await onRefreshSession?.();
+        return;
+      }
+      if (polls >= MAX_SYNC_POLLS) {
+        setReconcilingTurn(false);
+        setTurnError(
+          'Investigation status sync timed out while waiting for completion. Refresh or send a follow-up to inspect latest state.'
+        );
+        return;
+      }
+      timerId = window.setTimeout(tick, 3000);
+    };
+
+    timerId = window.setTimeout(tick, 3000);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [incident?.incident_id, incident?.status, loadIncidentBundle, loadRecentIncidents, onRefreshSession]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'auto' });
@@ -700,23 +766,20 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
         if (userStoppedRef.current) {
           setTurnError('Investigation stopped by operator.');
         } else {
-          // Request timed out on client while backend may still be processing or just completed
+          // Request timed out on client while backend may still be completing fallback/verification
           setReconcilingTurn(true);
           setTurnError(
-            'Investigation is taking longer than expected; syncing live server status…'
+            'Investigation is still running on server; syncing live server status…'
           );
-          for (let attempt = 0; attempt < 15; attempt++) {
-            await loadIncidentBundle(targetIncident.incident_id, { force: true });
-            const latest = await getIncidentDetail(targetIncident.incident_id).catch(() => null);
-            if (latest && latest.incident.status !== 'INVESTIGATING') {
+          const synced = await loadIncidentBundle(targetIncident.incident_id, { force: true });
+          if (synced && synced.status !== 'INVESTIGATING' && synced.status !== 'VERIFYING') {
+            setReconcilingTurn(false);
+            if (synced.status !== 'FAILED') {
               setTurnError(null);
-              break;
             }
-            await new Promise((r) => window.setTimeout(r, 3000));
           }
           await loadRecentIncidents();
           await onRefreshSession?.();
-          setReconcilingTurn(false);
         }
         return;
       }
@@ -1279,17 +1342,21 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
             }
           }}
           placeholder={
-            canMutate
-              ? incident
-                ? 'Ask a follow-up, steer hypothesis, or attach redacted logs…'
-                : 'Describe the outage symptom or paste sanitized error logs…'
-              : 'Read-only guest mode — switch to Active session to investigate'
+            sessionState === 'initializing'
+              ? 'Initializing session…'
+              : sessionState === 'expired'
+                ? 'Session expired — start a new session above'
+                : canMutate
+                  ? incident
+                    ? 'Ask a follow-up, steer hypothesis, or attach redacted logs…'
+                    : 'Describe the outage symptom or paste sanitized error logs…'
+                  : 'Read-only guest mode — switch to Active session to investigate'
           }
           className="w-full px-2 py-1 bg-transparent border-0 focus:outline-none text-sm text-[var(--cc-text)] placeholder:text-[var(--cc-text-muted)] resize-none"
         />
 
         <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <input
               ref={fileInputRef}
               type="file"
@@ -1304,11 +1371,14 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
               disabled={uploadingFile || attachments.length >= MAX_ATTACHMENTS || !canMutate}
               onClick={() => fileInputRef.current?.click()}
               title="Attach up to 5 files (2 MB each, 10 MB total)"
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-40"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--cc-surface-alt)] hover:bg-[var(--cc-surface-elevated)] text-[var(--cc-text-secondary)] border border-[var(--cc-border)] text-xs font-medium disabled:opacity-40 shrink-0"
             >
               <Paperclip className="w-3.5 h-3.5 text-[var(--cc-accent-fg)]" aria-hidden="true" />
               <span>{uploadingFile ? 'Uploading…' : 'Attach Logs'}</span>
             </button>
+            <span className="text-[11px] text-[var(--cc-text-muted)] hidden sm:inline truncate">
+              Max 5 files · 2 MB each (.txt, .log, .json, .md, .csv, .pdf)
+            </span>
           </div>
 
           {sendingTurn ? (
@@ -1916,7 +1986,9 @@ export const WorkspaceScreen: React.FC<WorkspaceScreenProps> = ({
                 verifications={verifications}
                 session={session}
                 voiceFeedback={voiceFeedback}
-                onUpdated={() => loadIncidentBundle(incident.incident_id)}
+                onUpdated={async () => {
+                  await loadIncidentBundle(incident.incident_id);
+                }}
                 onOpenSessionModal={onOpenSessionModal}
                 onOpenAuditDrawer={() => onOpenAuditDrawer(incident.incident_id)}
               />

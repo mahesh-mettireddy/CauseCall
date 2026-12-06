@@ -370,10 +370,14 @@ export default function App() {
     setActiveView('workspace');
   };
 
-  const openAudit = (incId?: string) => {
+  const openAudit = useCallback((incId?: string) => {
     setAuditIncidentId(incId || selectedIncidentId || undefined);
     setIsAuditOpen(true);
-  };
+  }, [selectedIncidentId]);
+
+  const closeAudit = useCallback(() => {
+    setIsAuditOpen(false);
+  }, []);
 
   const navItems: Array<{
     id: AppView;
@@ -626,7 +630,7 @@ export default function App() {
 
       <AuditDrawer
         isOpen={isAuditOpen}
-        onClose={() => setIsAuditOpen(false)}
+        onClose={closeAudit}
         incidentId={auditIncidentId}
       />
 

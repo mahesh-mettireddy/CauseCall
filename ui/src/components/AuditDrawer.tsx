@@ -37,13 +37,21 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const fetchReqIdRef = useRef(0);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const fetchEntries = useCallback(async () => {
+    const reqId = ++fetchReqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       if (incidentId) {
         const bundle = await getIncidentAuditBundle(incidentId);
+        if (reqId !== fetchReqIdRef.current) return;
         setEntries(bundle.entries);
         if (bundle.chain_verification) {
           setVerifyStatus({
@@ -51,24 +59,34 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
             entries_checked: Number(bundle.chain_verification.entries_checked || bundle.entries.length),
             message: bundle.chain_verification.message || 'Tenant audit hash chain verified',
           });
+        } else {
+          const res = await verifyAudit();
+          if (reqId !== fetchReqIdRef.current) return;
+          setVerifyStatus(res);
         }
         return;
       }
       if (investigationId) {
         const data = await getAuditChain(investigationId);
+        if (reqId !== fetchReqIdRef.current) return;
         setEntries(data);
         const res = await verifyAudit();
+        if (reqId !== fetchReqIdRef.current) return;
         setVerifyStatus(res);
         return;
       }
       setEntries([]);
       const res = await verifyAudit();
+      if (reqId !== fetchReqIdRef.current) return;
       setVerifyStatus(res);
     } catch (err) {
+      if (reqId !== fetchReqIdRef.current) return;
       setVerifyStatus(null);
       setError(err instanceof Error ? err.message : 'Failed to load audit chain');
     } finally {
-      setLoading(false);
+      if (reqId === fetchReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [incidentId, investigationId]);
 
@@ -104,14 +122,16 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     closeBtnRef.current?.focus();
     fetchEntries();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => {
+      fetchReqIdRef.current += 1;
+      setLoading(false);
       window.removeEventListener('keydown', onKey);
       previousFocusRef.current?.focus?.();
     };
-  }, [isOpen, fetchEntries, onClose]);
+  }, [isOpen, fetchEntries]);
 
   if (!isOpen) return null;
 
@@ -174,8 +194,10 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                 <ShieldAlert className="w-4 h-4" aria-hidden="true" />
                 <span>Audit Fetch Error (Chain Not Evaluated)</span>
               </div>
-            ) : (
+            ) : loading ? (
               <div className="text-xs text-[var(--cc-text-muted)]">Verifying chain integrity…</div>
+            ) : (
+              <div className="text-xs text-[var(--cc-text-muted)]">Verification status pending</div>
             )}
           </div>
 
@@ -199,6 +221,10 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
           )}
           {loading ? (
             <div className="text-center py-12 text-[var(--cc-text-muted)] text-xs">Loading ledger entries…</div>
+          ) : error && entries.length === 0 ? (
+            <div className="text-center py-12 text-[var(--cc-text-muted)] text-xs">
+              Unable to load ledger entries. Use Re-verify Chain to retry.
+            </div>
           ) : entries.length === 0 ? (
             <div className="text-center py-12 text-[var(--cc-text-muted)] text-xs">No audit entries recorded yet</div>
           ) : (

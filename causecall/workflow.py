@@ -703,6 +703,22 @@ class CauseCallWorkflow:
             }
 
         if steering == "stop":
+            latest_stop = self._store.get_incident(tenant_id, incident_id) or incident
+            if not state.get("read_only") and latest_stop.status == IncidentStatus.INVESTIGATING:
+                next_stop_status = (
+                    IncidentStatus.REOPENED
+                    if latest_stop.verified_report_ref
+                    else IncidentStatus.DETECTED
+                )
+                try:
+                    incident = self._store.update_incident_cas(
+                        tenant_id,
+                        incident_id,
+                        latest_stop.revision,
+                        {"status": next_stop_status.value},
+                    )
+                except StoreConflictError:
+                    incident = self._store.get_incident(tenant_id, incident_id) or latest_stop
             self._save_checkpoint_safe(
                 tenant_id,
                 incident_id,
@@ -1704,8 +1720,41 @@ class CauseCallWorkflow:
         turn_id = state["turn_id"]
         turn_rev = state["turn_revision"]
         try:
+            # Release this turn from active set before checking whether any newer turn remains active.
+            self._coordinator.finish_turn(tenant_id, incident_id, turn_rev)
+            other_turn_active = self._coordinator.has_active_turn(tenant_id, incident_id)
+
             if state.get("cancelled"):
                 latest = self._store.get_incident(tenant_id, incident_id) or state.get("incident")
+                if (
+                    latest is not None
+                    and not state.get("read_only")
+                    and not other_turn_active
+                    and latest.status == IncidentStatus.INVESTIGATING
+                ):
+                    next_status = (
+                        IncidentStatus.REOPENED
+                        if latest.verified_report_ref
+                        else IncidentStatus.DETECTED
+                    )
+                    try:
+                        latest = self._store.update_incident_cas(
+                            tenant_id,
+                            incident_id,
+                            latest.revision,
+                            {"status": next_status.value},
+                        )
+                    except StoreConflictError:
+                        latest = self._store.get_incident(tenant_id, incident_id) or latest
+                    self._save_checkpoint_safe(
+                        tenant_id,
+                        incident_id,
+                        turn_id=turn_id,
+                        step_name="cancelled",
+                        revision=latest.revision,
+                        status="stopped",
+                        payload={"reason": "turn_cancelled"},
+                    )
                 rev = latest.revision if latest else 1
                 if latest is not None:
                     self._emit(
@@ -1723,6 +1772,30 @@ class CauseCallWorkflow:
                 }
             if state.get("error"):
                 latest = self._store.get_incident(tenant_id, incident_id) or state.get("incident")
+                if (
+                    latest is not None
+                    and not state.get("read_only")
+                    and not other_turn_active
+                    and latest.status == IncidentStatus.INVESTIGATING
+                ):
+                    try:
+                        latest = self._store.update_incident_cas(
+                            tenant_id,
+                            incident_id,
+                            latest.revision,
+                            {"status": IncidentStatus.FAILED.value},
+                        )
+                    except StoreConflictError:
+                        latest = self._store.get_incident(tenant_id, incident_id) or latest
+                    self._save_checkpoint_safe(
+                        tenant_id,
+                        incident_id,
+                        turn_id=turn_id,
+                        step_name="error",
+                        revision=latest.revision,
+                        status="failed",
+                        payload={"error": str(state["error"])[:300]},
+                    )
                 rev = latest.revision if latest else 1
                 if latest is not None:
                     self._emit(
@@ -1733,7 +1806,7 @@ class CauseCallWorkflow:
                         {"turn_id": turn_id, "message": state["error"]},
                         turn_id=turn_id,
                     )
-                return {"assistant_message": str(state["error"])}
+                return {"incident": latest, "assistant_message": str(state["error"])}
             if not state.get("read_only") and not state.get("paused") and not state.get("stopped"):
                 latest = self._store.get_incident(tenant_id, incident_id) or state.get("incident")
                 if latest is not None:
@@ -1796,7 +1869,44 @@ class CauseCallWorkflow:
         tok = bind_session_provider_budget(self._store, session.session_id)
         try:
             final_state: WorkflowState = await self._graph.ainvoke(initial)
+        except Exception as exc:
+            self._coordinator.finish_turn(session.tenant_id, incident_id, turn_rev)
+            if not isinstance(exc, (StoreNotFoundError, StoreConflictError)):
+                try:
+                    latest_err = self._store.get_incident(session.tenant_id, incident_id)
+                    if (
+                        latest_err is not None
+                        and latest_err.status == IncidentStatus.INVESTIGATING
+                        and not self._coordinator.has_active_turn(session.tenant_id, incident_id)
+                    ):
+                        updated_err = self._store.update_incident_cas(
+                            session.tenant_id,
+                            incident_id,
+                            latest_err.revision,
+                            {"status": IncidentStatus.FAILED.value},
+                        )
+                        self._save_checkpoint_safe(
+                            session.tenant_id,
+                            incident_id,
+                            turn_id=turn_id,
+                            step_name="error",
+                            revision=updated_err.revision,
+                            status="failed",
+                            payload={"error": str(exc)[:300]},
+                        )
+                        self._emit(
+                            session.tenant_id,
+                            incident_id,
+                            EventType.ERROR,
+                            updated_err.revision,
+                            {"turn_id": turn_id, "message": str(exc)[:300]},
+                            turn_id=turn_id,
+                        )
+                except Exception as cleanup_exc:
+                    logger.warning("Cleanup on failed turn skipped: %s", cleanup_exc)
+            raise
         finally:
+            self._coordinator.finish_turn(session.tenant_id, incident_id, turn_rev)
             reset_session_provider_budget(tok)
 
         incident = final_state.get("incident") or self._store.get_incident(session.tenant_id, incident_id)
